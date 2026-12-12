@@ -3,7 +3,7 @@ ARG BASE_IMAGE=python:3.13.9-slim@sha256:326df678c20c78d465db501563f3492d17c42a4
 FROM ${BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive
-ARG SAMBA_VERSION=2:4.22.11+dfsg-0+deb13u1
+ARG SAMBA_VERSION=2:4.22.11+dfsg-0+deb13u2
 RUN apt-get update \
  && apt-cache policy samba \
  && apt-get install --no-install-recommends -y \

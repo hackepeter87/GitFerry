@@ -75,3 +75,21 @@ def test_candidate_version_is_shared_by_api_frontend_and_build() -> None:
     probe = (ROOT / "tests/integration/oci_runtime_probe.py").read_text()
     assert "from gitferry import __version__; print(__version__)" in runner
     assert 'labels.get("org.opencontainers.image.version") == __version__' in probe
+
+
+def test_synthetic_ad_lab_uses_one_explicit_samba_revision() -> None:
+    dockerfile = (ROOT / "tests/integration/ad/Dockerfile").read_text(encoding="utf-8")
+    compose = (ROOT / "tests/integration/ad/compose.yaml").read_text(encoding="utf-8")
+    version = re.search(r"^ARG SAMBA_VERSION=([^\s]+)$", dockerfile, re.MULTILINE)
+
+    assert version is not None
+    assert version.group(1).startswith("2:4.22.11+dfsg-")
+    assert f'SAMBA_VERSION: "{version.group(1)}"' in compose
+    for package in (
+        "samba",
+        "samba-ad-dc",
+        "samba-ad-provision",
+        "samba-dsdb-modules",
+        "python3-samba",
+    ):
+        assert f"{package}=${{SAMBA_VERSION}}" in dockerfile
