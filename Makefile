@@ -5,8 +5,14 @@ RUFF := .venv/bin/ruff
 MYPY := .venv/bin/mypy
 GITFERRY_VERSION := 0.3.0rc1
 GITFERRY_SOURCE_REVISION := $(shell git rev-parse HEAD)
+CONTAINER_BUILD_CANDIDATE ?= node:24.14.0-bookworm-slim
+CONTAINER_RUNTIME_CANDIDATE ?= python:3.13.9-slim
+CONTAINER_SCANNER_CANDIDATE ?= ghcr.io/aquasecurity/trivy:0.77.0
+CONTAINER_CANDIDATE_OUTPUT ?= artifacts/container-candidates
+export CONTAINER_BUILD_CANDIDATE CONTAINER_RUNTIME_CANDIDATE
+export CONTAINER_SCANNER_CANDIDATE CONTAINER_CANDIDATE_OUTPUT
 
-.PHONY: doctor setup test test-browser test-integration test-gitea-upgrade test-integration-diagnostics test-integration-failure-contract test-clean container-build
+.PHONY: doctor setup test test-browser test-integration test-gitea-upgrade test-integration-diagnostics test-integration-failure-contract test-clean container-build container-candidate-audit
 
 doctor:
 	PYTHON_BOOTSTRAP=$(PYTHON_BOOTSTRAP) ./scripts/doctor.sh
@@ -18,8 +24,8 @@ setup:
 	cd frontend && npm ci --ignore-scripts
 
 test:
-	PYTHONPATH=backend/src $(RUFF) check backend tests/integration
-	PYTHONPATH=backend/src $(RUFF) format --check backend tests/integration
+	PYTHONPATH=backend/src $(RUFF) check backend tests/integration scripts/check_container_candidates.py
+	PYTHONPATH=backend/src $(RUFF) format --check backend tests/integration scripts/check_container_candidates.py
 	PYTHONPATH=backend/src $(MYPY) backend/src
 	PYTHONPATH=backend/src $(PYTEST) backend/tests -q
 	cd frontend && npm run build
@@ -47,3 +53,6 @@ container-build:
 		--build-arg GITFERRY_VERSION=$(GITFERRY_VERSION) \
 		--build-arg GITFERRY_SOURCE_REVISION=$(GITFERRY_SOURCE_REVISION) \
 		-f containers/gitferry.Dockerfile -t gitferry:dev .
+
+container-candidate-audit:
+	$(PYTHON_BOOTSTRAP) scripts/check_container_candidates.py

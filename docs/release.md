@@ -50,6 +50,36 @@ A release candidate is not a release. Candidate preparation must:
 No later rebuild inherits the earlier evidence. Stable publication, a stable channel, `latest`, or
 production activation requires the separate owner decision reserved in the project mandate.
 
+### Upstream container candidate verification
+
+A local mutable tag is not evidence of the current registry image. Before deciding that an
+upstream CVE or runtime blocker is present or resolved, run:
+
+```text
+make container-candidate-audit
+```
+
+Override `CONTAINER_BUILD_CANDIDATE`, `CONTAINER_RUNTIME_CANDIDATE`, or
+`CONTAINER_CANDIDATE_OUTPUT` when evaluating different candidates. The command handles the build
+and runtime bases independently. For each one it fresh-pulls the tag, resolves the current remote
+manifest digest, explicitly pulls `tag@sha256:...`, and uses only that immutable reference for
+container runtime, distribution package and HIGH/CRITICAL Trivy checks. The versioned Trivy
+container is itself fresh-pulled and resolved to an immutable digest. Each run downloads a current
+vulnerability database into an empty, run-local cache before scanning; no Docker login or host
+scanner installation is required for anonymously accessible public registries. Registry
+authentication may still be necessary for private candidates or when anonymous rate limits apply.
+
+The generated `report.json` records tag, resolved digest, platform, Node/Python/Java/OpenSSL/glibc
+observations and relevant distribution packages. Separate Trivy JSON files retain the scanner
+findings and their advisory data sources. These files contain no credentials and are run evidence,
+not repository product documentation.
+The command exits unsuccessfully when HIGH/CRITICAL findings remain; a generated report is not a
+release approval.
+Resolve scanner findings against the applicable official distribution or upstream advisory before
+claiming affectedness, a fix, or a release decision. A missing Docker daemon, registry response,
+scanner, valid Trivy JSON result, or official advisory comparison leaves that decision blocked. Do not
+add suppressions or exceptions without a separately approved, time-limited justification.
+
 ## Historical 0.1.0 foundation
 
 The 0.1.0 foundation used application version `0.1.0.dev0`. The technical 0.1.0 foundation evidence is integrated at
