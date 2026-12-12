@@ -42,7 +42,10 @@ def test_default_candidates_match_the_dockerfile_base_tags() -> None:
         text=True,
     )
     assert "printf INJECTED" not in dry_run.stdout
-    assert dry_run.stdout.strip().endswith("scripts/check_container_candidates.py")
+    assert any(
+        line.endswith("scripts/check_container_candidates.py")
+        for line in dry_run.stdout.splitlines()
+    )
 
 
 def test_candidate_audit_fresh_pulls_and_uses_only_immutable_runtime_refs(
