@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -89,7 +90,13 @@ def run(command: list[str], *, capture: bool = True) -> subprocess.CompletedProc
         raise VerificationError(f"required command is unavailable: {command[0]}") from exc
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or "no diagnostic output").strip()
-        raise VerificationError(f"command failed ({' '.join(command)}): {detail}") from exc
+        redacted_command = list(command)
+        for index, argument in enumerate(command):
+            if argument.endswith(":/cache") or argument.endswith(":/output"):
+                host_path, container_path = argument.rsplit(":", 1)
+                detail = detail.replace(host_path, "<host-path>")
+                redacted_command[index] = f"<host-path>:{container_path}"
+        raise VerificationError(f"command failed ({' '.join(redacted_command)}): {detail}") from exc
 
 
 def validate_candidate_tag(value: str) -> str:
@@ -156,6 +163,7 @@ def inspect_candidate(
     output_dir: Path,
     scanner_reference: str,
     scanner_cache: Path,
+    scanner_output: Path,
 ) -> dict[str, Any]:
     # This pull is intentionally before remote resolution. It prevents a stale local tag from
     # being mistaken for current registry state while retaining a visible audit trail.
@@ -184,8 +192,10 @@ def inspect_candidate(
     )
     versions, packages = parse_probe(probe.stdout)
 
-    scan_path = output_dir / f"{role}-high-critical.trivy.json"
-    output_mount = f"{output_dir.resolve()}:/output"
+    report_name = f"{role}-high-critical.trivy.json"
+    scan_path = scanner_output / report_name
+    published_scan_path = output_dir / report_name
+    output_mount = f"{scanner_output.resolve()}:/output"
     cache_mount = f"{scanner_cache.resolve()}:/cache"
     run(
         [
@@ -210,7 +220,7 @@ def inspect_candidate(
             "--format",
             "json",
             "--output",
-            f"/output/{scan_path.name}",
+            f"/output/{report_name}",
             immutable_reference,
         ]
     )
@@ -226,7 +236,8 @@ def inspect_candidate(
             str((item.get("DataSource") or {}).get("Name", "unknown")) for item in findings
         )
     except (OSError, json.JSONDecodeError, AttributeError, TypeError) as exc:
-        raise VerificationError(f"scanner did not produce valid SARIF for {role}") from exc
+        raise VerificationError(f"scanner did not produce valid Trivy JSON for {role}") from exc
+    shutil.copyfile(scan_path, published_scan_path)
 
     return {
         "role": role,
@@ -249,7 +260,7 @@ def inspect_candidate(
             ),
             "findings_by_severity": dict(sorted(severities.items())),
             "findings_by_advisory_source": dict(sorted(sources.items())),
-            "report_file": scan_path.name,
+            "report_file": report_name,
         },
     }
 
@@ -280,7 +291,11 @@ def main() -> int:
             ["docker", "run", "--rm", scanner_reference, "version"]
         ).stdout.strip()
         with tempfile.TemporaryDirectory(prefix="gitferry-trivy-") as cache_name:
-            scanner_cache = Path(cache_name)
+            private_root = Path(cache_name)
+            scanner_cache = private_root / "cache"
+            scanner_output = private_root / "output"
+            scanner_cache.mkdir()
+            scanner_output.mkdir()
             cache_mount = f"{scanner_cache.resolve()}:/cache"
             run(
                 [
@@ -315,7 +330,14 @@ def main() -> int:
             except json.JSONDecodeError as exc:
                 raise VerificationError("Trivy returned invalid vulnerability DB metadata") from exc
             records = [
-                inspect_candidate(role, tag, args.output_dir, scanner_reference, scanner_cache)
+                inspect_candidate(
+                    role,
+                    tag,
+                    args.output_dir,
+                    scanner_reference,
+                    scanner_cache,
+                    scanner_output,
+                )
                 for role, tag in candidates.items()
             ]
         report = {

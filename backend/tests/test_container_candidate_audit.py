@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -9,7 +10,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).parents[2]
 SCRIPT = ROOT / "scripts" / "check_container_candidates.py"
+DOCKERFILE = ROOT / "containers" / "gitferry.Dockerfile"
 DIGEST = "sha256:" + "a" * 64
+
+
+def test_default_candidates_match_the_dockerfile_base_tags() -> None:
+    dockerfile = DOCKERFILE.read_text(encoding="utf-8")
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+
+    build = re.search(r"^FROM ([^@ ]+)@sha256:[0-9a-f]{64} AS frontend-build$", dockerfile, re.M)
+    runtime = re.search(r"^FROM ([^@ ]+)@sha256:[0-9a-f]{64}$", dockerfile, re.M)
+    assert build is not None
+    assert runtime is not None
+    assert f"CONTAINER_BUILD_CANDIDATE ?= {build.group(1)}" in makefile
+    assert f"CONTAINER_RUNTIME_CANDIDATE ?= {runtime.group(1)}" in makefile
 
 
 def test_candidate_audit_fresh_pulls_and_uses_only_immutable_runtime_refs(
@@ -103,6 +117,8 @@ __PACKAGES_END__""")
             sys.exit("scanner did not use the pulled immutable candidate")
         mounts = [args[index + 1] for index, value in enumerate(args) if value == "-v"]
         output_mount = next(item for item in mounts if item.endswith(":/output"))
+        if os.environ.get("FAKE_DOCKER_FAIL_SCAN"):
+            sys.exit("synthetic failure exposed " + output_mount)
         output_root = pathlib.Path(output_mount.split(":", 1)[0])
         output = output_root / pathlib.Path(args[args.index("--output") + 1]).name
         output.write_text(json.dumps({{"SchemaVersion": 2, "Results": []}}))
@@ -166,3 +182,27 @@ else:
         )
         assert mutable_pull < resolve < immutable_pull < runtime
         assert not any(command[:1] == ["run"] and tag in command for command in commands)
+
+    state.unlink()
+    env["FAKE_DOCKER_FAIL_SCAN"] = "1"
+    failed = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--build-candidate",
+            "registry.example/build:current",
+            "--runtime-candidate",
+            "registry.example/runtime:current",
+            "--scanner-candidate",
+            "registry.example/scanner:current",
+            "--output-dir",
+            str(output_dir),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert failed.returncode == 2
+    assert "gitferry-trivy-" not in failed.stderr
+    assert "<host-path>:/output" in failed.stderr

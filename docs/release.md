@@ -66,7 +66,8 @@ manifest digest, explicitly pulls `tag@sha256:...`, and uses only that immutable
 container runtime, distribution package and HIGH/CRITICAL Trivy checks. The versioned Trivy
 container is itself fresh-pulled and resolved to an immutable digest. Each run downloads a current
 vulnerability database into an empty, run-local cache before scanning; no Docker login or host
-scanner installation is required.
+scanner installation is required for anonymously accessible public registries. Registry
+authentication may still be necessary for private candidates or when anonymous rate limits apply.
 
 The generated `report.json` records tag, resolved digest, platform, Node/Python/Java/OpenSSL/glibc
 observations and relevant distribution packages. Separate Trivy JSON files retain the scanner
