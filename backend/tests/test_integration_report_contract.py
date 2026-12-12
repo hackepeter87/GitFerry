@@ -258,6 +258,14 @@ def complete_probe_report() -> dict[str, object]:
             "image_id": "sha256:synthetic",
             "platform": "linux/arm64",
             "server_version": "Version 4.22.11-synthetic",
+            "package_version": "2:4.22.11+dfsg-0+deb13u2",
+            "package_versions": {
+                "python3-samba": "2:4.22.11+dfsg-0+deb13u2",
+                "samba": "2:4.22.11+dfsg-0+deb13u2",
+                "samba-ad-dc": "2:4.22.11+dfsg-0+deb13u2",
+                "samba-ad-provision": "2:4.22.11+dfsg-0+deb13u2",
+                "samba-dsdb-modules": "2:4.22.11+dfsg-0+deb13u2",
+            },
             "claims": {
                 "external_id_kind": "sid",
                 "dn": "CN=ldap-same,OU=People,DC=synth,DC=ad",

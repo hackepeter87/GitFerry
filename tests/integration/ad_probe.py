@@ -11,6 +11,36 @@ import httpx
 from ad_gitea_worker import run_ad_gitea_probe
 from support import COMPOSE, TARGET_URL, ProbeFailure, docker_service_exec, run
 
+SAMBA_PACKAGES = (
+    "samba",
+    "samba-ad-dc",
+    "samba-ad-provision",
+    "samba-dsdb-modules",
+    "python3-samba",
+)
+
+
+def read_samba_package_versions() -> tuple[str, dict[str, str]]:
+    expected = docker_service_exec(
+        "ad", ["printenv", "GITFERRY_AD_SAMBA_PACKAGE_VERSION"]
+    ).stdout.strip()
+    result = docker_service_exec(
+        "ad",
+        ["dpkg-query", "-W", "-f=${binary:Package}\t${Version}\n", *SAMBA_PACKAGES],
+    )
+    installed = {}
+    for line in result.stdout.splitlines():
+        name, separator, version = line.partition("\t")
+        if separator:
+            installed[name.split(":", 1)[0]] = version
+    if (
+        not expected
+        or set(installed) != set(SAMBA_PACKAGES)
+        or any(version != expected for version in installed.values())
+    ):
+        raise ProbeFailure("installed Samba package revisions do not match the AD lab pin")
+    return expected, dict(sorted(installed.items()))
+
 
 def run_ad_probe() -> dict[str, Any]:
     result = docker_service_exec("ad", ["python3", "/usr/local/bin/ad-worker"], check=False)
@@ -23,6 +53,7 @@ def run_ad_probe() -> dict[str, Any]:
     container = run([*COMPOSE, "ps", "-q", "ad"]).stdout.strip()
     image = run(["docker", "inspect", "--format", "{{.Image}}", container]).stdout.strip()
     version = docker_service_exec("ad", ["samba", "--version"]).stdout.strip()
+    package_version, package_versions = read_samba_package_versions()
     platform = run(
         ["docker", "image", "inspect", image, "--format", "{{.Os}}/{{.Architecture}}"]
     ).stdout.strip()
@@ -48,6 +79,8 @@ def run_ad_probe() -> dict[str, Any]:
     return {
         "status": "passed",
         "server_version": version,
+        "package_version": package_version,
+        "package_versions": package_versions,
         "image_id": image,
         "platform": platform,
         "client": "ldap3 2.9.1",
