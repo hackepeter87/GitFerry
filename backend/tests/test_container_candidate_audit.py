@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -24,6 +25,24 @@ def test_default_candidates_match_the_dockerfile_base_tags() -> None:
     assert runtime is not None
     assert f"CONTAINER_BUILD_CANDIDATE ?= {build.group(1)}" in makefile
     assert f"CONTAINER_RUNTIME_CANDIDATE ?= {runtime.group(1)}" in makefile
+    assert "export CONTAINER_BUILD_CANDIDATE CONTAINER_RUNTIME_CANDIDATE" in makefile
+    make = shutil.which("make")
+    assert make is not None
+    dry_run = subprocess.run(  # noqa: S603
+        [
+            make,
+            "-n",
+            "container-candidate-audit",
+            "CONTAINER_BUILD_CANDIDATE=registry.example/build:tag; printf INJECTED",
+            "CONTAINER_CANDIDATE_OUTPUT=/tmp/evidence with spaces",
+        ],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "printf INJECTED" not in dry_run.stdout
+    assert dry_run.stdout.strip().endswith("scripts/check_container_candidates.py")
 
 
 def test_candidate_audit_fresh_pulls_and_uses_only_immutable_runtime_refs(
@@ -58,6 +77,8 @@ def save():
 
 if args[:1] == ["pull"]:
     ref = args[1]
+    if os.environ.get("FAKE_DOCKER_FAIL_PULL") == ref:
+        sys.exit("synthetic pull failure")
     if "@" in ref:
         tag, digest = ref.rsplit("@", 1)
         if tag not in state["fresh"] or digest != DIGEST:
@@ -70,7 +91,8 @@ elif args[:3] == ["buildx", "imagetools", "inspect"]:
     tag = args[-1]
     if tag not in state["fresh"]:
         sys.exit("remote resolution preceded fresh pull")
-    print(json.dumps({{"digest": DIGEST, "mediaType": "application/vnd.oci.image.index.v1+json"}}))
+    digest = "sha512:not-valid" if os.environ.get("FAKE_DOCKER_BAD_DIGEST") else DIGEST
+    print(json.dumps({{"digest": digest, "mediaType": "application/vnd.oci.image.index.v1+json"}}))
 elif args[:2] == ["image", "inspect"]:
     ref = args[-1]
     if "@" not in ref or ref not in state["immutable"]:
@@ -121,7 +143,10 @@ __PACKAGES_END__""")
             sys.exit("synthetic failure exposed " + output_mount)
         output_root = pathlib.Path(output_mount.split(":", 1)[0])
         output = output_root / pathlib.Path(args[args.index("--output") + 1]).name
-        output.write_text(json.dumps({{"SchemaVersion": 2, "Results": []}}))
+        if os.environ.get("FAKE_DOCKER_SYMLINK_SCAN"):
+            output.symlink_to(os.environ["FAKE_DOCKER_SYMLINK_TARGET"])
+        else:
+            output.write_text(json.dumps({{"SchemaVersion": 2, "Results": []}}))
     else:
         sys.exit("unexpected docker run invocation: " + repr(args))
 else:
@@ -131,24 +156,17 @@ else:
     )
     docker.chmod(docker.stat().st_mode | stat.S_IXUSR)
 
-    output_dir = tmp_path / "evidence"
+    output_dir = tmp_path / "evidence with spaces"
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
     env["FAKE_DOCKER_LOG"] = str(log)
     env["FAKE_DOCKER_STATE"] = str(state)
+    env["CONTAINER_BUILD_CANDIDATE"] = "registry.example/build:current"
+    env["CONTAINER_RUNTIME_CANDIDATE"] = "registry.example/runtime:current"
+    env["CONTAINER_SCANNER_CANDIDATE"] = "registry.example/scanner:current"
+    env["CONTAINER_CANDIDATE_OUTPUT"] = str(output_dir)
     result = subprocess.run(  # noqa: S603
-        [
-            sys.executable,
-            str(SCRIPT),
-            "--build-candidate",
-            "registry.example/build:current",
-            "--runtime-candidate",
-            "registry.example/runtime:current",
-            "--scanner-candidate",
-            "registry.example/scanner:current",
-            "--output-dir",
-            str(output_dir),
-        ],
+        [sys.executable, str(SCRIPT)],
         check=False,
         capture_output=True,
         text=True,
@@ -186,18 +204,7 @@ else:
     state.unlink()
     env["FAKE_DOCKER_FAIL_SCAN"] = "1"
     failed = subprocess.run(  # noqa: S603
-        [
-            sys.executable,
-            str(SCRIPT),
-            "--build-candidate",
-            "registry.example/build:current",
-            "--runtime-candidate",
-            "registry.example/runtime:current",
-            "--scanner-candidate",
-            "registry.example/scanner:current",
-            "--output-dir",
-            str(output_dir),
-        ],
+        [sys.executable, str(SCRIPT)],
         check=False,
         capture_output=True,
         text=True,
@@ -206,3 +213,47 @@ else:
     assert failed.returncode == 2
     assert "gitferry-trivy-" not in failed.stderr
     assert "<host-path>:/output" in failed.stderr
+
+    state.unlink()
+    env.pop("FAKE_DOCKER_FAIL_SCAN")
+    env["FAKE_DOCKER_BAD_DIGEST"] = "1"
+    bad_digest = subprocess.run(  # noqa: S603
+        [sys.executable, str(SCRIPT)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert bad_digest.returncode == 2
+    assert "no valid manifest digest" in bad_digest.stderr
+
+    state.unlink()
+    env.pop("FAKE_DOCKER_BAD_DIGEST")
+    env["FAKE_DOCKER_FAIL_PULL"] = "registry.example/build:current"
+    failed_pull = subprocess.run(  # noqa: S603
+        [sys.executable, str(SCRIPT)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert failed_pull.returncode == 2
+    assert "synthetic pull failure" in failed_pull.stderr
+
+    state.unlink()
+    env.pop("FAKE_DOCKER_FAIL_PULL")
+    secret = tmp_path / "private.json"
+    secret.write_text('{"private": "must-not-be-published"}')
+    env["FAKE_DOCKER_SYMLINK_SCAN"] = "1"
+    env["FAKE_DOCKER_SYMLINK_TARGET"] = str(secret)
+    symlink_scan = subprocess.run(  # noqa: S603
+        [sys.executable, str(SCRIPT)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert symlink_scan.returncode == 2
+    assert "symlink" in symlink_scan.stderr
+    published = (output_dir / "build-high-critical.trivy.json").read_text()
+    assert "must-not-be-published" not in published

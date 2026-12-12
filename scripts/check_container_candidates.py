@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
-import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ PACKAGE_PREFIXES = (
     "openssl",
     "python3",
 )
+MAX_SCAN_REPORT_BYTES = 64 * 1024 * 1024
 
 PROBE_SCRIPT = r"""
 set -eu
@@ -157,6 +159,45 @@ def parse_probe(output: str) -> tuple[dict[str, str], list[dict[str, str]]]:
     return versions, packages
 
 
+def read_scanner_report(path: Path) -> tuple[bytes, dict[str, Any]]:
+    no_follow = getattr(os, "O_NOFOLLOW", None)
+    if no_follow is None:
+        raise VerificationError("this platform cannot safely open scanner output without symlinks")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | no_follow)
+    except OSError as exc:
+        raise VerificationError("scanner output is missing, inaccessible, or a symlink") from exc
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise VerificationError("scanner output is not a regular file")
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            raw = handle.read(MAX_SCAN_REPORT_BYTES + 1)
+        if len(raw) > MAX_SCAN_REPORT_BYTES:
+            raise VerificationError("scanner output exceeds the 64 MiB evidence limit")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise VerificationError("scanner output root is not a JSON object")
+        return raw, parsed
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise VerificationError("scanner did not produce valid Trivy JSON") from exc
+    finally:
+        os.close(descriptor)
+
+
+def publish_evidence(path: Path, raw: bytes) -> None:
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
 def inspect_candidate(
     role: str,
     tag: str,
@@ -225,7 +266,7 @@ def inspect_candidate(
         ]
     )
     try:
-        scan = json.loads(scan_path.read_text(encoding="utf-8"))
+        raw_scan, scan = read_scanner_report(scan_path)
         findings = [
             finding
             for item in scan.get("Results", [])
@@ -235,9 +276,9 @@ def inspect_candidate(
         sources = Counter(
             str((item.get("DataSource") or {}).get("Name", "unknown")) for item in findings
         )
-    except (OSError, json.JSONDecodeError, AttributeError, TypeError) as exc:
+    except (AttributeError, TypeError) as exc:
         raise VerificationError(f"scanner did not produce valid Trivy JSON for {role}") from exc
-    shutil.copyfile(scan_path, published_scan_path)
+    publish_evidence(published_scan_path, raw_scan)
 
     return {
         "role": role,
@@ -267,11 +308,33 @@ def inspect_candidate(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build-candidate", required=True)
-    parser.add_argument("--runtime-candidate", required=True)
-    parser.add_argument("--scanner-candidate", required=True)
-    parser.add_argument("--output-dir", type=Path, default=Path("artifacts/container-candidates"))
-    return parser.parse_args()
+    parser.add_argument("--build-candidate", default=os.environ.get("CONTAINER_BUILD_CANDIDATE"))
+    parser.add_argument(
+        "--runtime-candidate", default=os.environ.get("CONTAINER_RUNTIME_CANDIDATE")
+    )
+    parser.add_argument(
+        "--scanner-candidate", default=os.environ.get("CONTAINER_SCANNER_CANDIDATE")
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path(
+            os.environ.get("CONTAINER_CANDIDATE_OUTPUT", "artifacts/container-candidates")
+        ),
+    )
+    args = parser.parse_args()
+    missing = [
+        flag
+        for flag, value in (
+            ("--build-candidate", args.build_candidate),
+            ("--runtime-candidate", args.runtime_candidate),
+            ("--scanner-candidate", args.scanner_candidate),
+        )
+        if not value
+    ]
+    if missing:
+        parser.error(f"missing required candidate setting(s): {', '.join(missing)}")
+    return args
 
 
 def main() -> int:

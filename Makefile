@@ -9,6 +9,8 @@ CONTAINER_BUILD_CANDIDATE ?= node:24.14.0-bookworm-slim
 CONTAINER_RUNTIME_CANDIDATE ?= python:3.13.9-slim
 CONTAINER_SCANNER_CANDIDATE ?= ghcr.io/aquasecurity/trivy:0.77.0
 CONTAINER_CANDIDATE_OUTPUT ?= artifacts/container-candidates
+export CONTAINER_BUILD_CANDIDATE CONTAINER_RUNTIME_CANDIDATE
+export CONTAINER_SCANNER_CANDIDATE CONTAINER_CANDIDATE_OUTPUT
 
 .PHONY: doctor setup test test-browser test-integration test-gitea-upgrade test-integration-diagnostics test-integration-failure-contract test-clean container-build container-candidate-audit
 
@@ -53,8 +55,4 @@ container-build:
 		-f containers/gitferry.Dockerfile -t gitferry:dev .
 
 container-candidate-audit:
-	$(PYTHON_BOOTSTRAP) scripts/check_container_candidates.py \
-		--build-candidate $(CONTAINER_BUILD_CANDIDATE) \
-		--runtime-candidate $(CONTAINER_RUNTIME_CANDIDATE) \
-		--scanner-candidate $(CONTAINER_SCANNER_CANDIDATE) \
-		--output-dir $(CONTAINER_CANDIDATE_OUTPUT)
+	$(PYTHON_BOOTSTRAP) scripts/check_container_candidates.py
