@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).parents[2]
+SCRIPT = ROOT / "scripts" / "check_container_candidates.py"
+DIGEST = "sha256:" + "a" * 64
+
+
+def test_candidate_audit_fresh_pulls_and_uses_only_immutable_runtime_refs(
+    tmp_path: Path,
+) -> None:
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    log = tmp_path / "docker.log"
+    state = tmp_path / "state.json"
+    docker = fake_bin / "docker"
+    docker.write_text(
+        f'''#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import sys
+
+DIGEST = {DIGEST!r}
+args = sys.argv[1:]
+log = pathlib.Path(os.environ["FAKE_DOCKER_LOG"])
+state_path = pathlib.Path(os.environ["FAKE_DOCKER_STATE"])
+state = (
+    json.loads(state_path.read_text())
+    if state_path.exists()
+    else {{"fresh": [], "immutable": []}}
+)
+with log.open("a") as handle:
+    handle.write(json.dumps(args) + "\\n")
+
+def save():
+    state_path.write_text(json.dumps(state))
+
+if args[:1] == ["pull"]:
+    ref = args[1]
+    if "@" in ref:
+        tag, digest = ref.rsplit("@", 1)
+        if tag not in state["fresh"] or digest != DIGEST:
+            sys.exit("immutable pull preceded fresh tag pull or used wrong digest")
+        state["immutable"].append(ref)
+    else:
+        state["fresh"].append(ref)
+    save()
+elif args[:3] == ["buildx", "imagetools", "inspect"]:
+    tag = args[-1]
+    if tag not in state["fresh"]:
+        sys.exit("remote resolution preceded fresh pull")
+    print(json.dumps({{"digest": DIGEST, "mediaType": "application/vnd.oci.image.index.v1+json"}}))
+elif args[:2] == ["image", "inspect"]:
+    ref = args[-1]
+    if "@" not in ref or ref not in state["immutable"]:
+        sys.exit("image inspection did not use a pulled immutable reference")
+    print(json.dumps({{"Os": "linux", "Architecture": "amd64", "Variant": None}}))
+elif args[:1] == ["run"]:
+    immutable_refs = [value for value in args if "@sha256:" in value]
+    if not immutable_refs or any(ref not in state["immutable"] for ref in immutable_refs):
+        sys.exit("docker run did not use a pulled immutable reference")
+    if "/bin/sh" in args:
+        ref = args[args.index("/bin/sh") + 1]
+        if "@" not in ref:
+            sys.exit("runtime probe used a mutable tag")
+        print("""os_id=debian
+os_version=12
+node=v24.14.0
+node_openssl=3.5.2
+python=Python 3.13.9
+python_openssl=OpenSSL 3.5.2
+java=not-installed
+openssl_cli=OpenSSL 3.5.2
+glibc=glibc 2.36
+__PACKAGES_BEGIN__
+libc6:amd64\\t2.36-9
+libssl3:amd64\\t3.0.17
+unrelated\\t1.0
+__PACKAGES_END__""")
+    elif args[-1] == "version":
+        print("Version: 0.77.0")
+    elif "--download-db-only" in args:
+        cache_mount = args[args.index("-v") + 1]
+        cache = pathlib.Path(cache_mount.split(":", 1)[0])
+        (cache / "db").mkdir(parents=True, exist_ok=True)
+        (cache / "db" / "metadata.json").write_text(
+            json.dumps({{"Version": 2, "UpdatedAt": "2026-12-12T00:00:00Z"}})
+        )
+    elif "/bin/cat" in args:
+        cache_mount = args[args.index("-v") + 1]
+        cache = pathlib.Path(cache_mount.split(":", 1)[0])
+        print((cache / "db" / "metadata.json").read_text())
+    elif "--format" in args and "json" in args:
+        candidate = args[-1]
+        if "@" not in candidate or candidate not in state["immutable"]:
+            sys.exit("scanner did not use the pulled immutable candidate")
+        mounts = [args[index + 1] for index, value in enumerate(args) if value == "-v"]
+        output_mount = next(item for item in mounts if item.endswith(":/output"))
+        output_root = pathlib.Path(output_mount.split(":", 1)[0])
+        output = output_root / pathlib.Path(args[args.index("--output") + 1]).name
+        output.write_text(json.dumps({{"SchemaVersion": 2, "Results": []}}))
+    else:
+        sys.exit("unexpected docker run invocation: " + repr(args))
+else:
+    sys.exit("unexpected docker invocation: " + repr(args))
+''',
+        encoding="utf-8",
+    )
+    docker.chmod(docker.stat().st_mode | stat.S_IXUSR)
+
+    output_dir = tmp_path / "evidence"
+    env = os.environ.copy()
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+    env["FAKE_DOCKER_LOG"] = str(log)
+    env["FAKE_DOCKER_STATE"] = str(state)
+    result = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--build-candidate",
+            "registry.example/build:current",
+            "--runtime-candidate",
+            "registry.example/runtime:current",
+            "--scanner-candidate",
+            "registry.example/scanner:current",
+            "--output-dir",
+            str(output_dir),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads((output_dir / "report.json").read_text())
+    assert [item["role"] for item in report["candidates"]] == ["build", "runtime"]
+    assert all(item["resolved_digest"] == DIGEST for item in report["candidates"])
+    assert report["scanner_resolved_digest"] == DIGEST
+    assert report["candidates"][0]["relevant_packages"] == [
+        {"name": "libc6:amd64", "version": "2.36-9"},
+        {"name": "libssl3:amd64", "version": "3.0.17"},
+    ]
+
+    commands = [json.loads(line) for line in log.read_text().splitlines()]
+    for tag in ("registry.example/build:current", "registry.example/runtime:current"):
+        immutable = f"{tag}@{DIGEST}"
+        mutable_pull = commands.index(["pull", tag])
+        resolve = next(
+            index
+            for index, command in enumerate(commands)
+            if command[:3] == ["buildx", "imagetools", "inspect"] and command[-1] == tag
+        )
+        immutable_pull = commands.index(["pull", immutable])
+        runtime = next(
+            index
+            for index, command in enumerate(commands)
+            if command[:1] == ["run"] and immutable in command
+        )
+        assert mutable_pull < resolve < immutable_pull < runtime
+        assert not any(command[:1] == ["run"] and tag in command for command in commands)
