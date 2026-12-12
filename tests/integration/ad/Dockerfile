@@ -4,6 +4,7 @@ FROM ${BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG SAMBA_VERSION=2:4.22.11+dfsg-0+deb13u2
+ENV GITFERRY_AD_SAMBA_PACKAGE_VERSION=${SAMBA_VERSION}
 RUN apt-get update \
  && apt-cache policy samba \
  && apt-get install --no-install-recommends -y \

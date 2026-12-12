@@ -84,6 +84,7 @@ def test_synthetic_ad_lab_uses_one_explicit_samba_revision() -> None:
 
     assert version is not None
     assert version.group(1).startswith("2:4.22.11+dfsg-")
+    assert "ENV GITFERRY_AD_SAMBA_PACKAGE_VERSION=${SAMBA_VERSION}" in dockerfile
     assert f'SAMBA_VERSION: "{version.group(1)}"' in compose
     for package in (
         "samba",

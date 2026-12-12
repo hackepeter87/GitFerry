@@ -823,6 +823,18 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
             and bool(_value(report, "directory_ad.image_id"))
             and bool(_value(report, "directory_ad.platform"))
             and str(_value(report, "directory_ad.server_version")).startswith("Version 4.22.11")
+            and str(_value(report, "directory_ad.package_version")).startswith("2:4.22.11+dfsg-")
+            and _value(report, "directory_ad.package_versions")
+            == {
+                package: _value(report, "directory_ad.package_version")
+                for package in (
+                    "python3-samba",
+                    "samba",
+                    "samba-ad-dc",
+                    "samba-ad-provision",
+                    "samba-dsdb-modules",
+                )
+            }
             and _value(report, "directory_ad.claims.dn") == "CN=ldap-same,OU=People,DC=synth,DC=ad"
             and _value(report, "directory_ad.claims.ou_path") == "OU=People,DC=synth,DC=ad"
             and _value(report, "directory_ad.nested_matching_rule_results")
