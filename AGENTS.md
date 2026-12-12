@@ -27,6 +27,8 @@ scope. Never claim a migration capability unless a real Gitea integration test s
 - Use only synthetic test identities and data.
 - Do not disable TLS verification as a normal mode. Support explicit CA references instead.
 - Do not modify Gitea databases directly as a migration mechanism.
+- Never use a locally cached mutable container tag as evidence of upstream state. Fresh-pull the
+  tag, resolve its registry digest, and perform version and security checks on `tag@sha256:...`.
 
 ## Agent roles and delegation
 
