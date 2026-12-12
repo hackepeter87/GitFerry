@@ -145,6 +145,10 @@ __PACKAGES_END__""")
         output = output_root / pathlib.Path(args[args.index("--output") + 1]).name
         if os.environ.get("FAKE_DOCKER_SYMLINK_SCAN"):
             output.symlink_to(os.environ["FAKE_DOCKER_SYMLINK_TARGET"])
+        elif os.environ.get("FAKE_DOCKER_FIFO_SCAN"):
+            os.mkfifo(output)
+        elif os.environ.get("FAKE_DOCKER_MALFORMED_SCAN"):
+            output.write_text("{{}}")
         else:
             output.write_text(json.dumps({{"SchemaVersion": 2, "Results": []}}))
     else:
@@ -257,3 +261,31 @@ else:
     assert "symlink" in symlink_scan.stderr
     published = (output_dir / "build-high-critical.trivy.json").read_text()
     assert "must-not-be-published" not in published
+
+    state.unlink()
+    env.pop("FAKE_DOCKER_SYMLINK_SCAN")
+    env.pop("FAKE_DOCKER_SYMLINK_TARGET")
+    env["FAKE_DOCKER_FIFO_SCAN"] = "1"
+    fifo_scan = subprocess.run(  # noqa: S603
+        [sys.executable, str(SCRIPT)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        env=env,
+    )
+    assert fifo_scan.returncode == 2
+    assert "regular file" in fifo_scan.stderr
+
+    state.unlink()
+    env.pop("FAKE_DOCKER_FIFO_SCAN")
+    env["FAKE_DOCKER_MALFORMED_SCAN"] = "1"
+    malformed_scan = subprocess.run(  # noqa: S603
+        [sys.executable, str(SCRIPT)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert malformed_scan.returncode == 2
+    assert "schema-version 2" in malformed_scan.stderr

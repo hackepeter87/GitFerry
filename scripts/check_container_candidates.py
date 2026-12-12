@@ -164,7 +164,7 @@ def read_scanner_report(path: Path) -> tuple[bytes, dict[str, Any]]:
     if no_follow is None:
         raise VerificationError("this platform cannot safely open scanner output without symlinks")
     try:
-        descriptor = os.open(path, os.O_RDONLY | no_follow)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | no_follow)
     except OSError as exc:
         raise VerificationError("scanner output is missing, inaccessible, or a symlink") from exc
     try:
@@ -178,6 +178,8 @@ def read_scanner_report(path: Path) -> tuple[bytes, dict[str, Any]]:
         parsed = json.loads(raw)
         if not isinstance(parsed, dict):
             raise VerificationError("scanner output root is not a JSON object")
+        if parsed.get("SchemaVersion") != 2 or not isinstance(parsed.get("Results"), list):
+            raise VerificationError("scanner output is not a Trivy schema-version 2 report")
         return raw, parsed
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise VerificationError("scanner did not produce valid Trivy JSON") from exc
