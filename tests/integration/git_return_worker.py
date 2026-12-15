@@ -1085,6 +1085,7 @@ def replay_joint_return() -> dict[str, Any]:
     plan = candidates[0]
     if plan["status"] != "confirmed":
         raise RuntimeError("joint return plan was not confirmed before replay")
+    credential_refs = plan["document"]["inventory"]["request"]["author_credential_refs"]
     with state.read_connection() as connection:
         before = {
             table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]  # noqa: S608
@@ -1098,10 +1099,34 @@ def replay_joint_return() -> dict[str, Any]:
         for item in issues
     )
 
+    admissions.admit(
+        package_ref,
+        target_instance_key="source",
+        profile_revision=1,
+        expected_digest=artifact.digest_sha256,
+    )
+    review = admissions.plan_review(
+        package_ref,
+        target_instance_key="source",
+        profile_revision=1,
+        include_metadata=True,
+        author_credential_refs=credential_refs,
+    )
+    prepared = admissions.prepare_plan(
+        package_ref,
+        target_instance_key="source",
+        profile_revision=1,
+        expected_review_digest=review["review_digest"],
+        include_metadata=True,
+        author_credential_refs=credential_refs,
+    )
+    if prepared["plan_id"] != plan["plan_id"] or prepared["digest"] != plan["digest"]:
+        raise RuntimeError("re-admission and review changed the confirmed joint return plan")
+
     def unexpected_adapter(_: dict[str, Any]) -> DiagnosticReturnAdapter:
         raise RuntimeError("confirmed replay unexpectedly requested a new adapter")
 
-    replayed = PlanRunner(service, unexpected_adapter).run(plan["plan_id"])
+    replayed = PlanRunner(service, unexpected_adapter).run(prepared["plan_id"])
     with state.read_connection() as connection:
         after = {
             table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]  # noqa: S608
@@ -1118,7 +1143,7 @@ def replay_joint_return() -> dict[str, Any]:
     )
     return {
         "status": replayed["status"],
-        "same_plan": True,
+        "same_plan": replayed["plan_id"] == plan["plan_id"],
         "no_local_duplicates": before == after,
         "no_remote_duplicates": (
             current == after_refs
