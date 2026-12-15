@@ -22,7 +22,10 @@ the same repositories or forward transfer.
   later live read cannot substitute for a missing import observation. Omission does not delete.
 - Use the original local replica for existing objects. A newly captured B origin can create
   an A replica only in a selected and mapped repository, with the intended parent and an
-  approved local binding for the author. A package claim cannot establish local authority.
+  approved local binding for the author. Each changed comment includes the parent issue's
+  instance-scoped replica facts, even if the parent content did not change. Check the
+  comment's native parent index against those facts before local admission, then verify the
+  live parent on A. A package claim cannot establish local authority.
 - Prepare and preflight Git and metadata together. Order the operations by dependencies in the
   reviewed plan, persist confirmed operations in the existing journal, and halt on unknown
   results. Repackaging a confirmed Git change can reuse its original journal evidence without

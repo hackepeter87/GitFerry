@@ -146,6 +146,21 @@ def test_v6_rejects_embedded_return_from_wrong_sender(tmp_path: Path) -> None:
         write_v6(tmp_path, manifest=embedded, normalize_endpoints=False)
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_v6_requires_matching_sender_parent_facts(tmp_path: Path, missing: bool) -> None:
+    embedded = return_manifest()
+    comment = next(
+        item for item in embedded["objects"] if item["origin"]["object_type"] == "issue_comment"
+    )
+    if missing:
+        embedded["objects"] = [comment]
+    else:
+        comment["replicas"][0]["parent_issue_index"] = "900"
+
+    with pytest.raises(PackageError, match="comment parent issue facts|disagrees with its parent"):
+        write_v6(tmp_path, manifest=embedded)
+
+
 def test_v6_rejects_embedded_transport_v1(tmp_path: Path) -> None:
     embedded = json.loads((ROOT / "examples/transport-return.v1.json").read_bytes())
 

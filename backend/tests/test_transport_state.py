@@ -267,6 +267,40 @@ def test_return_export_uses_frozen_confirmed_import_observation(tmp_path: Path) 
         }
     )
     assert build_metadata_return(state, forward, returned)["objects"] == []
+    timestamp = "2026-11-20T10:02:00Z"
+    new_comment = {
+        "origin": {
+            "instance_key": "instance-b",
+            "repository": "synthetic/selected",
+            "object_type": "issue_comment",
+            "global_id": "51",
+            "created_at": timestamp,
+            "parent_issue_origin": {
+                key: captured["origin"][key]
+                for key in ("instance_key", "repository", "object_type", "global_id")
+            },
+        },
+        "replicas": [
+            {
+                "instance_key": "instance-b",
+                "repository": "synthetic/selected",
+                "global_id": "51",
+                "parent_issue_index": "7",
+                "native_created_at": timestamp,
+            }
+        ],
+        "comparison": {"current": {"body": "A new comment on B"}},
+    }
+    with_child = build_metadata_return(
+        state, forward, {**returned, "objects": [new_comment, captured]}
+    )["objects"]
+    assert [item["origin"]["global_id"] for item in with_child] == [
+        "51",
+        captured["origin"]["global_id"],
+    ]
+    assert with_child[1]["comparison"]["current"] == with_child[1]["comparison"]["confirmed_import"]
+    assert with_child[1]["replicas"][-1]["issue_index"] == "7"
+
     captured["comparison"]["current"]["body"] = "Edited on B"
     captured["replicas"][-1]["repository"] = "synthetic/unselected"
     with pytest.raises(ManifestConflict, match="selected B repositories"):

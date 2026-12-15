@@ -10,7 +10,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from gitferry.application_package import PackageError, inspect_package, write_package
+from gitferry.application_package import (
+    PackageArtifact,
+    PackageError,
+    inspect_package,
+    write_package,
+)
 from gitferry.connection_probe import approve_connection
 from gitferry.connection_profiles import ConnectionProfile, ProfileService
 from gitferry.operations import OperationExecutor
@@ -21,7 +26,7 @@ from gitferry.runtime import RuntimePaths
 from gitferry.source_package import build_return_package
 from gitferry.state_migrations import MIGRATIONS, SCHEMA_VERSION
 from gitferry.state_store import OriginKey, StateStore
-from gitferry.transfer_plans import PlanConflict
+from gitferry.transfer_plans import PlanConflict, PlanService
 from gitferry.transport import ManifestConflict
 from test_source_exports import configure, mock_reads, requested
 
@@ -455,6 +460,89 @@ def test_same_package_id_cannot_identify_changed_bytes(
     with pytest.raises(PackageAdmissionConflict, match="different received bytes"):
         admit(service, renamed)
     assert counts(service) == before
+
+
+@pytest.mark.parametrize(
+    ("status", "revision", "digest", "reused"),
+    [
+        ("draft", 1, "current", False),
+        ("draft", 2, "previous", False),
+        ("draft", 2, "current", True),
+        ("confirmed", 1, "previous", True),
+    ],
+)
+def test_joint_return_plan_reuse_requires_current_authority_for_unfinished_plans(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    revision: int,
+    digest: str,
+    reused: bool,
+) -> None:
+    paths = RuntimePaths(tmp_path / "state.sqlite", tmp_path, tmp_path)
+    service = PackageAdmissions(StateStore(paths.state_database), paths)
+    artifact = PackageArtifact(tmp_path, "a" * 64, {"schema_version": 6}, {})
+    request = {
+        "version": 2,
+        "mode": "return",
+        "target_instance_key": "a",
+        "round_key": "round",
+        "package_ref": "received",
+        "package_digest": artifact.digest_sha256,
+        "repositories": [
+            {
+                "repository_origin_id": "repository-origin",
+                "repository": "synthetic/selected",
+                "return_repository_id": "1",
+                "return_comparison": {
+                    "ruleset": "git-refs",
+                    "ruleset_version": 1,
+                    "original_baseline": {},
+                    "confirmed_import": {},
+                    "desired": {},
+                },
+            }
+        ],
+    }
+    previous = {
+        "plan_id": "previous",
+        "status": status,
+        "profile_revision": revision,
+        "evidence_digest": digest,
+        "document": {"inventory": {"request": request}},
+    }
+    selection = dict.fromkeys(
+        (
+            "missing_bindings",
+            "missing_credentials",
+            "waiting_parents",
+            "blocked_operations",
+            "return_conflicts",
+        ),
+        [],
+    )
+    review = {
+        "digest_sha256": artifact.digest_sha256,
+        "profile_revision": 2,
+        "authority_digest": "current",
+        "review_digest": "reviewed",
+        "selection": {**selection, "request": request},
+        "content_inventory": None,
+    }
+    monkeypatch.setattr(service, "plan_review", lambda *args, **kwargs: review)
+    monkeypatch.setattr(service, "artifact", lambda ref: artifact)
+    monkeypatch.setattr(service, "verify_receipt", lambda *args, **kwargs: artifact)
+    monkeypatch.setattr(PlanService, "list", lambda self: [previous])
+    monkeypatch.setattr(
+        "gitferry.plan_application.prepare_transfer_plan",
+        lambda *args, expected_profile_revision, **kwargs: {"plan_id": expected_profile_revision},
+    )
+
+    plan = service.prepare_plan(
+        "received", target_instance_key="a", profile_revision=2, expected_review_digest="reviewed"
+    )
+
+    assert plan["plan_id"] == ("previous" if reused else 2)
 
 
 def test_repackaging_preserves_unknown_remote_operation_and_blocks_new_plan(

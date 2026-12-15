@@ -683,9 +683,13 @@ class PackageAdmissions:
                 ):
                     if artifact.document["schema_version"] == 5:
                         return existing
-                    if parse_plan_request(request).model_dump(mode="json") == parse_plan_request(
-                        selection["request"]
-                    ).model_dump(mode="json"):
+                    current_authority = (
+                        existing["profile_revision"] == profile_revision
+                        and existing["evidence_digest"] == review["authority_digest"]
+                    )
+                    if (
+                        existing["status"] == "confirmed" or current_authority
+                    ) and parse_plan_request(request) == parse_plan_request(selection["request"]):
                         return existing
         native_payloads = None
         if artifact.document["schema_version"] in (3, 4):

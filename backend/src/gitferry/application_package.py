@@ -325,6 +325,11 @@ def _contents(directory: Path, document: dict[str, Any]) -> dict[str, tuple[int,
             if not selected.issubset(scopes):
                 raise PackageError("metadata selects a repository outside the package")
             endpoints = {document["sender"]["instance_key"], document["recipient"]["instance_key"]}
+            issues_by_origin = {
+                _issue_key(item["origin"]): item
+                for item in data["objects"]
+                if item["origin"]["object_type"] == "issue"
+            }
             for item in data["objects"]:
                 origin = item["origin"]
                 if origin["repository"] not in selected:
@@ -345,15 +350,24 @@ def _contents(directory: Path, document: dict[str, Any]) -> dict[str, tuple[int,
                     parent = origin["parent_issue_origin"]
                     if parent["repository"] != origin["repository"]:
                         raise PackageError("comment parent issue repository disagrees with origin")
+                    parent_item = issues_by_origin.get(_issue_key(parent))
+                    if parent_item is None:
+                        raise PackageError("comment parent issue facts are missing")
+                    parent_locations = {
+                        (replica["instance_key"], replica["repository"], replica["issue_index"])
+                        for replica in parent_item["replicas"]
+                    }
+                    for replica in replicas:
+                        if (
+                            replica["instance_key"],
+                            replica["repository"],
+                            replica["parent_issue_index"],
+                        ) not in parent_locations:
+                            raise PackageError("comment replica disagrees with its parent issue")
             authors = {
                 _issue_key(item["origin"]): item["author"] for item in reference["issue_authors"]
             }
-            issues = {
-                _issue_key(item["origin"])
-                for item in data["objects"]
-                if item["origin"]["object_type"] == "issue"
-            }
-            if set(authors) != issues:
+            if authors.keys() != issues_by_origin.keys():
                 raise PackageError(
                     "every included issue needs exactly one explicit author relation"
                 )

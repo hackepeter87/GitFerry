@@ -43,7 +43,8 @@ def build_metadata_return(
     items = {_portable_origin(item)[0]: item for item in captured["objects"]}
     if len(items) != len(captured["objects"]):
         raise ManifestConflict("metadata capture repeats an origin")
-    changes = []
+    facts: dict[str, dict[str, Any]] = {}
+    selected_ids: set[str] = set()
     for identifier, item in items.items():
         origin = item["origin"]
         scope = origin["repository"]
@@ -112,17 +113,23 @@ def build_metadata_return(
                 raise ManifestConflict(
                     "metadata return lacks a confirmed B import observation"
                 ) from None
-            if comparison["current"] == imported:
-                continue
             comparison = {
                 **original,
                 "confirmed_import": imported,
                 "current": comparison["current"],
             }
-        changes.append({**item, "comparison": comparison, "replicas": replicas})
+        facts[identifier] = {**item, "comparison": comparison, "replicas": replicas}
+        if comparison["current"] != comparison["confirmed_import"]:
+            selected_ids.add(identifier)
+            if parent_id is not None:
+                # The receiver needs the sender's issue index even when only
+                # the child changed. The unchanged parent is evidence only.
+                selected_ids.add(parent_id)
+    if not selected_ids <= facts.keys():
+        raise ManifestConflict("changed comment lacks its captured parent issue")
     return {
         **captured,
         "mode": "return",
         "forward_reference": {"manifest_id": manifest_id, "digest_sha256": forward.digest_sha256},
-        "objects": changes,
+        "objects": [item for identifier, item in facts.items() if identifier in selected_ids],
     }
