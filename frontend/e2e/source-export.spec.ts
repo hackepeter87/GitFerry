@@ -96,7 +96,8 @@ test("submits the exact immutable source selection and recipient", async ({ page
   expect(submitted?.request).toHaveProperty("inventory_id", expect.stringMatching(/^inventory-[0-9a-f-]{36}$/));
 });
 
-test("creates a bounded Git return request from an admitted forward package", async ({ page }) => {
+for (const includeMetadata of [false, true]) {
+test(`creates a ${includeMetadata ? "joint metadata and Git" : "Git"} return request from an admitted forward package`, async ({ page }) => {
   let submitted: { export_id: string; request: Record<string, unknown> } | undefined;
   const exportHandler = async (route: import("@playwright/test").Route) => {
     if (route.request().method() === "GET") return route.fulfill({ json: [] });
@@ -107,11 +108,12 @@ test("creates a bounded Git return request from an admitted forward package", as
   await page.getByLabel("Recipient registration").selectOption(recipient.instance_key);
   await page.getByLabel("Return selected Git changes from an admitted package").check();
   await page.getByLabel("Admitted forward package").selectOption(forwardReceipt.package_id);
+  if (includeMetadata) await page.getByLabel("Include issue and normal comment changes").check();
   await expect(page.getByText(`Forward digest: ${forwardReceipt.digest_sha256}`)).toBeVisible();
   await page.getByRole("button", { name: "Create and queue export" }).click();
   await expect(page.getByRole("status").filter({ hasText: "was queued" })).toBeVisible();
   expect(submitted?.request).toEqual({
-    version: 5,
+    version: includeMetadata ? 6 : 5,
     mode: "return",
     forward_package_id: forwardReceipt.package_id,
     forward_package_digest: forwardReceipt.digest_sha256,
@@ -119,10 +121,11 @@ test("creates a bounded Git return request from an admitted forward package", as
     source_profile_revision: source.revision,
     recipient_instance_key: recipient.instance_key,
     repositories: [{ repository: "synthetic-org/first", global_id: "101" }],
-    include_metadata: false,
+    include_metadata: includeMetadata,
     include_members: false,
   });
 });
+}
 
 test("reloads saved jobs without POST and polls to a streamed download link", async ({ page }) => {
   const saved = job("export-saved", "queued"); let reads = 0; let posts = 0;

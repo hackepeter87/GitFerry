@@ -173,9 +173,24 @@ def _validate_v5(document: dict[str, Any]) -> None:
     _validate_return_package(document)
 
 
+def _validate_v6(document: dict[str, Any]) -> None:
+    """Validate the v6 joint return carrier without importing local authority."""
+    _validate_return_package(document)
+    realm_keys = [realm["realm_key"] for realm in document["realms"]]
+    if len(realm_keys) != len(set(realm_keys)):
+        raise PackageError("duplicate package realm")
+    realms = set(realm_keys)
+    authors = document["metadata"]["issue_authors"]
+    author_keys = [_issue_key(item["origin"]) for item in authors]
+    if len(author_keys) != len(set(author_keys)):
+        raise PackageError("duplicate issue author relation")
+    if any(item["author"]["realm_key"] not in realms for item in authors):
+        raise PackageError("issue author references an undeclared realm")
+
+
 def _validate(document: dict[str, Any]) -> None:
     version = document.get("schema_version")
-    if type(version) is not int or version not in (1, 2, 3, 4, 5):
+    if type(version) is not int or version not in (1, 2, 3, 4, 5, 6):
         raise PackageError("unsupported application package version")
     errors = Draft202012Validator(_schema(version), format_checker=FormatChecker()).iter_errors(
         document
@@ -185,6 +200,9 @@ def _validate(document: dict[str, Any]) -> None:
         raise PackageError("invalid or unsupported application package descriptor")
     if version == 5:
         _validate_v5(document)
+        return
+    if version == 6:
+        _validate_v6(document)
         return
     if document["sender"]["instance_key"] == document["recipient"]["instance_key"]:
         raise PackageError("package sender and recipient must be different instances")
@@ -267,7 +285,7 @@ def _contents(directory: Path, document: dict[str, Any]) -> dict[str, tuple[int,
     from gitferry.package_inventory import validate_inventory_contents
 
     files: dict[str, tuple[int, str]] = {}
-    if document["schema_version"] == 5:
+    if document["schema_version"] in (5, 6):
         for repository in document["repositories"]:
             bundle = repository["bundle"]
             if bundle is None:
@@ -279,6 +297,77 @@ def _contents(directory: Path, document: dict[str, Any]) -> dict[str, tuple[int,
             if member in files:
                 raise PackageError("return bundle paths must be distinct")
             files[member] = facts
+        if document["schema_version"] == 6:
+            reference = document["metadata"]
+            try:
+                for name in ("manifest.json", "manifest.json.sha256"):
+                    member = "metadata/" + name
+                    files[member] = _digest(_file(directory, member), limit=MAX_MANIFEST_BYTES)
+                manifest = load_transport(directory / "metadata")
+            except (OSError, ManifestValidationError) as exc:
+                raise PackageError("embedded return metadata manifest validation failed") from exc
+            data = manifest.document
+            if (
+                data["schema_version"] != 2
+                or manifest.digest_sha256 != reference["digest_sha256"]
+                or data["manifest_id"] != reference["manifest_id"]
+                or data["transfer_round_id"] != document["transfer_round_id"]
+                or data["mode"] != "return"
+                or any(
+                    data["sender"].get(key) != document["sender"].get(key)
+                    or data["recipient"].get(key) != document["recipient"].get(key)
+                    for key in ("instance_key", "installation_marker")
+                )
+            ):
+                raise PackageError("metadata transfer identity or direction disagrees with package")
+            scopes = {item["repository"] for item in document["repositories"]}
+            selected = {item["repository"] for item in data["selected_repositories"]}
+            if not selected.issubset(scopes):
+                raise PackageError("metadata selects a repository outside the package")
+            endpoints = {document["sender"]["instance_key"], document["recipient"]["instance_key"]}
+            for item in data["objects"]:
+                origin = item["origin"]
+                if origin["repository"] not in selected:
+                    raise PackageError("metadata object origin is outside selected repositories")
+                replicas = item["replicas"]
+                if not any(
+                    replica["instance_key"] == document["sender"]["instance_key"]
+                    for replica in replicas
+                ):
+                    raise PackageError("metadata object is missing its sender replica")
+                if any(
+                    replica["instance_key"] not in endpoints
+                    or replica["repository"] not in selected
+                    for replica in replicas
+                ):
+                    raise PackageError("metadata replica is outside the selected A/B transfer")
+                if origin["object_type"] == "issue_comment":
+                    parent = origin["parent_issue_origin"]
+                    if parent["repository"] != origin["repository"]:
+                        raise PackageError("comment parent issue repository disagrees with origin")
+            authors = {
+                _issue_key(item["origin"]): item["author"] for item in reference["issue_authors"]
+            }
+            issues = {
+                _issue_key(item["origin"])
+                for item in data["objects"]
+                if item["origin"]["object_type"] == "issue"
+            }
+            if set(authors) != issues:
+                raise PackageError(
+                    "every included issue needs exactly one explicit author relation"
+                )
+            realms = {item["realm_key"] for item in document["realms"]}
+            if any(item["realm_key"] not in realms for item in data["identity_claims"]):
+                raise PackageError("identity claim references an undeclared realm")
+            if any(
+                item["origin"]["object_type"] == "issue_comment"
+                and item["author"]["realm_key"] not in realms
+                for item in data["objects"]
+            ):
+                raise PackageError("comment author references an undeclared realm")
+            if data["payloads"]:
+                raise PackageError("v6 embedded metadata payloads are not supported")
         return files
     if document["schema_version"] >= 2:
         reference = document["inventory"]

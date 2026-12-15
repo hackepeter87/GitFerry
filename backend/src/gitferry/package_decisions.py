@@ -72,10 +72,10 @@ def _identities(artifact: PackageArtifact) -> list[dict[str, Any]]:
             item["roles"].append(role)
 
     for repository in artifact.document["repositories"]:
-        for team in repository["teams"]:
+        for team in repository.get("teams", []):
             for member in team.get("members", []):
                 add(member, "member")
-    if artifact.document["metadata"] is not None:
+    if artifact.document.get("metadata") is not None:
         for item in artifact.document["metadata"].get("issue_authors", []):
             add(item["author"], "author")
         for item in load_package_metadata(artifact).document["objects"]:
@@ -122,7 +122,7 @@ class PackageDecisions:
                 raise PackageAdmissionConflict("sender conflicts with existing registration")
             sender["registered"] = True
         realms = []
-        for proposal in document["realms"]:
+        for proposal in document.get("realms", []):
             realm = {
                 **proposal,
                 "registered": False,
@@ -160,7 +160,7 @@ class PackageDecisions:
             "bundle_bytes": sum(
                 (item.get("bundle") or {}).get("size", 0) for item in document["repositories"]
             ),
-            "metadata_present": document["metadata"] is not None,
+            "metadata_present": document.get("metadata") is not None,
             "limitations": document["limitations"],
         }
 

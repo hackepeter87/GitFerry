@@ -38,12 +38,36 @@ def _forward_baselines(
     paths: RuntimePaths,
     state: StateStore,
     artifact: PackageArtifact,
+    *,
+    forward_package: PackageArtifact | None = None,
 ) -> dict[str, dict[str, str]] | None:
     """Load Git baselines only from the locally admitted forward package."""
-    if artifact.document.get("schema_version") != 5 or artifact.document.get("mode") != "return":
+    if (
+        artifact.document.get("schema_version") not in (5, 6)
+        or artifact.document.get("mode") != "return"
+    ):
+        return None
+    forward = forward_package or _local_forward_package(paths, state, artifact)
+    if forward is None:
         return None
     from gitferry.package_inventory import expected_git_refs, read_inventory
 
+    try:
+        inventory = read_inventory(forward.directory, forward.document)
+    except (OSError, PackageError):
+        return None
+    if inventory is None:
+        return None
+    return {
+        selected["repository"]: expected_git_refs(inventory, selected["repository"])
+        for selected in forward.document["repositories"]
+    }
+
+
+def _local_forward_package(
+    paths: RuntimePaths, state: StateStore, artifact: PackageArtifact
+) -> PackageArtifact | None:
+    """Resolve the exact outer forward package from local receipt/export state."""
     reference = artifact.document["forward_reference"]
     with state.read_connection() as connection:
         receipt = connection.execute(
@@ -70,17 +94,14 @@ def _forward_baselines(
         return None
     try:
         forward = inspect_package(paths.package_directory / package_ref)
-        if forward.digest_sha256 != reference["digest_sha256"]:
-            return None
-        inventory = read_inventory(forward.directory, forward.document)
     except (OSError, PackageError):
         return None
-    if inventory is None:
+    if (
+        forward.document.get("package_id") != reference["package_id"]
+        or forward.digest_sha256 != reference["digest_sha256"]
+    ):
         return None
-    return {
-        selected["repository"]: expected_git_refs(inventory, selected["repository"])
-        for selected in forward.document["repositories"]
-    }
+    return forward
 
 
 def _authority(connection: sqlite3.Connection, target: str, revision: int) -> str:
@@ -131,9 +152,10 @@ def _facts(
     target: str,
     *,
     return_baselines: dict[str, dict[str, str]] | None = None,
+    forward_package: PackageArtifact | None = None,
 ) -> dict[str, Any]:
     document = artifact.document
-    if document.get("schema_version") == 5 and document.get("mode") == "return":
+    if document.get("schema_version") in (5, 6) and document.get("mode") == "return":
         if return_baselines is None:
             raise PackageAdmissionConflict("return package has no immutable local forward baseline")
         for selected in document["repositories"]:
@@ -142,7 +164,54 @@ def _facts(
                 raise PackageAdmissionConflict(
                     "return package baseline differs from immutable local forward baseline"
                 )
-        return _return_facts(connection, artifact, package_ref, target)
+        facts = _return_facts(connection, artifact, package_ref, target)
+        if document["schema_version"] == 6:
+            metadata = load_package_metadata(artifact)
+            forward = forward_package
+            if forward is None or forward.document.get("metadata") is None:
+                raise PackageAdmissionConflict(
+                    "metadata return has no exact locally captured forward package"
+                )
+            forward_metadata = load_package_metadata(forward)
+            reference = metadata.document.get("forward_reference")
+            expected_reference = {
+                "manifest_id": forward_metadata.document["manifest_id"],
+                "digest_sha256": forward_metadata.digest_sha256,
+            }
+            if reference != expected_reference:
+                raise PackageAdmissionConflict(
+                    "metadata return does not reference the metadata in the local forward package"
+                )
+            descriptor = document["metadata"]
+            if (
+                descriptor["manifest_id"] != metadata.document["manifest_id"]
+                or descriptor["digest_sha256"] != metadata.digest_sha256
+                or metadata.document.get("mode") != "return"
+            ):
+                raise PackageAdmissionConflict(
+                    "metadata return descriptor differs from its verified manifest"
+                )
+            # Validate target claims before recording. The savepoint used by review rolls
+            # these facts back; selection therefore also understands origins from bytes.
+            _local_replicas(connection, metadata, target)
+            admitted = _record_in_connection(
+                connection, metadata, local_instance_key=target, direction="received"
+            )
+            facts["origin_ids"] = sorted(set(facts["origin_ids"]) | set(admitted.origin_ids))
+            blocked_statuses = {}
+            for operation_id in admitted.blocked_operations:
+                row = connection.execute(
+                    "SELECT status FROM operations WHERE operation_id=?", (operation_id,)
+                ).fetchone()
+                if row is not None:
+                    blocked_statuses[operation_id] = str(row["status"])
+            facts["blocked_operations"] = [
+                {"operation_id": operation_id, "status": blocked_statuses.get(operation_id)}
+                for operation_id in admitted.blocked_operations
+            ]
+            facts["metadata_manifest_id"] = admitted.manifest_id
+            facts["metadata_digest_sha256"] = admitted.digest_sha256
+        return facts
     if document["recipient"]["instance_key"] != target:
         raise PackageAdmissionConflict("package recipient is not the locally selected target")
     _check_endpoint(connection, document["sender"], role="sender")
@@ -426,7 +495,15 @@ class PackageAdmissions:
         self, package_ref: str, *, target_instance_key: str, profile_revision: int
     ) -> dict[str, Any]:
         artifact = self.artifact(package_ref)
-        return_baselines = _forward_baselines(self.paths, self.state, artifact)
+        forward_package = (
+            _local_forward_package(self.paths, self.state, artifact)
+            if artifact.document.get("schema_version") in (5, 6)
+            and artifact.document.get("mode") == "return"
+            else None
+        )
+        return_baselines = _forward_baselines(
+            self.paths, self.state, artifact, forward_package=forward_package
+        )
         with self.state.transaction() as connection:
             authority = _authority(connection, target_instance_key, profile_revision)
             connection.execute("SAVEPOINT package_review")
@@ -437,6 +514,7 @@ class PackageAdmissions:
                     package_ref,
                     target_instance_key,
                     return_baselines=return_baselines,
+                    forward_package=forward_package,
                 )
             finally:
                 connection.execute("ROLLBACK TO package_review")
@@ -457,7 +535,15 @@ class PackageAdmissions:
         artifact = self.artifact(package_ref)
         if artifact.digest_sha256 != expected_digest:
             raise PackageAdmissionConflict("package bytes changed since local review")
-        return_baselines = _forward_baselines(self.paths, self.state, artifact)
+        forward_package = (
+            _local_forward_package(self.paths, self.state, artifact)
+            if artifact.document.get("schema_version") in (5, 6)
+            and artifact.document.get("mode") == "return"
+            else None
+        )
+        return_baselines = _forward_baselines(
+            self.paths, self.state, artifact, forward_package=forward_package
+        )
         with self.state.transaction() as connection:
             _authority(connection, target_instance_key, profile_revision)
             report = _facts(
@@ -466,6 +552,7 @@ class PackageAdmissions:
                 package_ref,
                 target_instance_key,
                 return_baselines=return_baselines,
+                forward_package=forward_package,
             )
         report["status"] = "admitted-facts-only"
         return report
@@ -551,7 +638,7 @@ class PackageAdmissions:
         apply_members: bool = False,
         author_credential_refs: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        from gitferry.plan_application import prepare_transfer_plan
+        from gitferry.plan_application import parse_plan_request, prepare_transfer_plan
         from gitferry.transfer_plans import PlanService
 
         review = self.plan_review(
@@ -565,6 +652,9 @@ class PackageAdmissions:
         if review["review_digest"] != expected_review_digest:
             raise PackageAdmissionConflict("local package selection changed; review it again")
         selection = review["selection"]
+        artifact = self.artifact(package_ref)
+        if artifact.document["schema_version"] == 6 and selection.get("no_changes"):
+            raise PackageAdmissionConflict("the reviewed return selection contains no changes")
         if any(
             selection[key]
             for key in (
@@ -581,10 +671,9 @@ class PackageAdmissions:
             target_instance_key=target_instance_key,
             expected_digest=review["digest_sha256"],
         )
-        artifact = self.artifact(package_ref)
         if artifact.digest_sha256 != review["digest_sha256"]:
             raise PackageAdmissionConflict("package changed after plan review")
-        if artifact.document["schema_version"] == 5:
+        if artifact.document["schema_version"] in (5, 6):
             for existing in PlanService(self.state).list():
                 request = existing["document"]["inventory"]["request"]
                 if (
@@ -592,7 +681,12 @@ class PackageAdmissions:
                     and request.get("package_digest") == artifact.digest_sha256
                     and request.get("target_instance_key") == target_instance_key
                 ):
-                    return existing
+                    if artifact.document["schema_version"] == 5:
+                        return existing
+                    if parse_plan_request(request).model_dump(mode="json") == parse_plan_request(
+                        selection["request"]
+                    ).model_dump(mode="json"):
+                        return existing
         native_payloads = None
         if artifact.document["schema_version"] in (3, 4):
             native_payloads = [
@@ -605,4 +699,5 @@ class PackageAdmissions:
             expected_profile_revision=profile_revision,
             content_inventory=review["content_inventory"],
             native_payloads=native_payloads,
+            reviewed_metadata_return=artifact.document["schema_version"] == 6,
         )

@@ -18,6 +18,7 @@ from gitferry.application_package import (
     PackageArtifact,
     PackageError,
     inspect_package,
+    load_package_metadata,
     write_package,
 )
 from gitferry.connection_probe import ConnectionUnavailable, LocalReferences, probe_connection
@@ -26,6 +27,7 @@ from gitferry.content_inventory import InventoryDocument, InventoryError, export
 from gitferry.gitea_bundles import GiteaBundleError, GiteaBundlePusher
 from gitferry.gitea_provisioning import ProvisioningTargetConflict, _repository_segments
 from gitferry.inventory_jobs import InventoryJobs
+from gitferry.metadata_return import build_metadata_return
 from gitferry.operations import OperationExecutor
 from gitferry.package_archive import _rename_noreplace, _sync_directory
 from gitferry.provisioning import BundleIntent
@@ -36,7 +38,7 @@ from gitferry.source_package import build_return_package, build_source_documents
 from gitferry.source_snapshot import SourceSnapshotError, capture_source
 from gitferry.state_codec import canonical_json, now, origin_id
 from gitferry.state_store import StateStore
-from gitferry.transport import write_transport
+from gitferry.transport import ManifestConflict, write_transport
 
 
 class SourceExportConflict(RuntimeError):
@@ -51,7 +53,7 @@ class _Selection(BaseModel):
 
 class _Request(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    version: Literal[1, 2, 3, 4, 5]
+    version: Literal[1, 2, 3, 4, 5, 6]
     mode: Literal["first-import", "return"] = "first-import"
     forward_package_id: str | None = None
     forward_package_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
@@ -76,16 +78,31 @@ def parse_export_request(value: Mapping[str, Any]) -> dict[str, Any]:
         request = _Request.model_validate(value).model_dump()
         if type(value.get("version")) is not int:
             raise ValueError("version must be an integer")
-        if request["version"] == 5:
+        if request["version"] in (5, 6):
             if request["mode"] != "return":
-                raise ValueError("version five is reserved for return packages")
+                raise ValueError("versions five and six are reserved for return packages")
             _identifier(request["forward_package_id"])
             if request["forward_package_digest"] is None:
                 raise ValueError("return export requires the forward package digest")
-            if request["include_metadata"] or request["include_members"]:
-                raise ValueError("return export currently supports Git refs only")
+            if request["version"] == 6 and (
+                request["inventory_id"] is not None or request["inventory_digest"] is not None
+            ):
+                raise ValueError("joint return uses the forward receipt rather than an inventory")
+            if request["include_metadata"] != (request["version"] == 6) or any(
+                request[key]
+                for key in (
+                    "include_members",
+                    "include_lfs",
+                    "include_wiki",
+                    "include_labels",
+                    "include_attachments",
+                    "include_releases",
+                    "include_release_assets",
+                )
+            ):
+                raise ValueError("return selection does not match the supported package version")
         elif request["mode"] != "first-import":
-            raise ValueError("return mode requires version five")
+            raise ValueError("return mode requires version five or six")
         if request["version"] < 5:
             # Preserve the byte- and shape-compatible v1-v4 request contract.
             # Return-only fields were introduced with application package v5 and
@@ -239,7 +256,7 @@ class SourceExports:
     def _inventory(
         self, request: dict[str, Any], *, reobserve: bool = False
     ) -> InventoryDocument | None:
-        if request["version"] in (1, 5):
+        if request["version"] in (1, 5, 6):
             return None  # Existing bounded exports remain explicit legacy selections.
         try:
             service = InventoryJobs(self.state, self.references)
@@ -385,7 +402,7 @@ class SourceExports:
             raise SourceExportConflict("source connection evidence changed")
         token = references.token(profile.credential_ref)
         context, _ = references.tls(profile.ca_ref)
-        if request["version"] == 5:
+        if request["version"] in (5, 6):
             return self._capture_return(
                 job, work, profile.base_url, evidence["login"], token, context
             )
@@ -611,7 +628,7 @@ class SourceExports:
         token: str,
         context: ssl.SSLContext,
     ) -> PackageArtifact:
-        """Build v5 only from the admitted forward package and immutable local observations."""
+        """Build return facts from admitted forward bytes, local evidence and a live B capture."""
 
         from gitferry.package_admission import PackageAdmissions
         from gitferry.package_inventory import expected_git_refs, read_inventory
@@ -645,6 +662,9 @@ class SourceExports:
             or forward.document["recipient"]["instance_key"] != request["source_instance_key"]
         ):
             raise SourceExportConflict("return export direction differs from the forward package")
+        # A Git-only return stays byte-compatible with the v5 contract.
+        joint = request.get("version") == 6
+        forward_metadata = load_package_metadata(forward) if joint else None
 
         forward_by_scope = {
             selected["repository"]: selected for selected in forward.document["repositories"]
@@ -749,10 +769,83 @@ class SourceExports:
             forward_package_digest=forward_digest,
             repositories=repositories,
             limitations=[
-                "Git return carries selected ordinary refs only; "
-                "LFS and wiki return are not yet supported."
+                "Git return carries selected ordinary refs only; LFS and wiki return are not yet "
+                "supported."
             ],
         )
+        if forward_metadata is not None:
+            snapshot = capture_source(
+                base_url,
+                token,
+                context,
+                request["repositories"],
+                include_metadata=True,
+                include_members=False,
+            )
+            carrier, captured = build_source_documents(
+                self.state,
+                snapshot,
+                export_id=job["export_id"],
+                created_at=job["created_at"],
+                source=request["source_instance_key"],
+                recipient=request["recipient_instance_key"],
+                include_metadata=True,
+            )
+            if captured is None:
+                raise SourceExportConflict("selected metadata capture is unavailable")
+            try:
+                returned = build_metadata_return(self.state, forward_metadata, captured)
+            except (KeyError, ManifestConflict) as exc:
+                raise SourceExportConflict(
+                    "return metadata conflicts with the forward copy"
+                ) from exc
+            included_issues = {
+                (
+                    item["origin"]["instance_key"],
+                    item["origin"]["repository"],
+                    item["origin"]["global_id"],
+                )
+                for item in returned["objects"]
+                if item["origin"]["object_type"] == "issue"
+            }
+            descriptor = carrier["metadata"]
+            descriptor["issue_authors"] = [
+                entry
+                for entry in descriptor["issue_authors"]
+                if (
+                    entry["origin"]["instance_key"],
+                    entry["origin"]["repository"],
+                    entry["origin"]["global_id"],
+                )
+                in included_issues
+            ]
+            selected_authors = [item["author"] for item in descriptor["issue_authors"]] + [
+                item["author"]
+                for item in returned["objects"]
+                if item["origin"]["object_type"] == "issue_comment"
+            ]
+            author_keys = {
+                (author["realm_key"], author["login"], author["external_id"], author["ou_path"])
+                for author in selected_authors
+            }
+            returned["identity_claims"] = [
+                claim
+                for claim in returned["identity_claims"]
+                if (claim["realm_key"], claim["login"], claim["external_id"], claim["ou_path"])
+                in author_keys
+            ]
+            metadata = write_transport(directory / "metadata", returned)
+            descriptor["digest_sha256"] = metadata.digest_sha256
+            realm_keys = {key[0] for key in author_keys}
+            package.update(
+                schema_version=6,
+                metadata=descriptor,
+                realms=[realm for realm in carrier["realms"] if realm["realm_key"] in realm_keys],
+            )
+            package["limitations"].append(
+                "Joint return captures issues and normal comments; native creation times, "
+                "label changes, attachments, releases and release assets are not returned yet."
+            )
         return write_package(directory, package)
 
 

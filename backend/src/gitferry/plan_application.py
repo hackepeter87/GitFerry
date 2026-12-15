@@ -168,15 +168,20 @@ def parse_plan_request(value: Mapping[str, Any]) -> PlanRequest:
     if parsed.mode == "return":
         if parsed.version != 2:
             raise PlanConflict("return plans require request version 2")
-        if not parsed.repositories or parsed.metadata or parsed.content:
-            raise PlanConflict("return plans support selected Git repositories only")
+        if not parsed.repositories or parsed.package_ref is None:
+            raise PlanConflict("return plans require selected repositories and an owned package")
+        if (parsed.metadata or parsed.content) and parsed.package_digest is None:
+            raise PlanConflict("metadata return requires an admitted package digest")
+        scopes = {item.repository for item in parsed.repositories}
+        if any(item.repository not in scopes for item in parsed.metadata) or any(
+            item.repository not in scopes for item in parsed.content
+        ):
+            raise PlanConflict("return metadata belongs to an unselected repository")
         for selected_repo in parsed.repositories:
             if (selected_repo.return_comparison or selected_repo.comparison) is None or (
                 selected_repo.return_repository_id or selected_repo.target_repository_id
             ) is None:
                 raise PlanConflict("return repository is missing identity or comparison facts")
-            if selected_repo.bundle is None or parsed.package_ref is None:
-                raise PlanConflict("return repository requires an owned bundle package")
     elif parsed.version != 1:
         raise PlanConflict("invalid plan selection; version 2 plans require return mode")
     elif any(
@@ -385,8 +390,15 @@ def prepare_transfer_plan(
     expected_profile_revision: int | None = None,
     content_inventory: dict[str, Any] | None = None,
     native_payloads: list[dict[str, Any]] | None = None,
+    reviewed_metadata_return: bool = False,
 ) -> dict[str, Any]:
     request = parse_plan_request(value)
+    if (
+        request.mode == "return"
+        and (request.metadata or request.content)
+        and not reviewed_metadata_return
+    ):
+        raise PlanConflict("prepare metadata return through local package review")
     with state.read_connection() as connection:
         profile = connection.execute(
             "SELECT revision FROM connection_profiles WHERE instance_key=?",
@@ -403,11 +415,12 @@ def prepare_transfer_plan(
     digest = hashlib.sha256(evidence["approved_identity"].encode()).hexdigest()
     operations: dict[str, OperationRecord] = {}
     dependencies: dict[str, list[str]] = {}
+    return_refs: dict[str, list[str]] = {}
     if request.mode == "return":
         for item in sorted(request.repositories, key=lambda selected: selected.repository):
             comparison = item.return_comparison or item.comparison
             repository_id = item.return_repository_id or item.target_repository_id
-            if comparison is None or repository_id is None or item.bundle is None:
+            if comparison is None or repository_id is None:
                 raise PlanConflict("return repository facts are incomplete")
             try:
                 origin = state.get_origin(item.repository_origin_id)
@@ -436,6 +449,8 @@ def prepare_transfer_plan(
             if comparison_plan.conflicts:
                 raise PlanConflict("return ref comparison has conflicts")
             for change in comparison_plan.changes:
+                if item.bundle is None:
+                    raise PlanConflict("changed return refs require an owned bundle")
                 operation = prepare_git_ref_operation(
                     state,
                     origin_id=origin.id,
@@ -451,36 +466,16 @@ def prepare_transfer_plan(
                 )
                 operations[operation.operation_id] = operation
                 dependencies[operation.operation_id] = []
-        inventory = {
-            "request": request.model_dump(mode="json"),
-            "included_operations": sorted({o.operation_type for o in operations.values()}),
-            "inventory_complete": False,
-            "content_inventory": content_inventory,
-            "limitations": [
-                "Return plans support only branch/tag fast-forward changes",
-                "Ref deletion and force updates are not supported",
-                *request.source_limitations,
-            ],
-        }
-        required_bytes = 64 * 1024 * 1024 + 3 * sum(
-            item.bundle.size for item in request.repositories if item.bundle
-        )
-        return PlanService(state).create(
-            target_instance_key=request.target_instance_key,
-            profile_revision=profile["revision"],
-            evidence_digest=digest,
-            round_key=request.round_key,
-            inventory=inventory,
-            operation_ids=list(operations),
-            dependencies=dependencies,
-            required_bytes=required_bytes,
-        )
-    for item in sorted(request.repositories, key=lambda selected: selected.repository):
-        prepared, graph = prepare_provisioning_operations(
-            state, item.provisioning(request.target_instance_key)
-        )
-        operations.update({operation.operation_id: operation for operation in prepared})
-        dependencies.update(graph)
+                return_refs.setdefault(item.repository, []).append(operation.operation_id)
+        if native_payloads is not None:
+            raise PlanConflict("return plans do not provision native payloads")
+    else:
+        for item in sorted(request.repositories, key=lambda selected: selected.repository):
+            prepared, graph = prepare_provisioning_operations(
+                state, item.provisioning(request.target_instance_key)
+            )
+            operations.update({operation.operation_id: operation for operation in prepared})
+            dependencies.update(graph)
     if native_payloads is not None:
         from gitferry.native_operations import prepare_native_operations
 
@@ -537,6 +532,8 @@ def prepare_transfer_plan(
                 )
     for operation in operations.values():
         parents = dependencies.setdefault(operation.operation_id, [])
+        if request.mode == "return" and operation.operation_type != "push_git_ref":
+            parents.extend(return_refs.get(operation.target_repository_scope, ()))
         if operation.operation_type in (
             "create_issue",
             "update_issue",
@@ -658,12 +655,27 @@ def prepare_transfer_plan(
         ),
         "inventory_complete": False,
         "content_inventory": content_inventory,
-        "limitations": [
-            "Selected explicit inputs only; not a complete remote inventory",
-            "Native historical creation timestamps are not restored",
-            "No general exactly-once guarantee or atomic comment PATCH precondition",
-            *request.source_limitations,
-        ],
+        "limitations": (
+            [
+                "Return plans support only branch/tag fast-forward changes",
+                "Ref deletion and force updates are not supported",
+                *(
+                    [
+                        "Native historical creation timestamps are not restored",
+                        "No general exactly-once guarantee or atomic comment PATCH precondition",
+                    ]
+                    if request.metadata or request.content
+                    else []
+                ),
+            ]
+            if request.mode == "return"
+            else [
+                "Selected explicit inputs only; not a complete remote inventory",
+                "Native historical creation timestamps are not restored",
+                "No general exactly-once guarantee or atomic comment PATCH precondition",
+            ]
+        )
+        + request.source_limitations,
     }
     native_bytes = 0
     if native_payloads is not None:

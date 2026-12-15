@@ -32,6 +32,7 @@ const selectedForwardPackage = ref("");
 const recipientKey = ref("");
 const reviewedInventory = ref<{ inventory_id: string; digest: string } | null>(null);
 const includeMetadata = ref(true);
+const returnMetadata = ref(false);
 const includeMembers = ref(false);
 const includeLfs = ref(false);
 const includeWiki = ref(false);
@@ -91,7 +92,7 @@ function makeRequest(): SourceExportRequest | null {
   if (mode.value === "return") {
     if (!selectedForward.value) return null;
     return {
-      version: 5,
+      version: returnMetadata.value ? 6 : 5,
       mode: "return",
       forward_package_id: selectedForward.value.package_id,
       forward_package_digest: selectedForward.value.digest_sha256,
@@ -99,7 +100,7 @@ function makeRequest(): SourceExportRequest | null {
       source_profile_revision: profile.revision,
       recipient_instance_key: recipientKey.value,
       repositories,
-      include_metadata: false,
+      include_metadata: returnMetadata.value,
       include_members: false,
     };
   }
@@ -237,7 +238,9 @@ function formatSize(size: number | null): string {
         <option v-for="receipt in readyForwardPackages" :key="receipt.package_id" :value="receipt.package_id">{{ receipt.package_id }} (local file {{ receipt.package_ref }})</option>
       </select>
       <p class="supporting">Only locally received and validated package receipts are offered. The package digest and repository mappings remain local facts.</p>
-      <p v-if="selectedForward" class="supporting">Forward digest: <code>{{ selectedForward.digest_sha256 }}</code>. Return exports currently include ordinary Git refs only.</p>
+      <p v-if="selectedForward" class="supporting">Forward digest: <code>{{ selectedForward.digest_sha256 }}</code>.</p>
+      <label><input v-model="returnMetadata" type="checkbox" :disabled="saving"> Include issue and normal comment changes</label>
+      <p class="supporting">Issue and comment changes require a confirmed forward import. Labels, attachments, releases and release assets are outside this return selection.</p>
     </template>
     <fieldset v-if="mode === 'first-import'" class="export-options">
       <legend>Archive contents</legend>

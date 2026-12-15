@@ -5,10 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 
-from gitferry.application_package import PackageArtifact, PackageError
+from gitferry.application_package import PackageArtifact, PackageError, load_package_metadata
 from gitferry.state_codec import canonical_json, now, origin_id
 from gitferry.state_store import StateStore
-from gitferry.transport import load_transport
 from gitferry.transport_state import (
     _check_endpoint,
     _insert_origin,
@@ -20,7 +19,7 @@ from gitferry.transport_state import (
 def record_source_capture(state: StateStore, artifact: PackageArtifact, export_id: str) -> None:
     """Freeze origins, source replicas, baselines, manifest and capture status together."""
     document = artifact.document
-    metadata = load_transport(artifact.directory / "metadata") if document.get("metadata") else None
+    metadata = load_package_metadata(artifact) if document.get("metadata") else None
     sender = document["sender"]["instance_key"]
     recipient = document["recipient"]["instance_key"]
     with state.transaction() as connection:
@@ -48,10 +47,10 @@ def record_source_capture(state: StateStore, artifact: PackageArtifact, export_i
             or (metadata is not None) != request["include_metadata"]
         ):
             raise PackageError("captured package disagrees with local export intent")
-        if request["version"] == 5:
+        if request["version"] in (5, 6):
             if (
                 request.get("mode") != "return"
-                or document["schema_version"] != 5
+                or document["schema_version"] != request["version"]
                 or document.get("mode") != "return"
                 or document.get("forward_reference")
                 != {
@@ -60,6 +59,10 @@ def record_source_capture(state: StateStore, artifact: PackageArtifact, export_i
                 }
             ):
                 raise PackageError("captured return package disagrees with local export intent")
+            if metadata is not None:
+                _record_in_connection(
+                    connection, metadata, local_instance_key=sender, direction="exported"
+                )
             connection.execute(
                 "UPDATE source_exports SET status='captured', package_digest=?, "
                 "error_code=NULL, updated_at=? WHERE export_id=?",

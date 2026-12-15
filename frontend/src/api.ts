@@ -225,7 +225,7 @@ export interface SourceExportRepository {
 }
 
 export interface SourceExportRequest {
-  version: 1 | 2 | 3 | 4 | 5;
+  version: 1 | 2 | 3 | 4 | 5 | 6;
   mode?: "first-import" | "return";
   forward_package_id?: string;
   forward_package_digest?: string;

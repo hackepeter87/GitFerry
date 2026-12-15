@@ -22,7 +22,7 @@ def setup_state(tmp_path: Path) -> tuple[StateStore, str]:
     return state, origin.id
 
 
-def prepare(state: StateStore, origin_id: str):
+def prepare(state: StateStore, origin_id: str, *, bundle_sha256: str = "c" * 64):
     return prepare_git_ref_operation(
         state,
         origin_id=origin_id,
@@ -33,7 +33,7 @@ def prepare(state: StateStore, origin_id: str):
         original_oid="a" * 40,
         desired_oid="b" * 40,
         bundle_member="bundles/repo.bundle",
-        bundle_sha256="c" * 64,
+        bundle_sha256=bundle_sha256,
         bundle_size=4,
     )
 
@@ -69,7 +69,10 @@ def test_confirmed_replay_does_not_call_remote_again(tmp_path: Path) -> None:
         )
 
     assert execute_git_ref_operation(state, operation.operation_id, remote).status == "confirmed"
-    assert execute_git_ref_operation(state, operation.operation_id, remote).status == "confirmed"
+    repackaged = prepare(state, origin, bundle_sha256="d" * 64)
+    assert repackaged.operation_id == operation.operation_id
+    assert repackaged.intent == operation.intent
+    assert execute_git_ref_operation(state, repackaged.operation_id, remote).status == "confirmed"
     assert calls == 1
 
 

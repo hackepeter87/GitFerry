@@ -78,6 +78,25 @@ def prepare_git_ref_operation(
         "ruleset": "git-refs",
         "ruleset_version": ruleset_version,
     }
+    try:
+        existing = state.get_operation(operation_id)
+    except KeyError:
+        pass
+    else:
+        if (
+            existing.status == "confirmed"
+            and existing.operation_type == "push_git_ref"
+            and (existing.origin_id, existing.target_instance_key, existing.target_repository_scope)
+            == (origin_id, target_instance_key, repository_scope)
+            and all(
+                existing.intent.get(key) == value
+                for key, value in intent.items()
+                if key != "bundle"
+            )
+        ):
+            # A larger return can carry the already-confirmed ref in a different
+            # bundle. Keep the original confirmation rather than rebinding its bytes.
+            return existing
     return state.prepare_operation(
         operation_id=operation_id,
         origin_id=origin_id,

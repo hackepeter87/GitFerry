@@ -1,0 +1,37 @@
+# ADR 0030: Bind metadata and Git returns to the same forward package
+
+## Status
+
+Proposed for 0.5.0
+
+## Context
+
+The Git return in [ADR 0029](0029-controlled-git-ref-return.md) and the portable issue/comment
+manifests already establish stable local identities. A combined return needs one local review
+and one execution graph. Applying a Git package and a metadata manifest independently would
+allow a write from one package to proceed before checking whether the other package describes
+the same repositories or forward transfer.
+
+## Decision
+
+- Application-package v6 carries the v5 Git comparison and an embedded v2 metadata return
+  manifest. Keep Git-only v5 and the earlier forward package contracts unchanged. Both return
+  references must resolve to the original local forward package and its exact embedded manifest.
+- Compare observed B content against the B import confirmed from the write journal. Build a
+  desired A update from the immutable A baseline plus the fields actually changed on B. A
+  later live read cannot substitute for a missing import observation. Omission does not delete.
+- Use the original local replica for existing objects. A newly captured B origin can create
+  an A replica only in a selected and mapped repository, with the intended parent and an
+  approved local binding for the author. A package claim cannot establish local authority.
+- Prepare and preflight Git and metadata together. Order the operations by dependencies in the
+  reviewed plan, persist confirmed operations in the existing journal, and halt on unknown
+  results. Repackaging a confirmed Git change can reuse its original journal evidence without
+  rebinding the bundle bytes to that operation.
+
+## Consequences
+
+The first implementation slice covers issue and normal-comment changes. The 0.5.0 acceptance
+still requires the agreed portable metadata classes and their class-specific comparison,
+payload, parent, author and recovery evidence. The operation graph does not provide a
+transaction across Gitea API calls. Native creation times are separate from origin times, and a
+Gitea metadata preflight can race an external writer before a PATCH.

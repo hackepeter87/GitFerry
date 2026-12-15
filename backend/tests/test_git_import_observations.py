@@ -129,9 +129,10 @@ def test_observation_requires_matching_receipt_and_repository_origin(tmp_path: P
         )
 
 
-def test_plan_adapter_freezes_confirmed_forward_import_refs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("empty", [False, True])
+def test_plan_adapter_freezes_confirmed_forward_import_refs(tmp_path: Path, empty: bool) -> None:
     state, origin_id = _state(tmp_path)
-    refs = {"refs/heads/main": "1" * 40}
+    refs = {} if empty else {"refs/heads/main": "1" * 40}
 
     class Bundles:
         def _verify_repository_id(self, repository: str, repository_id: str) -> None:
@@ -139,6 +140,12 @@ def test_plan_adapter_freezes_confirmed_forward_import_refs(tmp_path: Path) -> N
 
         def check_remote(self, repository: str, **_: Any) -> dict[str, str]:
             assert repository == "acme/repo"
+            return refs
+
+        def read_repository_refs(
+            self, repository: str, *, expected_repository_id: str
+        ) -> dict[str, str]:
+            self._verify_repository_id(repository, expected_repository_id)
             return refs
 
     request = parse_plan_request(
@@ -154,7 +161,9 @@ def test_plan_adapter_freezes_confirmed_forward_import_refs(tmp_path: Path) -> N
                     "organization": "acme",
                     "repository_origin_id": origin_id,
                     "repository": "acme/repo",
-                    "bundle": {
+                    "bundle": None
+                    if empty
+                    else {
                         "member": "repositories/acme/repo.bundle",
                         "sha256": "b" * 64,
                         "size": 1,
@@ -167,6 +176,8 @@ def test_plan_adapter_freezes_confirmed_forward_import_refs(tmp_path: Path) -> N
     adapter = GiteaPlanAdapter(state, paths)
     adapter.request = request
     adapter.forward_package = ("forward-1", "a" * 64)
+    if empty:
+        adapter.forward_empty_repositories = frozenset({"acme/repo"})
     adapter.bundles = Bundles()  # type: ignore[assignment]
 
     adapter._record_git_import_observation(request.repositories[0])
@@ -177,6 +188,16 @@ def test_plan_adapter_freezes_confirmed_forward_import_refs(tmp_path: Path) -> N
         ).observed
         == refs
     )
+    if empty:
+        # A later read sees offline work but cannot replace the original observation.
+        refs = {"refs/heads/offline": "1" * 40}
+        adapter._record_git_import_observation(request.repositories[0])
+        assert (
+            state.get_git_import_observation(
+                forward_package_id="forward-1", origin_id=origin_id, target_instance_key="b"
+            ).observed
+            == {}
+        )
 
 
 def test_direct_plan_does_not_require_portable_package_evidence(tmp_path: Path) -> None:

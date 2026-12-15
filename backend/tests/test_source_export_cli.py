@@ -102,8 +102,12 @@ def test_exports_reject_malformed_repository_without_leaking_input(
     assert "not-a-selection" not in output
 
 
-def test_exports_prepare_supports_bounded_git_return_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("with_metadata", [False, True])
+def test_exports_prepare_supports_bounded_return_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    with_metadata: bool,
 ) -> None:
     service = configure_source(tmp_path)
     monkeypatch.setenv("GITFERRY_PACKAGE_DIR", str(tmp_path / "packages"))
@@ -132,13 +136,14 @@ def test_exports_prepare_supports_bounded_git_return_mode(
                 "a" * 64,
                 "--export-id",
                 "synthetic-return",
+                *(["--include-metadata"] if with_metadata else []),
             ]
         )
         == 0
     )
     prepared = json.loads(capsys.readouterr().out)
     assert prepared["request"] == {
-        "version": 5,
+        "version": 6 if with_metadata else 5,
         "mode": "return",
         "forward_package_id": "forward-1",
         "forward_package_digest": "a" * 64,
@@ -146,7 +151,7 @@ def test_exports_prepare_supports_bounded_git_return_mode(
         "source_profile_revision": 1,
         "recipient_instance_key": "b",
         "repositories": [{"repository": "synthetic/selected", "global_id": "7"}],
-        "include_metadata": False,
+        "include_metadata": with_metadata,
         "include_members": False,
         "include_lfs": False,
         "include_wiki": False,
@@ -159,7 +164,7 @@ def test_exports_prepare_supports_bounded_git_return_mode(
     }
 
 
-@pytest.mark.parametrize("option", ["--include-metadata", "--include-members", "--inventory-id"])
+@pytest.mark.parametrize("option", ["--include-members", "--inventory-id"])
 def test_exports_reject_incompatible_return_options(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], option: str
 ) -> None:

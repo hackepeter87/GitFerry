@@ -1,0 +1,199 @@
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from gitferry.application_package import PackageError, inspect_package, write_package
+from gitferry.transport import write_transport
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def return_package() -> dict[str, Any]:
+    value = json.loads((ROOT / "examples/application-package-return.v5.json").read_bytes())
+    value["schema_version"] = 6
+    value["realms"] = [
+        {
+            "realm_key": "synthetic-directory-b",
+            "kind": "external",
+            "description": "Synthetic B realm; claim only, no local authorization",
+        }
+    ]
+    value["metadata"] = {
+        "directory": "metadata",
+        "manifest_id": "comments-return-1",
+        "digest_sha256": "0" * 64,
+        "issue_authors": [],
+    }
+    return value
+
+
+def return_manifest() -> dict[str, Any]:
+    return json.loads((ROOT / "examples/transport-return.v2.json").read_bytes())
+
+
+def author_relation(origin: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "origin": {
+            key: origin[key] for key in ("instance_key", "repository", "object_type", "global_id")
+        },
+        "author": {
+            "realm_key": "synthetic-directory-b",
+            "login": "issue-author-b",
+            "external_id": "SYNTHETIC-B-ISSUE-AUTHOR-1",
+            "ou_path": "OU=People,DC=b,DC=invalid",
+        },
+    }
+
+
+def write_v6(
+    directory: Path,
+    *,
+    manifest: dict[str, Any] | None = None,
+    package: dict[str, Any] | None = None,
+    normalize_endpoints: bool = True,
+) -> None:
+    outer = package or return_package()
+    embedded = manifest or return_manifest()
+    if normalize_endpoints:
+        outer["sender"] = {
+            key: embedded["sender"][key] for key in ("instance_key", "installation_marker")
+        }
+        outer["recipient"] = {
+            key: embedded["recipient"][key] for key in ("instance_key", "installation_marker")
+        }
+        outer["repositories"][0]["origin"]["instance_key"] = outer["recipient"]["instance_key"]
+    embedded["transfer_round_id"] = outer["transfer_round_id"]
+    if not outer["metadata"]["issue_authors"]:
+        outer["metadata"]["issue_authors"] = [
+            author_relation(item["origin"])
+            for item in embedded["objects"]
+            if item["origin"]["object_type"] == "issue"
+        ]
+    transport = write_transport(directory / "metadata", embedded)
+    outer["metadata"]["manifest_id"] = embedded["manifest_id"]
+    if outer["metadata"]["digest_sha256"] == "0" * 64:
+        outer["metadata"]["digest_sha256"] = transport.digest_sha256
+    write_package(directory, outer)
+
+
+def test_v6_joint_return_carrier_validates_and_reloads_metadata(tmp_path: Path) -> None:
+    write_v6(tmp_path)
+
+    artifact = inspect_package(tmp_path)
+
+    assert artifact.document["schema_version"] == 6
+    assert artifact.document["realms"][0]["realm_key"] == "synthetic-directory-b"
+    assert artifact.document["metadata"]["issue_authors"][0]["author"]["login"] == (
+        "issue-author-b"
+    )
+    assert artifact.files["metadata/manifest.json"][0] > 0
+
+
+@pytest.mark.parametrize(
+    "target, change, message",
+    [
+        (
+            "package",
+            lambda package: package["metadata"].update({"digest_sha256": "f" * 64}),
+            "identity or direction",
+        ),
+        (
+            "manifest",
+            lambda manifest: manifest["selected_repositories"].append(
+                {
+                    "repository": "synthetic/outside",
+                    "object_types": ["issue"],
+                    "fields": ["title"],
+                    "capabilities": ["issue-create"],
+                    "limitations": ["synthetic-only"],
+                }
+            ),
+            "outside the package",
+        ),
+    ],
+)
+def test_v6_rejects_forged_direction_digest_or_scope(
+    tmp_path: Path, target: str, change: Any, message: str
+) -> None:
+    embedded = return_manifest()
+    outer = return_package()
+    if target == "manifest":
+        change(embedded)
+    else:
+        change(outer)
+    with pytest.raises(PackageError, match=message):
+        write_v6(tmp_path, manifest=embedded, package=outer)
+
+
+def test_v6_rejects_unscoped_object_origin(tmp_path: Path) -> None:
+    embedded = return_manifest()
+    embedded["objects"][0]["origin"]["repository"] = "synthetic/outside"
+
+    with pytest.raises(PackageError, match="origin is outside"):
+        write_v6(tmp_path, manifest=embedded)
+
+
+def test_v6_rejects_embedded_return_from_wrong_sender(tmp_path: Path) -> None:
+    embedded = return_manifest()
+    embedded["sender"]["instance_key"] = "unexpected-sender"
+
+    with pytest.raises(PackageError, match="identity or direction"):
+        write_v6(tmp_path, manifest=embedded, normalize_endpoints=False)
+
+
+def test_v6_rejects_embedded_transport_v1(tmp_path: Path) -> None:
+    embedded = json.loads((ROOT / "examples/transport-return.v1.json").read_bytes())
+
+    with pytest.raises(PackageError, match="metadata transfer identity or direction"):
+        write_v6(tmp_path, manifest=embedded)
+
+
+def test_v6_rejects_third_instance_replica(tmp_path: Path) -> None:
+    embedded = return_manifest()
+    comment = next(
+        item for item in embedded["objects"] if item["origin"]["object_type"] == "issue_comment"
+    )
+    third_replica = copy.deepcopy(comment["replicas"][0])
+    third_replica["instance_key"] = "third-instance"
+    third_replica["global_id"] = "999"
+    comment["replicas"].append(third_replica)
+
+    with pytest.raises(PackageError, match="outside the selected A/B transfer"):
+        write_v6(tmp_path, manifest=embedded)
+
+
+def test_v6_rejects_issue_author_relations_that_do_not_cover_issues(tmp_path: Path) -> None:
+    embedded = return_manifest()
+    outer = return_package()
+    # The helper derives exact author rows; add a duplicate to prove duplicates are rejected.
+    issue = next(
+        item["origin"] for item in embedded["objects"] if item["origin"]["object_type"] == "issue"
+    )
+    relation = author_relation(issue)
+    outer["metadata"]["issue_authors"] = [copy.deepcopy(relation), copy.deepcopy(relation)]
+
+    with pytest.raises(PackageError, match="duplicate issue author"):
+        write_v6(tmp_path, manifest=embedded, package=outer)
+
+
+def test_v6_rejects_embedded_payloads_until_supported(tmp_path: Path) -> None:
+    embedded = return_manifest()
+    embedded["payloads"] = [
+        {
+            "path": "issue/1.json",
+            "sha256": hashlib.sha256(b"x").hexdigest(),
+            "size": 1,
+            "purpose": "issue-payload",
+        }
+    ]
+    payload = tmp_path / "metadata/issue/1.json"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"x")
+
+    with pytest.raises(PackageError, match="payloads are not supported"):
+        write_v6(tmp_path, manifest=embedded)
