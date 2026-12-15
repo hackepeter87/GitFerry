@@ -960,7 +960,6 @@ def apply_joint_return() -> dict[str, Any]:
             existing_comment_item["origin"]["repository"],
             "comment",
             existing_comment_item["origin"]["global_id"],
-            parent_origin_id=issue_origin_id,
         ),
         "source",
     )
@@ -1022,7 +1021,6 @@ def apply_joint_return() -> dict[str, Any]:
             new_comment_item["origin"]["repository"],
             "comment",
             new_comment_item["origin"]["global_id"],
-            parent_origin_id=issue_origin_id,
         ),
         "source",
     )
@@ -1181,6 +1179,8 @@ def main() -> None:
                 for frame in traceback.extract_tb(error.__traceback__)
             ],
         }
+        if isinstance(error, httpx.HTTPStatusError):
+            evidence["http_status"] = error.response.status_code
         print("GITFERRY_PROBE_ERROR " + json.dumps(evidence), file=sys.stderr)
         raise SystemExit(1) from None
 

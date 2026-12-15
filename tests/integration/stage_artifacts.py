@@ -38,11 +38,13 @@ _ROOT_FILES = {
     "workflow-cleanup.json",
 }
 _DIAGNOSTIC_FILES = {"compose-ps.json", "compose-images.json", "compose.log"}
+_WORKER_FAILURE = "git-return-worker-failure.json"
 _JSON_FILES = {
     "gitea-upgrade-report.json",
     "report.json",
     "workflow-cleanup.json",
     "run-metadata.json",
+    _WORKER_FAILURE,
 }
 _SENSITIVE_KEY = re.compile(
     r"(?:password|passwd|secret|token|session|cookie|csrf|authorization|private[_-]?key)", re.I
@@ -82,6 +84,12 @@ def _sanitize_json(value: Any) -> Any:
 def _copy_json(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     value = json.loads(source.read_text(encoding="utf-8"))
+    if source.name == _WORKER_FAILURE:
+        value = {
+            key: value[key]
+            for key in ("service", "mode", "exit_code", "exception_type", "frames", "http_status")
+            if key in value
+        }
     target.write_text(json.dumps(_sanitize_json(value), indent=2, sort_keys=True) + "\n")
 
 
@@ -144,7 +152,7 @@ def stage(results_root: Path, output: Path) -> int:
             for path in work.glob("browser-*.log"):
                 if _copy_allowed(path, destination / "work" / path.name, source):
                     copied += 1
-            for name in ("contract-gate.log", "run-metadata.json"):
+            for name in ("contract-gate.log", "run-metadata.json", _WORKER_FAILURE):
                 path = work / name
                 if _copy_allowed(path, destination / "work" / name, source):
                     copied += 1
