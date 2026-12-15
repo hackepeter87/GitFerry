@@ -49,7 +49,13 @@ class MetadataClient:
         self, repository: str, issue_index: int, label_ids: list[int]
     ) -> list[dict[str, Any]]:
         self.label_puts += 1
-        self.issue_labels = [{"id": identifier} for identifier in label_ids]
+        self.issue_labels = [
+            next(
+                (dict(label) for label in self.labels if label["id"] == identifier),
+                {"id": identifier},
+            )
+            for identifier in label_ids
+        ]
         return list(self.issue_labels)
 
     def list_assets(
@@ -238,8 +244,15 @@ def test_unknown_asset_resolution_checks_parent_and_bytes(tmp_path: Path) -> Non
     assert state.get_object_mapping(attachment.id, "b").target_global_id == "71"
 
 
+@pytest.mark.parametrize(
+    ("crash_after_write", "native_name"),
+    [(False, "priority"), (True, "priority"), (False, None), (False, "x" * 256)],
+    ids=["success", "reconciled", "missing-name", "untransportable-name"],
+)
 def test_new_issue_label_assignment_uses_mapped_origins_and_replays_without_put(
     tmp_path: Path,
+    crash_after_write: bool,
+    native_name: str | None,
 ) -> None:
     state, _, label = configured(tmp_path)
     issue = state.register_origin(OriginKey("a", "acme/repo", "issue", "13", 4))
@@ -254,11 +267,35 @@ def test_new_issue_label_assignment_uses_mapped_origins_and_replays_without_put(
     )
     state.add_object_mapping(issue.id, "b", "acme/repo", "52", target_issue_index=9)
     client = MetadataClient()
+    client.labels = [{"id": 41}] if native_name is None else [{"id": 41, "name": native_name}]
     app = MetadataApplication(state, client, tmp_path, max_bytes=1024)  # type: ignore[arg-type]
-    with OperationExecutor(state, "assign") as executor:
-        confirmed = app.apply(operation.operation_id, executor)
+    if crash_after_write:
+        with pytest.raises(RuntimeError, match="crash"):
+            with OperationExecutor(
+                state,
+                "assign",
+                after_remote_hook=lambda: (_ for _ in ()).throw(RuntimeError("crash")),
+            ) as executor:
+                app.apply(operation.operation_id, executor)
+        with OperationExecutor(state, "restart-assignment"):
+            pass
+        confirmed = resolve_unknown_metadata_operation(
+            state,
+            client,  # type: ignore[arg-type]
+            operation.operation_id,
+            target_global_id="52",
+            evidence="synthetic live assignment verification",
+        )
+    else:
+        with OperationExecutor(state, "assign") as executor:
+            confirmed = app.apply(operation.operation_id, executor)
     assert confirmed.status == "confirmed"
-    assert client.issue_labels == [{"id": 41}]
+    assert client.issue_labels == client.labels
+    evidence = state.operation_evidence(operation.operation_id)["events"][-1]["evidence"]
+    expected: dict[str, Any] = {"label_ids": [41]}
+    if native_name == "priority":
+        expected["labels"] = [native_name]
+    assert evidence["observed_state"] == expected
     with OperationExecutor(state, "replay-assignment") as executor:
         replay = app.apply(operation.operation_id, executor)
     assert replay.status == "confirmed"

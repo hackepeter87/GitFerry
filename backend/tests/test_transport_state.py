@@ -4,9 +4,15 @@ import json
 from pathlib import Path
 
 import pytest
-from gitferry.state_store import OriginKey, StateStore
+from gitferry.operations import OperationExecutor
+from gitferry.state_store import OriginKey, StateStore, TargetConfirmation
 from gitferry.transport import ManifestConflict, write_transport
-from gitferry.transport_state import admit_transport, confirm_import_observation, record_export
+from gitferry.transport_state import (
+    admit_transport,
+    get_import_observation,
+    record_confirmed_metadata_import,
+    record_export,
+)
 from test_transport_manifest import manifest
 from test_transport_manifest_v2 import manifest_v2
 
@@ -209,12 +215,38 @@ def test_return_export_uses_frozen_confirmed_import_observation(tmp_path: Path) 
     forward = write_transport(tmp_path / "forward", manifest())
     admitted = admit_transport(state, forward, local_instance_key="instance-b")
     values = manifest()["objects"][0]["comparison"]["current"]
-    confirm_import_observation(
-        state,
-        forward_manifest_id="manifest-forward-1",
-        origin_identifier=admitted.origin_ids[0],
-        observed=values,
-        target_native_created_at="2026-11-20T10:01:00Z",
+    origin = admitted.origin_ids[0]
+    state.prepare_operation(
+        operation_id="import-issue",
+        origin_id=origin,
+        target_instance_key="instance-b",
+        target_repository_scope="synthetic/selected",
+        operation_type="create_issue",
+        mapping_version=1,
+        baseline_id=None,
+        intent={"values": values},
+    )
+    arguments = {
+        "forward_manifest_id": "manifest-forward-1",
+        "forward_digest": forward.digest_sha256,
+        "operation_id": "import-issue",
+    }
+    with pytest.raises(ManifestConflict, match="confirmed create"):
+        record_confirmed_metadata_import(state, **arguments)
+    with OperationExecutor(state, "initial-import") as executor:
+        executor.execute(
+            "import-issue", lambda _: TargetConfirmation("31", 7, "2026-11-20T10:01:00Z")
+        )
+    with pytest.raises(ManifestConflict, match="matching received"):
+        record_confirmed_metadata_import(state, **{**arguments, "forward_digest": "0" * 64})
+    record_confirmed_metadata_import(state, **arguments)
+    state = configured_state(tmp_path / "b.sqlite3")
+    record_confirmed_metadata_import(state, **arguments)
+    assert (
+        get_import_observation(
+            state, forward_manifest_id="manifest-forward-1", origin_identifier=origin
+        )
+        == values
     )
     returned = manifest(manifest_id="manifest-return-observed")
     returned["mode"] = "return"
@@ -244,6 +276,59 @@ def test_return_export_uses_frozen_confirmed_import_observation(tmp_path: Path) 
     forged = write_transport(tmp_path / "forged", changed)
     with pytest.raises(ManifestConflict, match="confirmed import"):
         record_export(state, forged, local_instance_key="instance-b")
+
+
+def test_observation_includes_separately_confirmed_issue_labels(tmp_path: Path) -> None:
+    state = configured_state(tmp_path / "b.sqlite3")
+    document = manifest()
+    comparison = document["objects"][0]["comparison"]
+    comparison["current"]["labels"] = ["synthetic-label"]
+    comparison["original_baseline"]["labels"] = ["synthetic-label"]
+    artifact = write_transport(tmp_path / "forward", document)
+    (issue,) = admit_transport(state, artifact, local_instance_key="instance-b").origin_ids
+    scope = "synthetic/selected"
+    label = state.register_origin(OriginKey("instance-a", scope, "label", "2")).id
+    for operation_id, origin, kind, intent in (
+        ("label", label, "create_label", {"values": {"name": "synthetic-label"}}),
+        (
+            "issue",
+            issue,
+            "create_issue",
+            {"values": {**comparison["current"], "labels": []}},
+        ),
+        ("assign", issue, "assign_issue_labels", {"label_origin_ids": [label]}),
+    ):
+        state.prepare_operation(
+            operation_id=operation_id,
+            origin_id=origin,
+            target_instance_key="instance-b",
+            target_repository_scope=scope,
+            operation_type=kind,
+            mapping_version=1,
+            baseline_id=None,
+            intent=intent,
+        )
+    arguments = {
+        "forward_manifest_id": "manifest-forward-1",
+        "forward_digest": artifact.digest_sha256,
+        "operation_id": "issue",
+        "label_assignment_operation_id": "assign",
+    }
+    with OperationExecutor(state, "initial-import") as executor:
+        executor.execute("label", lambda _: TargetConfirmation("8", None))
+        executor.execute("issue", lambda _: TargetConfirmation("31", 7, "2026-11-20T10:01:00Z"))
+        with pytest.raises(ManifestConflict, match="label assignment is not confirmed"):
+            record_confirmed_metadata_import(state, **arguments)
+        executor.execute(
+            "assign",
+            lambda _: TargetConfirmation(
+                "31", 7, observed_state={"label_ids": [8], "labels": ["native-label"]}
+            ),
+        )
+    record_confirmed_metadata_import(state, **arguments)
+    assert get_import_observation(
+        state, forward_manifest_id="manifest-forward-1", origin_identifier=issue
+    ) == {**comparison["current"], "labels": ["native-label"]}
 
 
 def test_unknown_forward_reference_is_rejected_without_admission(tmp_path: Path) -> None:

@@ -428,6 +428,7 @@ def run_source_export_probe() -> dict[str, Any]:
         "comment_author_id",
         "target_author_ids",
         "comment_issue_url",
+        "confirmed_metadata_observations",
         "issue_url",
         "issue_html_url",
         "bundle_refs",

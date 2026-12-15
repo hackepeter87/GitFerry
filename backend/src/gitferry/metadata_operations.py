@@ -137,6 +137,7 @@ def resolve_unknown_metadata_operation(
     scope = operation.target_repository_scope
     intent = operation.intent
     target_issue_index: int | None = None
+    observed_state: dict[str, Any] | None = None
     if kind in ("create_label", "update_label"):
         matches = [
             value for value in client.list_labels(scope) if str(value.get("id")) == target_global_id
@@ -179,6 +180,7 @@ def resolve_unknown_metadata_operation(
         if actual_ids != expected_ids:
             raise OperationBlocked("target issue labels differ from the uncertain write")
         target_issue_index = issue.target_issue_index
+        observed_state = _label_assignment_observation(actual_ids, actual)
     else:
         parent = state.get_object_mapping(intent["parent_origin_id"], operation.target_instance_key)
         if parent.target_repository_scope != scope:
@@ -216,7 +218,22 @@ def resolve_unknown_metadata_operation(
         target_issue_index=target_issue_index,
         observed_intent=intent,
         evidence=evidence,
+        observed_state=observed_state,
     )
+
+
+def _label_assignment_observation(
+    label_ids: list[int], labels: list[dict[str, Any]]
+) -> dict[str, Any]:
+    observed: dict[str, Any] = {"label_ids": sorted(label_ids)}
+    names = [entry.get("name") for entry in labels]
+    if (
+        len(names) <= 100
+        and all(isinstance(name, str) and 0 < len(name) <= 255 for name in names)
+        and len(set(names)) == len(names)
+    ):
+        observed["labels"] = sorted(cast(str, name) for name in names)
+    return observed
 
 
 def _operation_id(
@@ -644,7 +661,7 @@ class MetadataApplication:
                 return TargetConfirmation(
                     issue.target_global_id,
                     issue.target_issue_index,
-                    observed_state={"label_ids": sorted(label_ids)},
+                    observed_state=_label_assignment_observation(label_ids, values),
                 )
             if kind == "create_release":
                 binding = self.state.get_identity_binding(operation.intent["author_binding_id"])

@@ -40,6 +40,7 @@ from gitferry.provisioning import (
 )
 from gitferry.runtime import RuntimePaths
 from gitferry.state_store import OperationBlocked, OperationRecord, StateStore, TargetConfirmation
+from gitferry.transport_state import record_confirmed_metadata_import
 
 
 class GiteaPlanAdapter:
@@ -62,6 +63,7 @@ class GiteaPlanAdapter:
         self.native_payloads: list[dict[str, Any]] | None = None
         self.metadata_apps: dict[str, MetadataApplication] = {}
         self.forward_package: tuple[str, str] | None = None
+        self.forward_metadata: tuple[str, str] | None = None
         # Imported lazily so the existing issue/comment operations remain independent.
         from gitferry.gitea_bundles import GiteaBundlePusher
 
@@ -107,6 +109,7 @@ class GiteaPlanAdapter:
         self.content_inventory = None
         self.native_payloads = None
         self.forward_package = None
+        self.forward_metadata = None
         if request.package_digest is not None:
             from gitferry.package_admission import PackageAdmissions
 
@@ -119,6 +122,9 @@ class GiteaPlanAdapter:
             )
             self.content_inventory = read_inventory(artifact.directory, artifact.document)
             self.forward_package = (str(artifact.document["package_id"]), artifact.digest_sha256)
+            metadata = artifact.document.get("metadata")
+            if request.mode == "first-import" and metadata is not None:
+                self.forward_metadata = (metadata["manifest_id"], metadata["digest_sha256"])
             if artifact.document["schema_version"] in (3, 4):
                 self.native_payloads = [
                     {key: item[key] for key in ("repository", "lfs", "wiki")}
@@ -615,6 +621,8 @@ class GiteaPlanAdapter:
         # PlanService stored the dependency order, independent of input ordering.
         metadata_ids = {item.operation_id for item in self._metadata(plan)}
         content_ids = {item.operation_id for item in self._portable_content(plan)}
+        metadata_creates: list[OperationRecord] = []
+        issue_labels: dict[str, str] = {}
         for step in plan["operations"]:
             operation = self.state.get_operation(step["operation_id"])
             if operation.operation_id in content_ids:
@@ -623,6 +631,8 @@ class GiteaPlanAdapter:
                 )
                 if result.status != "confirmed":
                     raise OperationBlocked("portable content operation needs local resolution")
+                if result.operation_type == "assign_issue_labels":
+                    issue_labels[result.origin_id] = result.operation_id
                 continue
             if operation.operation_id not in metadata_ids:
                 continue
@@ -637,6 +647,18 @@ class GiteaPlanAdapter:
                 )
             if result.status != "confirmed":
                 raise OperationBlocked("metadata operation needs local resolution")
+            if result.operation_type in ("create_issue", "create_comment"):
+                metadata_creates.append(result)
+        if self.forward_metadata is not None:
+            manifest_id, digest = self.forward_metadata
+            for created in metadata_creates:
+                record_confirmed_metadata_import(
+                    self.state,
+                    forward_manifest_id=manifest_id,
+                    forward_digest=digest,
+                    operation_id=created.operation_id,
+                    label_assignment_operation_id=issue_labels.get(created.origin_id),
+                )
 
     def _record_git_import_observation(self, repository: Any) -> None:
         """Freeze the exact target refs after a confirmed forward bundle import."""

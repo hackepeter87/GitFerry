@@ -27,11 +27,13 @@ from gitferry.auth import AuthService
 from gitferry.connection_probe import LocalReferences, approve_connection, probe_connection
 from gitferry.connection_profiles import ConnectionProfile, ProfileService
 from gitferry.gitea_plan_adapter import GiteaPlanAdapter
+from gitferry.issue_operations import issue_values
 from gitferry.package_admission import PackageAdmissionConflict, PackageAdmissions
 from gitferry.plan_runner import PlanRunner
 from gitferry.runtime import RuntimePaths
 from gitferry.state_store import StateStore
 from gitferry.transfer_plans import PlanService
+from gitferry.transport_state import get_import_observation
 from native_browser_fixture import verify as verify_native_browser
 
 ROOT = Path("/state/package-admission")
@@ -841,6 +843,38 @@ def browser_result() -> dict[str, Any]:
     issue = remote("GET", "/repos/source-export-lab/selected/issues/1")
     comments = remote("GET", "/repos/source-export-lab/selected/issues/1/comments")
     artifact = service.artifact(PACKAGE_REF)
+    manifest_id = artifact.document["metadata"]["manifest_id"]
+    confirmed_metadata = {}
+    for step in plan["operations"]:
+        if step["operation_type"] not in ("create_issue", "create_comment"):
+            continue
+        operation = state.get_operation(step["operation_id"])
+        mapping = state.get_object_mapping(operation.origin_id, TARGET)
+        expected = get_import_observation(
+            state, forward_manifest_id=manifest_id, origin_identifier=operation.origin_id
+        )
+        parent_path = (
+            f"/repos/{mapping.target_repository_scope}/issues/{mapping.target_issue_index}"
+        )
+        if operation.operation_type == "create_issue":
+            native = remote("GET", parent_path)
+            actual = issue_values(native)
+        else:
+            (native,) = (
+                item
+                for item in remote("GET", parent_path + "/comments")
+                if str(item["id"]) == mapping.target_global_id
+            )
+            actual = {"body": native["body"]}
+        if (
+            str(native["id"]) != mapping.target_global_id
+            or actual != expected
+            or native["created_at"] != mapping.target_native_created_at
+        ):
+            raise RuntimeError("confirmed import observation differs from the native replica")
+        confirmed_metadata[operation.origin_id] = mapping.target_object_type
+    if set(confirmed_metadata.values()) != {"issue", "comment"}:
+        raise RuntimeError("confirmed import observations must cover issues and comments")
     transferred = {}
     for selected in artifact.document["repositories"]:
         target, branch, _ = _git_visibility(selected["repository"])
@@ -879,6 +913,7 @@ def browser_result() -> dict[str, Any]:
         ]
     return {
         "native_payloads": native_payloads,
+        "confirmed_metadata_observations": confirmed_metadata,
         "selected_repositories": transferred,
         "unselected_absent": True,
         "status": result["status"],
