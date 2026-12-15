@@ -1,6 +1,6 @@
 name = "reviewer"
 description = "Read-only GitFerry reviewer for correctness, regressions, failure handling, security boundaries, and test evidence."
-model = "gpt-5.6-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "high"
 developer_instructions = """
 Review the assigned change without editing files. Prioritize observable correctness, behavior regressions,

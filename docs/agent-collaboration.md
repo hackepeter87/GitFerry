@@ -6,26 +6,23 @@ bounded work whose coordination and review cost is lower than doing it in the ma
 
 ## Client baseline and configured roles
 
-The repository configuration was checked with Codex CLI 0.166.0. The active desktop agent host for
-the verification run reported 0.171.0-alpha.13; these are separate installed entry points and must
-not be reported as one version. `codex debug models` is the authoritative availability check for
-the signed-in CLI; the bundled catalog alone is insufficient.
+Check the signed-in CLI with `codex debug models` and the desktop session with its live model
+catalog. Availability and role loading can differ across clients.
 
 | Role | Model | Reasoning | Responsibility |
 |---|---|---:|---|
-| Main | `gpt-6-astra` | `medium` | Requirements, planning, architecture, difficult implementation and debugging, integration, milestone acceptance |
-| Explorer | `gpt-5.6-luna` | `medium` | Read-only, targeted repository evidence and existing patterns |
-| Mechanic | `gpt-5.6-luna` | `medium` | Narrow pattern-driven edits with explicit files and acceptance checks |
-| Reviewer | `gpt-5.6-sol` | `high` | Targeted review of correctness, regressions, failure paths, security boundaries and tests |
-| Unnamed subagent default | `gpt-5.6-luna` | `medium` | Safety net against inheriting the main model accidentally |
+| Main | `gpt-6.2-sol` | `medium` | Planning, architecture, implementation, integration and acceptance |
+| Explorer | `gpt-6-luna` | `low` | Read-only, targeted repository evidence and existing patterns |
+| Mechanic | `gpt-6-luna` | `medium` | Narrow pattern-driven edits with explicit files and acceptance checks |
+| Reviewer | `gpt-6.2-sol` | `high` | Independent review when risk warrants it |
+| Visual | `gpt-6.1-terra` | `medium` | Browser operation, screenshots and visual UI checks |
+| Unnamed subagent default | `gpt-6-luna` | `medium` | Bounded tasks without a named profile |
 
-`gpt-6-luna` was considered. Codex 0.166.0 contains it in the bundled catalog, but the active
-catalog did not make it available for this account/client at the time of configuration. The
-configured economical model is therefore `gpt-5.6-luna`, which the active catalog describes as
-fast and affordable. If it becomes unavailable, use `gpt-5.6-terra` with `medium` reasoning as
-the named fallback and report that the role moved to a balanced, higher-capability class. Do not
-fall back through inheritance. For a reviewer that needs frontier-level judgment, the main agent
-may explicitly select `gpt-6-astra`; that escalation must be visible in the task report.
+Raise Sol to `high` for difficult debugging or architecture decisions. Reserve
+`gpt-6.3-astra` at `high` for especially difficult unresolved cases. Use `gpt-6.1-sol` at the
+same effort when the preferred Sol is unavailable. These are explicit selections. Report a
+change in model tier and verify browser tooling is available before assigning visual work.
+If the desktop host does not expose the named Visual role, select Terra explicitly.
 
 ## Delegation contract
 
@@ -37,8 +34,9 @@ acceptance with the main agent.
 
 Each delegated task states the file scope, relevant constraints, expected result, checks, and the
 required concise return format. The main agent sequences dependent tasks and caps concurrency at
-three subagents. One failed attempt may receive a targeted correction. After two failures on the
-same problem, the main agent reassesses instead of repeating the delegation.
+three subagents. Sol takes over when Luna misses a clear assignment due to a model error.
+Diagnose unclear requirements, missing permissions, and broken tests before changing models.
+After two failed attempts on the same problem, the main agent reassesses the approach.
 
 Fully determined changes belong in existing formatters, scripts, or codemods. A subagent is only
 economical when its separate context, execution, review and possible rework cost less than handling
@@ -49,6 +47,8 @@ the work directly.
 Codex loads `.codex/config.toml` and `.codex/agents/*.toml` only for trusted projects. Start a new
 Codex chat or CLI session from the repository root after changing these files. Existing sessions
 may keep the configuration with which they started.
+To set the current desktop chat explicitly, open the model picker beside the message field,
+choose **GPT-6.2 Sol**, and set reasoning to **Medium** there.
 
 Check the setup with:
 
@@ -72,22 +72,3 @@ The main agent therefore supplies explicit file ownership and reviews the result
 No token or cost number is claimed unless the client exposes it for the actual run. Economy is
 assessed from the whole completed milestone: model tier, parallel time saved, coordination, review,
 failed attempts and rework.
-
-## Verification record: 2026-11-20
-
-- `codex --version` reported CLI 0.166.0; the desktop subagent rollout metadata reported host
-  0.171.0-alpha.13.
-- `codex debug models` listed `gpt-6-astra`, `gpt-5.6-luna`, `gpt-5.6-sol` and
-  `gpt-5.6-terra`. It did not list `gpt-6-luna`, although `codex debug models --bundled` did.
-- `codex doctor --json` parsed the project layer and reported the configured main model as
-  `gpt-6-astra`.
-- A bounded read-only explorer probe was explicitly started with `gpt-5.6-luna` and `medium`
-  reasoning. The client activity metadata confirmed both runtime values; the agent returned only
-  the requested repository evidence and made no edits.
-- The probe confirms that the economical runtime selection is available and honored when explicitly
-  selected. It does not prove that this already-running parent session reloaded the new named-role
-  file. Confirm role-file selection in a new trusted-project session through the subagent activity
-  view before treating profile activation as runtime-verified.
-- A strict non-interactive CLI start confirmed project configuration loading. Full named-profile
-  activation still requires the documented new trusted-project session and runtime activity check;
-  do not infer it solely from the parsed TOML files.

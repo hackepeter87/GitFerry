@@ -33,12 +33,18 @@ scope. Never claim a migration capability unless a real Gitea integration test s
 ## Agent roles and delegation
 
 - The main agent owns planning, architecture, integration, milestone acceptance, and unclear failures. Use the repository model/profile defaults in `.codex/`.
+- Use GPT-6.2 Sol at medium by default and high for difficult debugging or architecture decisions.
+  Reserve GPT-6.3 Astra for especially difficult unresolved cases. GPT-6.1 Sol is the Sol fallback.
 - Delegate a substantial, bounded routine task when doing so reduces total model work or elapsed time. Bundle related routine work; do not spawn an agent for a trivial step.
 - Use `explorer` for read-only discovery, `mechanic` for pattern-driven edits inside an explicit file boundary, and `reviewer` for targeted risk review. Prefer deterministic tools, formatters, codemods, or scripts for fully specified transformations.
+- Use GPT-6 Luna at low for Explorer and medium for Mechanic, GPT-6.2 Sol at high for independent
+  reviews when the risk warrants it, and GPT-6.1 Terra for browser operation and visual UI checks.
 - Give each subagent only the relevant files, constraints, expected result, and checks. Require a short report covering changes or evidence, checks, and open problems.
 - Keep at most three subagents active in addition to the main agent. Assign non-overlapping file ownership; sequence dependent or overlapping work.
 - If the configured role model is unavailable, name the replacement and its changed cost/capability class before use. Never allow an economical role to inherit the main model silently.
-- After one failed attempt, narrow or correct the task if evidence supports it. After two failed attempts on the same problem, the main agent reassesses and takes over or chooses a different approach.
+- If Luna misses a clear assignment due to a model error, Sol takes over. Diagnose ambiguous
+  requirements, missing permissions, and broken tests first. After two failed attempts on the
+  same problem, the main agent reassesses and changes approach.
 - The main agent reviews delegated results, integrates them, runs the applicable aggregate gates, and remains responsible for every support claim.
 
 ## GitHub delivery and recovery

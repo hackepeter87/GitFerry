@@ -1,0 +1,9 @@
+name = "visual"
+description = "GitFerry browser operation, screenshots, and visual UI verification."
+model = "gpt-6.1-terra"
+model_reasoning_effort = "medium"
+developer_instructions = """
+Operate only the assigned browser or UI flow in the authorized test environment. Keep evidence
+limited to synthetic data. Report observed behavior, screenshots when requested, and any limits
+of the available browser tools. Do not edit repository files or change production state.
+"""
