@@ -327,6 +327,7 @@ export interface PackagePlanReview {
     missing_credentials: string[];
     waiting_parents: string[];
     blocked_operations: string[];
+    no_changes?: boolean;
     [key: string]: unknown;
   };
   content_inventory: InventoryCoverageReport | null;
