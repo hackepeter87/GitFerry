@@ -14,7 +14,11 @@ def _replica(item: dict[str, Any], instance: str) -> dict[str, Any] | None:
 
 
 def build_metadata_return(
-    state: StateStore, forward: TransportArtifact, captured: dict[str, Any]
+    state: StateStore,
+    forward: TransportArtifact,
+    captured: dict[str, Any],
+    *,
+    include_parent_facts: bool = False,
 ) -> dict[str, Any]:
     """Keep A's baseline, verified B import and current B capture separate."""
     manifest_id = forward.document["manifest_id"]
@@ -121,7 +125,7 @@ def build_metadata_return(
         facts[identifier] = {**item, "comparison": comparison, "replicas": replicas}
         if comparison["current"] != comparison["confirmed_import"]:
             selected_ids.add(identifier)
-            if parent_id is not None:
+            if include_parent_facts and parent_id is not None:
                 # The receiver needs the sender's issue index even when only
                 # the child changed. The unchanged parent is evidence only.
                 selected_ids.add(parent_id)

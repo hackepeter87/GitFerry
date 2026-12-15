@@ -25,7 +25,8 @@ the same repositories or forward transfer.
   approved local binding for the author. Each changed comment includes the parent issue's
   instance-scoped replica facts, even if the parent content did not change. Check the
   comment's native parent index against those facts before local admission, then verify the
-  live parent on A. A package claim cannot establish local authority.
+  live parent on A. Standalone v2 returns can still omit unchanged parents when their
+  mappings are already known. A package claim cannot establish local authority.
 - Prepare and preflight Git and metadata together. Order the operations by dependencies in the
   reviewed plan, persist confirmed operations in the existing journal, and halt on unknown
   results. Repackaging a confirmed Git change can reuse its original journal evidence without

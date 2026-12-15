@@ -794,7 +794,9 @@ class SourceExports:
             if captured is None:
                 raise SourceExportConflict("selected metadata capture is unavailable")
             try:
-                returned = build_metadata_return(self.state, forward_metadata, captured)
+                returned = build_metadata_return(
+                    self.state, forward_metadata, captured, include_parent_facts=True
+                )
             except (KeyError, ManifestConflict) as exc:
                 raise SourceExportConflict(
                     "return metadata conflicts with the forward copy"

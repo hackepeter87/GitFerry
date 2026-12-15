@@ -291,8 +291,17 @@ def test_return_export_uses_frozen_confirmed_import_observation(tmp_path: Path) 
         ],
         "comparison": {"current": {"body": "A new comment on B"}},
     }
+    # Standalone v2 returns can resolve an omitted parent from the stored B mapping.
+    legacy = {**returned, "objects": [new_comment]}
+    legacy_objects = build_metadata_return(state, forward, legacy)["objects"]
+    assert [item["origin"] for item in legacy_objects] == [new_comment["origin"]]
+    with pytest.raises(ManifestConflict, match="lacks its captured parent issue"):
+        build_metadata_return(state, forward, legacy, include_parent_facts=True)
     with_child = build_metadata_return(
-        state, forward, {**returned, "objects": [new_comment, captured]}
+        state,
+        forward,
+        {**returned, "objects": [new_comment, captured]},
+        include_parent_facts=True,
     )["objects"]
     assert [item["origin"]["global_id"] for item in with_child] == [
         "51",
