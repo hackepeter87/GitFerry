@@ -30,6 +30,7 @@ from gitferry.plan_diagnostics import PreflightBlocked, PreflightCheck
 from gitferry.plan_runner import PlanRunner
 from gitferry.runtime import RuntimePaths
 from gitferry.source_export_jobs import SourceExportJobs
+from gitferry.state_codec import origin_id
 from gitferry.state_store import StateStore
 from gitferry.transfer_plans import PlanService
 
@@ -41,6 +42,8 @@ A_URL = "http://source:3000"
 B_URL = "http://target:3000"
 B_RETURN_ARCHIVE = B_ROOT / "git-return-real.zip"
 A_RETURN_ARCHIVE = A_ROOT / "git-return-real.zip"
+B_JOINT_RETURN_ARCHIVE = B_ROOT / "joint-return-real.zip"
+A_JOINT_RETURN_ARCHIVE = A_ROOT / "joint-return-real.zip"
 
 
 class DiagnosticReturnAdapter(GiteaPlanAdapter):
@@ -725,6 +728,407 @@ def replay_return() -> dict[str, Any]:
     }
 
 
+def _remote(
+    base_url: str, method: str, path: str, *, username: str = "gitferry-admin", **kwargs: Any
+) -> Any:
+    password = (
+        os.environ["GITFERRY_IT_ADMIN_PASSWORD"]
+        if username == "gitferry-admin"
+        else os.environ["GITFERRY_IT_USER_PASSWORD"]
+    )
+    response = httpx.request(
+        method,
+        base_url + "/api/v1" + path,
+        auth=(username, password),
+        timeout=20,
+        trust_env=False,
+        **kwargs,
+    )
+    response.raise_for_status()
+    return response.json() if response.content else None
+
+
+def export_joint_return() -> dict[str, Any]:
+    """Capture the v6 Git+issue+comment return from B after the v5 Git probe."""
+    from package_admission_worker import remote as target_remote
+
+    receipt_state = StateStore(_paths(B_ROOT).state_database)
+    with receipt_state.read_connection() as connection:
+        receipt = connection.execute(
+            "SELECT package_id,digest_sha256 FROM package_receipts ORDER BY received_at LIMIT 1"
+        ).fetchone()
+    if receipt is None:
+        raise RuntimeError("forward package receipt is missing on B")
+
+    issues = _remote(B_URL, "GET", f"/repos/{REPOSITORY}/issues", params={"state": "all"})
+    if not issues:
+        raise RuntimeError("selected B repository has no imported issue")
+    issue = next((item for item in issues if item.get("number") == 1), issues[0])
+    issue_number = int(issue["number"])
+    old_body = str(issue.get("body") or "")
+    changed_issue_body = old_body + "\n\nSynthetic joint return issue edit."
+    _remote(
+        B_URL,
+        "PATCH",
+        f"/repos/{REPOSITORY}/issues/{issue_number}",
+        json={"body": changed_issue_body},
+    )
+    comments = _remote(B_URL, "GET", f"/repos/{REPOSITORY}/issues/{issue_number}/comments")
+    if not comments:
+        raise RuntimeError("selected B issue has no imported comment")
+    original_comment = comments[0]
+    changed_comment_body = (
+        str(original_comment["body"]) + "\n\nSynthetic joint return comment edit."
+    )
+    _remote(
+        B_URL,
+        "PATCH",
+        f"/repos/{REPOSITORY}/issues/comments/{original_comment['id']}",
+        json={"body": changed_comment_body},
+    )
+    created_comment = target_remote(
+        "POST",
+        f"/repos/{REPOSITORY}/issues/{issue_number}/comments",
+        username="ldap-writer",
+        json={"body": "Synthetic comment created on B for joint return."},
+    )
+    before_refs = _git_refs(B_ROOT, B_URL, REPOSITORY)
+    base_oid = before_refs.get("refs/heads/main")
+    if base_oid is None:
+        raise RuntimeError("B selected repository has no reachable main commit")
+    _remote(
+        B_URL,
+        "POST",
+        f"/repos/{REPOSITORY}/branches",
+        json={"new_branch_name": "joint-metadata-return", "old_branch_name": "main"},
+    )
+    after_refs = _git_refs(B_ROOT, B_URL, REPOSITORY)
+    if after_refs.get("refs/heads/joint-metadata-return") != base_oid:
+        raise RuntimeError("joint return branch did not point to the existing reachable B commit")
+
+    repository = _admin_repository(B_URL)
+    request = {
+        "version": 6,
+        "mode": "return",
+        "forward_package_id": receipt["package_id"],
+        "forward_package_digest": receipt["digest_sha256"],
+        "source_instance_key": "target",
+        "source_profile_revision": 1,
+        "recipient_instance_key": "source",
+        "repositories": [{"repository": REPOSITORY, "global_id": str(repository["id"])}],
+        "include_metadata": True,
+        "include_members": False,
+    }
+    jobs = SourceExportJobs(
+        receipt_state, _paths(B_ROOT), LocalReferences(B_ROOT / "secrets", B_ROOT)
+    )
+    plan_worker.ROOT = B_ROOT
+    plan_worker.URL = B_URL
+    with plan_worker.proxy(preserve_origin=True):
+        jobs.create("joint-return-real", request)
+        result = jobs.run_next()
+    if result is None or result["status"] != "ready":
+        raise RuntimeError("v6 joint return export did not reach ready")
+    stream, details = jobs.open_download("joint-return-real")
+    with stream, B_JOINT_RETURN_ARCHIVE.open("wb") as output:
+        shutil.copyfileobj(stream, output)
+    return {
+        "status": details["status"],
+        "package_digest": details["package_digest"],
+        "archive_sha256": details["archive_sha256"],
+        "issue_number": issue_number,
+        "changed_issue_body": changed_issue_body,
+        "original_comment_id": original_comment["id"],
+        "changed_comment_body": changed_comment_body,
+        "new_comment_id": created_comment["id"],
+        "new_comment_author": created_comment["user"]["login"],
+        "branch_oid": after_refs["refs/heads/joint-metadata-return"],
+        "source_unreachable": _unreachable("source", 3000),
+    }
+
+
+def apply_joint_return() -> dict[str, Any]:
+    """Admit and apply v6 only after explicit, local A-side author bindings."""
+    from gitferry.application_package import load_package_metadata
+
+    paths = _paths(A_ROOT)
+    state = StateStore(paths.state_database)
+    package_ref = "received-joint-return"
+    destination = paths.package_directory / package_ref
+    if not destination.exists():
+        receive_package_archive(A_JOINT_RETURN_ARCHIVE, destination)
+    admissions = PackageAdmissions(state, paths)
+    artifact = admissions.artifact(package_ref)
+    if artifact.document.get("schema_version") != 6 or not artifact.document.get("metadata"):
+        raise RuntimeError("file transfer did not deliver the v6 metadata return")
+    metadata = load_package_metadata(artifact).document
+    claims_by_login: dict[str, dict[str, str]] = {}
+    for claim in metadata.get("identity_claims", []):
+        claims_by_login[str(claim["login"])] = {
+            key: str(claim[key]) for key in ("realm_key", "login", "external_id", "ou_path")
+        }
+    target_for_source = {"ldap-reader": "issue-author", "ldap-writer": "comment-author"}
+    binding_refs: dict[str, str] = {}
+    local_refs = LocalReferences(A_ROOT / "secrets", A_ROOT / "ca")
+    for proposal in artifact.document.get("realms", []):
+        state.register_realm(
+            proposal["realm_key"], "Locally accepted synthetic B Gitea realm", "synthetic-b"
+        )
+    for login, claim in sorted(claims_by_login.items()):
+        target_login = target_for_source.get(login)
+        if target_login is None:
+            raise RuntimeError(f"v6 return has an unexpected synthetic author: {login}")
+        account = _remote(A_URL, "GET", f"/users/{target_login}")
+        binding_id = "joint-b-author-" + login
+        binding = state.confirm_identity_binding(
+            binding_id=binding_id,
+            source_realm_key=claim["realm_key"],
+            source_login=claim["login"],
+            source_external_id=claim["external_id"],
+            source_ou_path=claim["ou_path"],
+            target_instance_key="source",
+            target_account_id=int(account["id"]),
+            target_login=target_login,
+            mapping_version=1,
+        )
+        token = _remote(
+            A_URL,
+            "POST",
+            f"/users/{target_login}/tokens",
+            username=target_login,
+            json={
+                "name": "joint-return-probe",
+                "scopes": ["read:user", "read:repository", "write:issue"],
+            },
+        )["sha1"]
+        ref = "joint-return-" + target_login
+        secret = A_ROOT / "secrets" / ref
+        secret.write_text(str(token), encoding="ascii")
+        secret.chmod(0o600)
+        binding_refs[binding.binding_id] = ref
+
+    admissions.admit(
+        package_ref,
+        target_instance_key="source",
+        profile_revision=1,
+        expected_digest=artifact.digest_sha256,
+    )
+    review = admissions.plan_review(
+        package_ref,
+        target_instance_key="source",
+        profile_revision=1,
+        include_metadata=True,
+        author_credential_refs=binding_refs,
+    )
+    plan = admissions.prepare_plan(
+        package_ref,
+        target_instance_key="source",
+        profile_revision=1,
+        expected_review_digest=review["review_digest"],
+        include_metadata=True,
+        author_credential_refs=binding_refs,
+    )
+    service = PlanService(state)
+    service.queue(plan["plan_id"], plan["digest"])
+    before_control = _git_refs(A_ROOT, A_URL, CONTROL_REPOSITORY)
+    issue_item = next(
+        item for item in metadata["objects"] if item["origin"]["object_type"] == "issue"
+    )
+    issue_origin_id = origin_id(
+        issue_item["origin"]["instance_key"],
+        issue_item["origin"]["repository"],
+        "issue",
+        issue_item["origin"]["global_id"],
+    )
+    issue_mapping = state.get_object_mapping(issue_origin_id, "source")
+    if issue_mapping.target_issue_index is None:
+        raise RuntimeError("joint return issue has no target issue index")
+    before_issue = _remote(
+        A_URL,
+        "GET",
+        f"/repos/{REPOSITORY}/issues/{issue_mapping.target_issue_index}",
+    )
+    existing_comment_item = next(
+        item
+        for item in metadata["objects"]
+        if item["origin"]["object_type"] == "issue_comment"
+        and item["origin"]["instance_key"] == "source"
+    )
+    existing_comment_mapping = state.get_object_mapping(
+        origin_id(
+            existing_comment_item["origin"]["instance_key"],
+            existing_comment_item["origin"]["repository"],
+            "comment",
+            existing_comment_item["origin"]["global_id"],
+            parent_origin_id=issue_origin_id,
+        ),
+        "source",
+    )
+    before_comments = _remote(
+        A_URL,
+        "GET",
+        f"/repos/{REPOSITORY}/issues/{issue_mapping.target_issue_index}/comments",
+    )
+    before_comment = next(
+        item
+        for item in before_comments
+        if str(item["id"]) == existing_comment_mapping.target_global_id
+    )
+    plan_worker.ROOT = A_ROOT
+    plan_worker.URL = A_URL
+    adapters: list[DiagnosticReturnAdapter] = []
+
+    def adapter(_: dict[str, Any]) -> DiagnosticReturnAdapter:
+        created = DiagnosticReturnAdapter(state, paths, local_refs)
+        adapters.append(created)
+        return created
+
+    with plan_worker.proxy(preserve_origin=True):
+        applied = PlanRunner(service, adapter).run(plan["plan_id"])
+    if applied["status"] != "confirmed":
+        diagnostic = adapters[-1].preflight_failure if adapters else "adapter unavailable"
+        raise RuntimeError(
+            f"v6 joint return ended as {applied['status']}: {applied.get('reason')}; {diagnostic}"
+        )
+
+    after_control = _git_refs(A_ROOT, A_URL, CONTROL_REPOSITORY)
+    issue = _remote(
+        A_URL,
+        "GET",
+        f"/repos/{REPOSITORY}/issues/{issue_mapping.target_issue_index}",
+    )
+    comments = _remote(
+        A_URL,
+        "GET",
+        f"/repos/{REPOSITORY}/issues/{issue_mapping.target_issue_index}/comments",
+    )
+    new_comment_body = "Synthetic comment created on B for joint return."
+    matching = [item for item in comments if item.get("body") == new_comment_body]
+    updated_comment = next(
+        item for item in comments if str(item["id"]) == existing_comment_mapping.target_global_id
+    )
+    refs = _git_refs(A_ROOT, A_URL, REPOSITORY)
+    desired_refs = artifact.document["repositories"][0]["comparison"]["desired"]
+    expected_branch_oid = desired_refs.get("refs/heads/joint-metadata-return")
+    new_comment_item = next(
+        item
+        for item in metadata["objects"]
+        if item["origin"]["object_type"] == "issue_comment"
+        and item["origin"]["instance_key"] == "target"
+    )
+    new_comment_mapping = state.get_object_mapping(
+        origin_id(
+            new_comment_item["origin"]["instance_key"],
+            new_comment_item["origin"]["repository"],
+            "comment",
+            new_comment_item["origin"]["global_id"],
+            parent_origin_id=issue_origin_id,
+        ),
+        "source",
+    )
+    existing_issue_preserved = (
+        str(issue["id"]) == str(before_issue["id"])
+        and issue["user"]["login"] == before_issue["user"]["login"]
+        and issue["created_at"] == before_issue["created_at"]
+    )
+    existing_comment_preserved = (
+        str(updated_comment["id"]) == str(before_comment["id"])
+        and updated_comment["user"]["login"] == before_comment["user"]["login"]
+        and updated_comment["created_at"] == before_comment["created_at"]
+        and updated_comment.get("issue_url") == before_comment.get("issue_url")
+        and updated_comment["body"] == existing_comment_item["comparison"]["current"]["body"]
+    )
+    return {
+        "status": applied["status"],
+        "package_digest": artifact.digest_sha256,
+        "issue_id": str(issue["id"]),
+        "issue_author": issue["user"]["login"],
+        "issue_created_at": issue["created_at"],
+        "issue_body": issue.get("body"),
+        "expected_issue_body": issue_item["comparison"]["current"]["body"],
+        "existing_issue_preserved": existing_issue_preserved,
+        "comments": len(comments),
+        "existing_comment_preserved": existing_comment_preserved,
+        "new_comment_matches": len(matching),
+        "new_comment_id_matches_mapping": (
+            len(matching) == 1 and str(matching[0]["id"]) == new_comment_mapping.target_global_id
+        ),
+        "new_comment_origin_instance": new_comment_item["origin"]["instance_key"],
+        "new_comment_parent_origin_instance": new_comment_item["origin"]["parent_issue_origin"][
+            "instance_key"
+        ],
+        "new_comment_author": matching[0]["user"]["login"] if matching else None,
+        "new_comment_issue_url": matching[0].get("issue_url") if matching else None,
+        "new_comment_parent_index": issue_mapping.target_issue_index,
+        "joint_branch_oid": refs.get("refs/heads/joint-metadata-return"),
+        "expected_joint_branch_oid": expected_branch_oid,
+        "control_unchanged": before_control == after_control,
+        "target_unreachable": _unreachable("target", 3000),
+    }
+
+
+def replay_joint_return() -> dict[str, Any]:
+    """Repeat v6 review/prepare/run and prove package receipt does not duplicate objects."""
+    paths = _paths(A_ROOT)
+    state = StateStore(paths.state_database)
+    package_ref = "received-joint-return"
+    admissions = PackageAdmissions(state, paths)
+    artifact = admissions.artifact(package_ref)
+    service = PlanService(state)
+    candidates = [
+        plan
+        for plan in service.list()
+        if plan["document"]["inventory"]["request"].get("package_digest") == artifact.digest_sha256
+    ]
+    if len(candidates) != 1:
+        raise RuntimeError("joint return must have one durable application plan")
+    plan = candidates[0]
+    if plan["status"] != "confirmed":
+        raise RuntimeError("joint return plan was not confirmed before replay")
+    with state.read_connection() as connection:
+        before = {
+            table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]  # noqa: S608
+            for table in ("object_origins", "object_mappings", "operations")
+        }
+    current = _git_refs(A_ROOT, A_URL, REPOSITORY)
+    issues = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues", params={"state": "all"})
+    issue_count = len(issues)
+    comment_count = sum(
+        len(_remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues/{item['number']}/comments"))
+        for item in issues
+    )
+
+    def unexpected_adapter(_: dict[str, Any]) -> DiagnosticReturnAdapter:
+        raise RuntimeError("confirmed replay unexpectedly requested a new adapter")
+
+    replayed = PlanRunner(service, unexpected_adapter).run(plan["plan_id"])
+    with state.read_connection() as connection:
+        after = {
+            table: connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0]  # noqa: S608
+            for table in ("object_origins", "object_mappings", "operations")
+        }
+    after_refs = _git_refs(A_ROOT, A_URL, REPOSITORY)
+    after_issue_count = len(
+        _remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues", params={"state": "all"})
+    )
+    after_issues = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues", params={"state": "all"})
+    after_comment_count = sum(
+        len(_remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues/{item['number']}/comments"))
+        for item in after_issues
+    )
+    return {
+        "status": replayed["status"],
+        "same_plan": True,
+        "no_local_duplicates": before == after,
+        "no_remote_duplicates": (
+            current == after_refs
+            and issue_count == after_issue_count
+            and comment_count == after_comment_count
+        ),
+        "package_digest": artifact.digest_sha256,
+    }
+
+
 def main() -> None:
     actions = {
         "export-b": export_return,
@@ -734,6 +1138,9 @@ def main() -> None:
         "protected-a": protected_return,
         "crash-a": crash_return,
         "recover-a": recover_return,
+        "export-joint-b": export_joint_return,
+        "apply-joint-a": apply_joint_return,
+        "replay-joint-a": replay_joint_return,
     }
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=actions)

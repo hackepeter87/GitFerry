@@ -94,6 +94,10 @@ ASSERTIONS = frozenset(
         "git_return_lost_response_requires_exact_recovery",
         "git_return_replay_restart_no_duplicate",
         "git_return_control_and_network_isolation",
+        "git_joint_return_v6_file_only",
+        "git_joint_return_metadata_identity_and_parent",
+        "git_joint_return_git_ref_and_control",
+        "git_joint_return_replay_no_duplicate",
     }
 )
 
@@ -367,6 +371,12 @@ def run_source_export_probe() -> dict[str, Any]:
     return_crash = _git_return_worker("gitferry-a", "crash-a", expected_exit_code=42)
     return_recovery = _git_return_worker("gitferry-a", "recover-a")
     return_replay = _git_return_worker("gitferry-a", "replay-a")
+    joint_export = _git_return_worker("gitferry-b", "export-joint-b")
+    joint_archive = PACKAGE / "joint-return-real.zip"
+    docker_copy("gitferry-b:/state/package-admission/joint-return-real.zip", joint_archive)
+    docker_copy(joint_archive, "gitferry-a:/state/source-export/joint-return-real.zip")
+    joint_apply = _git_return_worker("gitferry-a", "apply-joint-a")
+    joint_replay = _git_return_worker("gitferry-a", "replay-joint-a")
     (WORK / "git-return-evidence.json").write_text(
         json.dumps(
             {
@@ -376,6 +386,9 @@ def run_source_export_probe() -> dict[str, Any]:
                 "crash": return_crash,
                 "recovery": return_recovery,
                 "replay": return_replay,
+                "joint_export": joint_export,
+                "joint_apply": joint_apply,
+                "joint_replay": joint_replay,
             },
             sort_keys=True,
             indent=2,
@@ -674,6 +687,39 @@ def run_source_export_probe() -> dict[str, Any]:
         and return_drift["target_unreachable"]
         and return_drift["control_unchanged"]
         and return_protected["control_unchanged"]
+    )
+    assertions["git_joint_return_v6_file_only"] = (
+        joint_export["status"] == "ready"
+        and joint_archive.is_file()
+        and joint_apply["status"] == "confirmed"
+        and joint_apply["package_digest"] == joint_export["package_digest"]
+        and joint_export["source_unreachable"]
+        and joint_apply["target_unreachable"]
+    )
+    assertions["git_joint_return_metadata_identity_and_parent"] = (
+        joint_apply["existing_issue_preserved"]
+        and joint_apply["issue_author"] == "issue-author"
+        and joint_apply["issue_body"] == joint_apply["expected_issue_body"]
+        and joint_apply["existing_comment_preserved"]
+        and joint_apply["new_comment_matches"] == 1
+        and joint_apply["new_comment_id_matches_mapping"]
+        and joint_apply["new_comment_origin_instance"] == "target"
+        and joint_apply["new_comment_parent_origin_instance"] == "source"
+        and joint_apply["new_comment_author"] == "comment-author"
+        and str(joint_apply["new_comment_issue_url"]).endswith(
+            f"/issues/{joint_apply['new_comment_parent_index']}"
+        )
+    )
+    assertions["git_joint_return_git_ref_and_control"] = (
+        joint_apply["joint_branch_oid"] == joint_export["branch_oid"]
+        and joint_apply["joint_branch_oid"] == joint_apply["expected_joint_branch_oid"]
+        and joint_apply["control_unchanged"]
+    )
+    assertions["git_joint_return_replay_no_duplicate"] = (
+        joint_replay["status"] == "confirmed"
+        and joint_replay["same_plan"]
+        and joint_replay["no_local_duplicates"]
+        and joint_replay["no_remote_duplicates"]
     )
     from directory_identity_recovery_probe import run as run_identity_recovery
 
