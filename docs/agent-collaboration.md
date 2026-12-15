@@ -56,14 +56,14 @@ Check the setup with:
 codex --version
 codex debug models | jq -r '.models[] | [.slug, .default_reasoning_level] | @tsv'
 codex doctor --json
-codex --strict-config exec --ephemeral "Delegate a read-only repository lookup to the explorer and report its model."
+codex --strict-config exec --ephemeral "Reply with OK to confirm startup."
 ```
 
-The first three commands confirm the client, active model catalog and accepted configuration. A
-role file records the configured choice; it does not prove which model served a particular run.
-For runtime confirmation, inspect the subagent activity in the app or `/subagents` in the CLI and
-record the model shown for that agent thread. If the client surface does not expose model identity,
-mark runtime model verification as unavailable rather than inferring it from the role name.
+These commands check the client, catalog, configuration and non-interactive startup. For runtime
+verification, open a fresh interactive session in the trusted project and delegate a bounded lookup
+to the named Explorer. Inspect subagent activity in the app or `/subagents` in the interactive CLI
+for the model and reasoning effort used. If the client does not expose those values, record them as
+unverified.
 
 Custom agent instructions can require read-only behavior, but they do not create a separate
 read-only sandbox. Subagents inherit the parent's sandbox, approval mode, provider and MCP servers.
