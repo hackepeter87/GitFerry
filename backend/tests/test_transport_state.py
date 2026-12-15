@@ -268,6 +268,10 @@ def test_return_export_uses_frozen_confirmed_import_observation(tmp_path: Path) 
     )
     assert build_metadata_return(state, forward, returned)["objects"] == []
     captured["comparison"]["current"]["body"] = "Edited on B"
+    captured["replicas"][-1]["repository"] = "synthetic/unselected"
+    with pytest.raises(ManifestConflict, match="selected B repositories"):
+        build_metadata_return(state, forward, returned)
+    captured["replicas"][-1]["repository"] = "synthetic/selected"
     captured["replicas"][-1]["global_id"] = "32"
     with pytest.raises(ManifestConflict, match="confirmed B replica"):
         build_metadata_return(state, forward, returned)

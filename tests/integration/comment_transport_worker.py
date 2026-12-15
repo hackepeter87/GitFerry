@@ -668,7 +668,12 @@ def modify_return(state: StateStore, manifest_id: str = "comments-v2-return-1") 
         ),
         {
             **existing_forward,
-            "replicas": [*existing_forward["replicas"], comment_replica(INSTANCE_B, main_mapping)],
+            "replicas": [
+                {
+                    **comment_replica(INSTANCE_B, main_mapping),
+                    "native_created_at": changed["created_at"],
+                }
+            ],
             "comparison": {
                 **existing_forward["comparison"],
                 "current": {"body": changed["body"]},

@@ -6,7 +6,11 @@ from typing import Any
 
 from gitferry.state_store import StateStore
 from gitferry.transport import ManifestConflict, TransportArtifact
-from gitferry.transport_state import _portable_origin, get_import_observation
+from gitferry.transport_state import _parent_origin_id, _portable_origin, get_import_observation
+
+
+def _replica(item: dict[str, Any], instance: str) -> dict[str, Any] | None:
+    return next((row for row in item["replicas"] if row["instance_key"] == instance), None)
 
 
 def build_metadata_return(
@@ -36,28 +40,55 @@ def build_metadata_return(
             "metadata return includes a repository outside the forward selection"
         )
     prior = {_portable_origin(item)[0]: item for item in forward.document["objects"]}
+    items = {_portable_origin(item)[0]: item for item in captured["objects"]}
+    if len(items) != len(captured["objects"]):
+        raise ManifestConflict("metadata capture repeats an origin")
     changes = []
-    for item in captured["objects"]:
-        identifier, origin = _portable_origin(item)
-        sender_replica = next(
-            (replica for replica in item["replicas"] if replica["instance_key"] == sender), None
-        )
-        if sender_replica is None or sender_replica["repository"] not in selected:
+    for identifier, item in items.items():
+        origin = item["origin"]
+        scope = origin["repository"]
+        sender_replica = _replica(item, sender)
+        if sender_replica is None or scope not in selected or sender_replica["repository"] != scope:
             raise ManifestConflict(
                 "metadata capture lacks a replica in the selected B repositories"
             )
+        parent_id = _parent_origin_id(origin)
+        if parent_id is not None:
+            if parent_id in items:
+                parent = _replica(items[parent_id], sender) or {}
+                parent_scope, parent_index = parent.get("repository"), parent.get("issue_index")
+            else:
+                try:
+                    parent_mapping = state.get_object_mapping(parent_id, sender)
+                except KeyError:
+                    raise ManifestConflict("comment has no known B parent replica") from None
+                parent_scope = parent_mapping.target_repository_scope
+                parent_index = str(parent_mapping.target_issue_index)
+            if parent_scope != scope or parent_index != sender_replica["parent_issue_index"]:
+                raise ManifestConflict("comment does not belong to the selected B parent")
         previous = prior.get(identifier)
+        replicas = [sender_replica]
         comparison = item["comparison"]
         if previous is None:
             if (
                 origin["instance_key"] != sender
-                or origin["repository"] != sender_replica["repository"]
                 or origin["global_id"] != sender_replica["global_id"]
+                or origin.get("created_at") != sender_replica.get("native_created_at")
+                or (
+                    origin["object_type"] == "issue"
+                    and origin["issue_index"] != sender_replica["issue_index"]
+                )
             ):
                 raise ManifestConflict("unrecognized metadata has no valid B origin")
             comparison = {**comparison, "original_baseline": None, "confirmed_import": None}
         else:
             original = previous["comparison"]
+            target_replica = _replica(previous, recipient)
+            if target_replica is None or target_replica["repository"] != scope:
+                raise ManifestConflict(
+                    "metadata capture has no forward replica in the A repository"
+                )
+            replicas.insert(0, target_replica)
             if origin != previous["origin"] or any(
                 comparison[key] != original[key] for key in ("ruleset", "ruleset_version")
             ):
@@ -88,7 +119,7 @@ def build_metadata_return(
                 "confirmed_import": imported,
                 "current": comparison["current"],
             }
-        changes.append({**item, "comparison": comparison})
+        changes.append({**item, "comparison": comparison, "replicas": replicas})
     return {
         **captured,
         "mode": "return",
