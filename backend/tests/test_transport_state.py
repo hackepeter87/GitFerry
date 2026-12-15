@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+from gitferry.metadata_return import build_metadata_return
 from gitferry.operations import OperationExecutor
 from gitferry.state_store import OriginKey, StateStore, TargetConfirmation
 from gitferry.transport import ManifestConflict, write_transport
@@ -249,18 +250,32 @@ def test_return_export_uses_frozen_confirmed_import_observation(tmp_path: Path) 
         == values
     )
     returned = manifest(manifest_id="manifest-return-observed")
-    returned["mode"] = "return"
     returned["sender"] = {"instance_key": "instance-b", "installation_marker": "install-b"}
     returned["recipient"] = {
         "instance_key": "instance-a",
         "installation_marker": "install-a",
         "context": "return",
     }
-    returned["forward_reference"] = {
-        "manifest_id": "manifest-forward-1",
-        "digest_sha256": forward.digest_sha256,
-    }
-    returned["objects"][0]["comparison"]["confirmed_import"] = values
+    captured = returned["objects"][0]
+    captured["replicas"].append(
+        {
+            "instance_key": "instance-b",
+            "repository": "synthetic/selected",
+            "global_id": "31",
+            "issue_index": "7",
+            "native_created_at": "2026-11-20T10:01:00Z",
+        }
+    )
+    assert build_metadata_return(state, forward, returned)["objects"] == []
+    captured["comparison"]["current"]["body"] = "Edited on B"
+    captured["replicas"][-1]["global_id"] = "32"
+    with pytest.raises(ManifestConflict, match="confirmed B replica"):
+        build_metadata_return(state, forward, returned)
+    captured["replicas"][-1]["global_id"] = "31"
+    returned = build_metadata_return(state, forward, returned)
+    assert returned["objects"][0]["comparison"]["original_baseline"] == values
+    assert returned["objects"][0]["comparison"]["confirmed_import"] == values
+    assert returned["objects"][0]["comparison"]["current"]["body"] == "Edited on B"
     artifact = write_transport(tmp_path / "returned", returned)
     assert record_export(state, artifact, local_instance_key="instance-b").status == "recorded"
 
