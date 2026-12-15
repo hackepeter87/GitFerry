@@ -209,6 +209,13 @@ def test_unknown_comment_create_is_not_reposted_and_resolution_checks_parent(
         state, client, operation.operation_id, target_comment_id="101"
     )
     assert resolved.status == "confirmed"
+    restarted = StateStore(state.path)
+    mapping = restarted.get_object_mapping(comment, "instance-b")
+    assert (
+        mapping.target_native_created_at
+        == client.verified_comment("org/repo", 8, "101")["created_at"]
+    )
+    assert restarted.get_origin(comment).key.origin_created_at == "2026-11-20T09:00:00Z"
 
 
 def test_update_checks_parent_and_baseline_then_reuses_comment_id(tmp_path: Path) -> None:

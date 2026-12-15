@@ -1339,6 +1339,7 @@ class StateStore:
         observed_intent: Mapping[str, Any],
         evidence: str,
         observed_state: dict[str, Any] | None = None,
+        target_native_created_at: str | None = None,
     ) -> OperationRecord:
         if not target_global_id:
             raise ValueError("a stable target global id is required for reconciliation")
@@ -1382,8 +1383,8 @@ class StateStore:
                 connection.execute(
                     "INSERT INTO object_mappings "
                     "(origin_id, target_instance_key, target_repository_scope, target_object_type, "
-                    "target_global_id, target_issue_index, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "target_global_id, target_issue_index, target_native_created_at, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         operation["origin_id"],
                         operation["target_instance_key"],
@@ -1391,6 +1392,7 @@ class StateStore:
                         origin["object_type"],
                         target_global_id,
                         target_issue_index,
+                        target_native_created_at,
                         now,
                     ),
                 )

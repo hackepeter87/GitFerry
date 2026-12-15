@@ -290,4 +290,7 @@ def resolve_unknown_comment_operation(
         target_issue_index=parent.target_issue_index,
         observed_intent=operation.intent,
         evidence="operator-selected comment verified through complete expected-issue listing",
+        target_native_created_at=confirmation_from_comment(
+            comment, parent.target_issue_index
+        ).target_native_created_at,
     )
