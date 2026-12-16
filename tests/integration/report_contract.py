@@ -714,6 +714,42 @@ def _all_required_true(report: dict[str, Any], prefix: str, required_names: froz
     )
 
 
+def _metadata_create_recovery_evidence(report: dict[str, Any]) -> bool:
+    matrix = _value(report, "application_plans.interruptions.metadata_create_matrix")
+    expected = {
+        "issue-crash",
+        "issue-lost",
+        "label-crash",
+        "label-lost",
+        "release-crash",
+        "release-lost",
+        "attachment-crash",
+        "release_asset-crash",
+        "release_asset-lost",
+    }
+    if not isinstance(matrix, dict) or set(matrix) != expected:
+        return False
+    for case, evidence in matrix.items():
+        if not isinstance(evidence, dict):
+            return False
+        write = evidence.get("accepted_remote_write")
+        if (
+            evidence.get("worker_exit") != (91 if case.endswith("-crash") else 0)
+            or not isinstance(write, dict)
+            or write.get("method") != "POST"
+            or write.get("status") != 201
+            or evidence.get("unknown_after_restart") is not True
+            or evidence.get("new_round_blocked") is not True
+            or evidence.get("wrong_native_id_rejected") is not True
+            or evidence.get("http_writes_total") != 1
+            or evidence.get("final_operation_status") != "confirmed"
+            or not isinstance(evidence.get("target_native_id"), str)
+            or not re.fullmatch(r"[1-9][0-9]*", evidence["target_native_id"])
+        ):
+            return False
+    return True
+
+
 def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[str, Any]]:
     """Map every requested regression to an executed assertion or focused unit test."""
 
@@ -1068,11 +1104,13 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                         "asset_lost_no_second_post",
                         "asset_lost_repackage_still_blocked",
                         "asset_explicit_resolution_verifies_parent_and_bytes_without_post",
+                        "supported_metadata_creates_restart_and_reconcile_without_repeat",
                         "control_repository_unchanged",
                         "credentials_absent_from_state_and_report",
                     }
                 ),
-            ),
+            )
+            and _metadata_create_recovery_evidence(report),
             "tests/integration/application_plan_probe.py",
             "application_plans.assertions",
         ),

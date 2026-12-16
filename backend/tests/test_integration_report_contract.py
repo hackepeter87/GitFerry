@@ -386,6 +386,31 @@ def complete_probe_report() -> dict[str, object]:
         },
         "application_plans": {
             "status": "passed",
+            "interruptions": {
+                "metadata_create_matrix": {
+                    case: {
+                        "worker_exit": 91 if case.endswith("-crash") else 0,
+                        "accepted_remote_write": {"method": "POST", "status": 201},
+                        "unknown_after_restart": True,
+                        "new_round_blocked": True,
+                        "wrong_native_id_rejected": True,
+                        "http_writes_total": 1,
+                        "final_operation_status": "confirmed",
+                        "target_native_id": "7",
+                    }
+                    for case in (
+                        "issue-crash",
+                        "issue-lost",
+                        "label-crash",
+                        "label-lost",
+                        "release-crash",
+                        "release-lost",
+                        "attachment-crash",
+                        "release_asset-crash",
+                        "release_asset-lost",
+                    )
+                },
+            },
             "assertions": dict.fromkeys(
                 (
                     "confirmed_restart_no_duplicates",
@@ -419,6 +444,7 @@ def complete_probe_report() -> dict[str, object]:
                     "asset_lost_no_second_post",
                     "asset_lost_repackage_still_blocked",
                     "asset_explicit_resolution_verifies_parent_and_bytes_without_post",
+                    "supported_metadata_creates_restart_and_reconcile_without_repeat",
                     "parent_mapping_confirmed",
                     "structure_bundle_and_metadata_confirmed",
                     "target_only_context",
