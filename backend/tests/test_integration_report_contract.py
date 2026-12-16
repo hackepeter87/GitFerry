@@ -1025,6 +1025,14 @@ def test_create_recovery_requires_matching_endpoint_and_lost_response_marker(
         "git_return_lost_response_requires_exact_recovery",
         "git_return_replay_restart_no_duplicate",
         "git_return_control_and_network_isolation",
+        "git_joint_return_v6_file_only",
+        "git_joint_return_metadata_identity_and_parent",
+        "git_joint_return_git_ref_and_control",
+        "git_joint_return_replay_no_duplicate",
+        "git_joint_return_label_definitions",
+        "git_joint_return_issue_label_origins",
+        "git_joint_return_release_origins",
+        "git_joint_return_asset_parents_and_bytes",
     ],
 )
 def test_source_capture_assertion_is_required(tmp_path: Path, assertion: str) -> None:

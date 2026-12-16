@@ -122,7 +122,7 @@ def test_matrix_bounds_proven_metadata_return_and_names_foundational_gap_owners(
         assert "../tests/integration/git_return_worker.py" in row["Evidence"]
     assert "Removal and deletion remain outside" in labels["Limits / decisions"]
     assert (
-        "Comment-attachment return still needs a live roundtrip"
+        "Native attachment author/timestamp fidelity and deletion are outside the verified contract"
         in (rows["attachments"]["Limits / decisions"])
     )
     assert (

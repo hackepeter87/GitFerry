@@ -77,6 +77,19 @@ default. `run` without an ID selects the next queued or interrupted plan. Packag
 use `GITFERRY_PACKAGE_DIR` and `GITFERRY_WORK_DIR`; credentials and CAs use the existing local
 reference directories. Execution requires these directories to exist.
 
+## Return selected changes
+
+On B, select the repositories to return, choose **Return selected Git changes from an admitted
+package**, and select the known forward receipt and the A recipient. Select **Include supported
+metadata changes** to include the supported fields and payloads from the confirmed forward
+import. Create the export and download its archive.
+
+On A, upload that archive and choose the approved A connection in the package review.
+Confirm required realms and authors locally, admit the package, review changes and prepare the
+draft. Request a prerequisite preview and start the reviewed plan only after it passes. Use
+**Origin and comparison** in Transfer plans to trace recorded changes and results. The browser
+can close while the worker runs.
+
 ## Recovery
 
 The plan screen keeps the selected scope, operation state and closed diagnostic reason visible.
@@ -111,8 +124,10 @@ a different session, application restart, changed target or changed local approv
 The desktop action uses the saved repository mapping and the operation's bounded verifier.
 The integration suite exercises recovery of issues, labels, releases, normal comments,
 attachments and release files after interrupted creates. Its separate Git probe checks
-selected ref drift, reconciliation and restart replay. The full desktop return and exact
-candidate still require their own acceptance.
+selected ref drift, reconciliation and restart replay. The bounded desktop return uses the same
+saved plan and backend. The live integration verifies the file-only roundtrip and reopening
+without target writes. Browser reconciliation
+with live fault injection and acceptance of the exact release candidate remain separate.
 CLI recovery remains available for LFS, wiki and other existing operator commands. [Durable-state commands](verification-durable-state-restart.md)
 
 
