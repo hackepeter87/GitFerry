@@ -23,6 +23,7 @@ from gitferry.connection_probe import LocalReferences
 from gitferry.git_return_operations import reconcile_git_ref_operation
 from gitferry.git_return_reconciliation import resolve_git_ref_operation
 from gitferry.gitea_plan_adapter import GiteaPlanAdapter
+from gitferry.label_return import label_origin_id
 from gitferry.operations import OperationBlocked, OperationExecutor
 from gitferry.package_admission import PackageAdmissions
 from gitferry.package_archive import receive_package_archive
@@ -792,6 +793,20 @@ def export_joint_return() -> dict[str, Any]:
         username="ldap-writer",
         json={"body": "Synthetic comment created on B for joint return."},
     )
+    target_labels = _remote(B_URL, "GET", f"/repos/{REPOSITORY}/labels")
+    imported_label = next(label for label in target_labels if label["name"] == "return-label")
+    _remote(
+        B_URL,
+        "PATCH",
+        f"/repos/{REPOSITORY}/labels/{imported_label['id']}",
+        json={"color": "112233", "description": "Updated on B"},
+    )
+    new_label = _remote(
+        B_URL,
+        "POST",
+        f"/repos/{REPOSITORY}/labels",
+        json={"name": "new-b-label", "color": "445566", "description": "Created on B"},
+    )
     before_refs = _git_refs(B_ROOT, B_URL, REPOSITORY)
     base_oid = before_refs.get("refs/heads/main")
     if base_oid is None:
@@ -843,6 +858,7 @@ def export_joint_return() -> dict[str, Any]:
         "new_comment_id": created_comment["id"],
         "new_comment_author": created_comment["user"]["login"],
         "branch_oid": after_refs["refs/heads/joint-metadata-return"],
+        "new_label_id": str(new_label["id"]),
         "source_unreachable": _unreachable("source", 3000),
     }
 
@@ -931,6 +947,8 @@ def apply_joint_return() -> dict[str, Any]:
     service = PlanService(state)
     service.queue(plan["plan_id"], plan["digest"])
     before_control = _git_refs(A_ROOT, A_URL, CONTROL_REPOSITORY)
+    labels_before = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/labels")
+    before_control_labels = _remote(A_URL, "GET", f"/repos/{CONTROL_REPOSITORY}/labels")
     issue_item = next(
         item for item in metadata["objects"] if item["origin"]["object_type"] == "issue"
     )
@@ -1024,6 +1042,17 @@ def apply_joint_return() -> dict[str, Any]:
         ),
         "source",
     )
+    labels_after = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/labels")
+    label_map = {label["name"]: label for label in labels_after}
+    existing_label = next(label for label in labels_before if label["name"] == "return-label")
+    returned_new_label = next(
+        item
+        for item in artifact.document["return_labels"]
+        if item["origin"]["instance_key"] == "target"
+    )
+    new_label_mapping = state.get_object_mapping(
+        label_origin_id(returned_new_label["origin"]), "source"
+    )
     existing_issue_preserved = (
         str(issue["id"]) == str(before_issue["id"])
         and issue["user"]["login"] == before_issue["user"]["login"]
@@ -1059,6 +1088,19 @@ def apply_joint_return() -> dict[str, Any]:
         "new_comment_issue_url": matching[0].get("issue_url") if matching else None,
         "new_comment_parent_index": issue_mapping.target_issue_index,
         "joint_branch_oid": refs.get("refs/heads/joint-metadata-return"),
+        "label_update_preserved_id": label_map["return-label"]["id"] == existing_label["id"],
+        "label_update_applied": (
+            label_map["return-label"]["color"].lstrip("#") == "112233"
+            and label_map["return-label"]["description"] == "Updated on B"
+        ),
+        "new_label_b_origin_id": returned_new_label["origin"]["global_id"],
+        "new_label_mapped_verified": (
+            new_label_mapping.target_global_id == str(label_map["new-b-label"]["id"])
+            and label_map["new-b-label"]["description"] == "Created on B"
+        ),
+        "label_count_increased_once": len(labels_after) == len(labels_before) + 1,
+        "control_labels_unchanged": before_control_labels
+        == _remote(A_URL, "GET", f"/repos/{CONTROL_REPOSITORY}/labels"),
         "expected_joint_branch_oid": expected_branch_oid,
         "control_unchanged": before_control == after_control,
         "target_unreachable": _unreachable("target", 3000),
@@ -1092,6 +1134,7 @@ def replay_joint_return() -> dict[str, Any]:
     current = _git_refs(A_ROOT, A_URL, REPOSITORY)
     issues = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues", params={"state": "all"})
     issue_count = len(issues)
+    labels = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/labels")
     comment_count = sum(
         len(_remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues/{item['number']}/comments"))
         for item in issues
@@ -1147,6 +1190,7 @@ def replay_joint_return() -> dict[str, Any]:
             current == after_refs
             and issue_count == after_issue_count
             and comment_count == after_comment_count
+            and labels == _remote(A_URL, "GET", f"/repos/{REPOSITORY}/labels")
         ),
         "package_digest": artifact.digest_sha256,
     }

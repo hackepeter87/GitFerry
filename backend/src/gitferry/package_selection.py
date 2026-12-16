@@ -13,6 +13,7 @@ from typing import Any
 from gitferry.application_package import PackageArtifact, load_package_metadata
 from gitferry.comment_operations import resolve_author_binding
 from gitferry.git_return import compare_return_refs
+from gitferry.label_return import select_label_returns
 from gitferry.state_codec import canonical_json, origin_id
 from gitferry.state_store import OperationBlocked, StateStore
 
@@ -427,6 +428,7 @@ def _build_return_selection(
     waiting_parents: list[str] = []
     blocked_operations: list[str] = []
     credential_refs: dict[str, str] = {}
+    content: list[dict[str, Any]] = []
     if document.get("schema_version") == 6 and include_metadata:
         (
             metadata,
@@ -443,6 +445,9 @@ def _build_return_selection(
             target,
         )
         conflicts.extend(meta_conflicts)
+        content, label_conflicts, label_blocks = select_label_returns(state, document, target)
+        conflicts.extend(label_conflicts)
+        blocked_operations.extend(label_blocks)
     request = {
         "version": 2,
         "mode": "return",
@@ -452,7 +457,7 @@ def _build_return_selection(
         "package_digest": artifact.digest_sha256,
         "repositories": repositories,
         "metadata": metadata,
-        "content": [],
+        "content": content,
         "author_credential_refs": credential_refs if document.get("schema_version") == 6 else {},
         # Package limitations remain visible in the admission review, but they
         # are not selected content. Only an actual unsupported selection may
@@ -472,6 +477,7 @@ def _build_return_selection(
         result["no_changes"] = not (
             has_git_changes
             or metadata
+            or content
             or missing_bindings
             or missing_credentials
             or waiting_parents

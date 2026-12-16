@@ -85,6 +85,13 @@
       "items": {
         "$ref": "#/$defs/realm"
       }
+    },
+    "return_labels": {
+      "type": "array",
+      "maxItems": 10000,
+      "items": {
+        "$ref": "#/$defs/returnLabel"
+      }
     }
   },
   "$defs": {
@@ -363,6 +370,120 @@
         "ou_path": {
           "type": "string",
           "maxLength": 1024
+        }
+      }
+    },
+    "labelOrigin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instance_key",
+        "repository",
+        "object_type",
+        "global_id"
+      ],
+      "properties": {
+        "instance_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "repository": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 256
+        },
+        "object_type": {
+          "const": "label"
+        },
+        "global_id": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$",
+          "maxLength": 128
+        }
+      }
+    },
+    "labelValues": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "color",
+        "description"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "color": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{6}$"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1024
+        }
+      }
+    },
+    "returnLabel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "source_native_id",
+        "comparison"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/labelOrigin"
+        },
+        "source_native_id": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$",
+          "maxLength": 128
+        },
+        "comparison": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "ruleset",
+            "ruleset_version",
+            "original_baseline",
+            "confirmed_import",
+            "current"
+          ],
+          "properties": {
+            "ruleset": {
+              "const": "gitea-label-fields"
+            },
+            "ruleset_version": {
+              "const": 1
+            },
+            "original_baseline": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/labelValues"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "confirmed_import": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/labelValues"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "current": {
+              "$ref": "#/$defs/labelValues"
+            }
+          }
         }
       }
     }

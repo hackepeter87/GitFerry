@@ -27,6 +27,7 @@ from gitferry.content_inventory import InventoryDocument, InventoryError, export
 from gitferry.gitea_bundles import GiteaBundleError, GiteaBundlePusher
 from gitferry.gitea_provisioning import ProvisioningTargetConflict, _repository_segments
 from gitferry.inventory_jobs import InventoryJobs
+from gitferry.label_return import build_label_return, forward_selects_labels
 from gitferry.metadata_return import build_metadata_return
 from gitferry.operations import OperationExecutor
 from gitferry.package_archive import _rename_noreplace, _sync_directory
@@ -774,6 +775,7 @@ class SourceExports:
             ],
         )
         if forward_metadata is not None:
+            include_labels = forward_selects_labels(forward)
             snapshot = capture_source(
                 base_url,
                 token,
@@ -781,6 +783,7 @@ class SourceExports:
                 request["repositories"],
                 include_metadata=True,
                 include_members=False,
+                include_labels=include_labels,
             )
             carrier, captured = build_source_documents(
                 self.state,
@@ -790,6 +793,7 @@ class SourceExports:
                 source=request["source_instance_key"],
                 recipient=request["recipient_instance_key"],
                 include_metadata=True,
+                include_labels=include_labels,
             )
             if captured is None:
                 raise SourceExportConflict("selected metadata capture is unavailable")
@@ -797,7 +801,8 @@ class SourceExports:
                 returned = build_metadata_return(
                     self.state, forward_metadata, captured, include_parent_facts=True
                 )
-            except (KeyError, ManifestConflict) as exc:
+                returned_labels = build_label_return(self.state, forward, carrier)
+            except (KeyError, ManifestConflict, PackageError, ValueError) as exc:
                 raise SourceExportConflict(
                     "return metadata conflicts with the forward copy"
                 ) from exc
@@ -844,9 +849,12 @@ class SourceExports:
                 metadata=descriptor,
                 realms=[realm for realm in carrier["realms"] if realm["realm_key"] in realm_keys],
             )
+            if returned_labels:
+                package["return_labels"] = returned_labels
             package["limitations"].append(
-                "Joint return captures issues and normal comments; native creation times, "
-                "label changes, attachments, releases and release assets are not returned yet."
+                "Joint return captures issues, normal comments and selected label definitions; "
+                "historical native times, label assignments, attachments, releases and assets "
+                "are outside this package."
             )
         return write_package(directory, package)
 

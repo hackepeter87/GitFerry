@@ -98,6 +98,7 @@ ASSERTIONS = frozenset(
         "git_joint_return_metadata_identity_and_parent",
         "git_joint_return_git_ref_and_control",
         "git_joint_return_replay_no_duplicate",
+        "git_joint_return_label_definitions",
     }
 )
 
@@ -591,8 +592,9 @@ def run_source_export_probe() -> dict[str, Any]:
     )
     assertions["guided_browser_inventory_bound_export"] = (
         source_browser.get("inventory_reviewed") is True
-        and source_browser.get("inventory_request_version") == 3
-        and captured["job"]["request"].get("version") == 3
+        and source_browser.get("inventory_request_version") == 4
+        and captured["job"]["request"].get("version") == 4
+        and captured["job"]["request"].get("include_labels") is True
     )
     assertions["guided_browser_target_collision"] = (
         collision_browser["collision_blocked"]
@@ -714,6 +716,14 @@ def run_source_export_probe() -> dict[str, Any]:
         joint_apply["joint_branch_oid"] == joint_export["branch_oid"]
         and joint_apply["joint_branch_oid"] == joint_apply["expected_joint_branch_oid"]
         and joint_apply["control_unchanged"]
+    )
+    assertions["git_joint_return_label_definitions"] = (
+        joint_apply["label_update_preserved_id"]
+        and joint_apply["label_update_applied"]
+        and joint_apply["new_label_mapped_verified"]
+        and joint_apply["new_label_b_origin_id"] == joint_export["new_label_id"]
+        and joint_apply["label_count_increased_once"]
+        and joint_apply["control_labels_unchanged"]
     )
     assertions["git_joint_return_replay_no_duplicate"] = (
         joint_replay["status"] == "confirmed"

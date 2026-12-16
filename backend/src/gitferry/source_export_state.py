@@ -6,6 +6,7 @@ import hashlib
 import json
 
 from gitferry.application_package import PackageArtifact, PackageError, load_package_metadata
+from gitferry.label_return import record_label_sender_replica
 from gitferry.state_codec import canonical_json, now, origin_id
 from gitferry.state_store import StateStore
 from gitferry.transport_state import (
@@ -63,6 +64,8 @@ def record_source_capture(state: StateStore, artifact: PackageArtifact, export_i
                 _record_in_connection(
                     connection, metadata, local_instance_key=sender, direction="exported"
                 )
+            for label in document.get("return_labels", []):
+                record_label_sender_replica(connection, label, sender)
             connection.execute(
                 "UPDATE source_exports SET status='captured', package_digest=?, "
                 "error_code=NULL, updated_at=? WHERE export_id=?",

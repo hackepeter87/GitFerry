@@ -176,6 +176,27 @@ def _validate_v5(document: dict[str, Any]) -> None:
 def _validate_v6(document: dict[str, Any]) -> None:
     """Validate the v6 joint return carrier without importing local authority."""
     _validate_return_package(document)
+    from gitferry.metadata_operations import label_values
+
+    scopes = {item["repository"] for item in document["repositories"]}
+    origins: set[tuple[str, str, str]] = set()
+    native_labels: set[tuple[str, str]] = set()
+    for label in document.get("return_labels", []):
+        origin = label["origin"]
+        key = _issue_key(origin)
+        native = (origin["repository"], label["source_native_id"])
+        if origin["repository"] not in scopes or key in origins or native in native_labels:
+            raise PackageError("return label is duplicated or outside the selected repositories")
+        origins.add(key)
+        native_labels.add(native)
+        comparison = label["comparison"]
+        original, imported = comparison["original_baseline"], comparison["confirmed_import"]
+        if (original is None) != (imported is None):
+            raise PackageError("return label needs both forward observations")
+        for value in (original, imported, comparison["current"]):
+            if value is not None and label_values(value) != value:
+                raise PackageError("return label fields are not normalized")
+
     realm_keys = [realm["realm_key"] for realm in document["realms"]]
     if len(realm_keys) != len(set(realm_keys)):
         raise PackageError("duplicate package realm")
