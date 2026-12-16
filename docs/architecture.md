@@ -110,7 +110,13 @@ documentation pages are disabled because their remote and inline resources confl
 offline, same-origin content-security policy. The CLI additionally exposes
 `transport create`, `transport verify`, and `transport admit`, all backed by the same
 version-selected parser, validator, state store, and operation services used by the integration
-worker. `state resolve-unknown-comment` performs live target/parent/body/author verification before
-explicit reconciliation; its password comes from an environment-selected secret and is never
-stored in SQLite. FastAPI's generated OpenAPI describes the GitFerry API, while each Gitea adapter
+worker. For an ambiguous issue write, `state resolve-unknown-issue` takes the operator-selected
+Gitea global issue ID and repository issue index. It reads the registered target and compares the
+mapped native author and selected fields. For a comment, `state resolve-unknown-comment` checks the
+selected native comment against the complete expected-parent listing, mapped author and body. For
+an update both commands also require the existing replica identity and its native creation time.
+Use independently identified target objects: matching content is insufficient to select an object.
+These commands issue only reads to Gitea, then atomically record the resolution locally. Their
+passwords come from an environment-selected secret and are kept out of SQLite. The operator must
+coordinate foreign writers because the remote read and local commit are separate transactions. FastAPI's generated OpenAPI describes the GitFerry API, while each Gitea adapter
 records the target instance version and OpenAPI digest.

@@ -26,7 +26,9 @@ from gitferry.auth import AuthError, AuthService
 from gitferry.blueprints import BlueprintValidationError, load_and_validate
 from gitferry.comment_operations import resolve_unknown_comment_operation
 from gitferry.gitea_comments import CommentTargetConflict, GiteaCommentClient
+from gitferry.gitea_issues import GiteaIssueClient
 from gitferry.gitea_metadata import GiteaMetadataClient, MetadataTargetConflict
+from gitferry.issue_operations import resolve_unknown_issue_operation
 from gitferry.metadata_operations import (
     METADATA_OPERATION_TYPES,
     resolve_unknown_metadata_operation,
@@ -95,6 +97,17 @@ def build_parser() -> argparse.ArgumentParser:
     resolve.add_argument("--target-issue-index", type=int)
     resolve.add_argument("--observed-intent", type=Path, required=True)
     resolve.add_argument("--evidence", required=True)
+
+    resolve_issue = state_commands.add_parser("resolve-unknown-issue")
+    resolve_issue.add_argument(
+        "--database", type=Path, default=database_default, required=database_default is None
+    )
+    resolve_issue.add_argument("--operation-id", required=True)
+    resolve_issue.add_argument("--target-global-id", required=True)
+    resolve_issue.add_argument("--target-issue-index", type=int, required=True)
+    resolve_issue.add_argument("--username", required=True)
+    resolve_issue.add_argument("--password-env", default="GITFERRY_GITEA_PASSWORD")
+    resolve_issue.add_argument("--ca-file", type=Path)
 
     resolve_comment = state_commands.add_parser("resolve-unknown-comment")
     resolve_comment.add_argument(
@@ -276,7 +289,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.state_command == "resolve-unknown":
                 from gitferry.native_operations import NATIVE_OPERATION_TYPES
 
-                operation_type = state.get_operation(args.operation_id).operation_type
+                existing = state.get_operation(args.operation_id)
+                operation_type = existing.operation_type
+                if (
+                    operation_type in ("create_issue", "update_issue")
+                    and "author_binding_id" in existing.intent
+                ):
+                    raise ValueError(
+                        "authored issues require state resolve-unknown-issue "
+                        "with live target verification"
+                    )
                 if operation_type in NATIVE_OPERATION_TYPES:
                     raise ValueError(
                         "native payloads require plans resolve-native with live target verification"
@@ -340,6 +362,42 @@ def main(argv: Sequence[str] | None = None) -> int:
                         args.operation_id,
                         target_global_id=args.target_global_id,
                         evidence=args.evidence,
+                    )
+                print(
+                    json.dumps(
+                        {
+                            "operation_id": resolved.operation_id,
+                            "status": resolved.status,
+                            "target": {
+                                "global_id": resolved.target_global_id,
+                                "issue_index": resolved.target_issue_index,
+                            },
+                        },
+                        sort_keys=True,
+                    )
+                )
+                return 0
+            if args.state_command == "resolve-unknown-issue":
+                password = os.environ.get(args.password_env)
+                if password is None:
+                    raise ValueError(
+                        f"issue reconciliation password environment is unset: {args.password_env}"
+                    )
+                issue_operation = state.get_operation(args.operation_id)
+                instance = state.get_instance(issue_operation.target_instance_key)
+                issue_verify: bool | str = str(args.ca_file) if args.ca_file else True
+                with GiteaIssueClient(
+                    instance.base_url,
+                    username=args.username,
+                    password=password,
+                    verify=issue_verify,
+                ) as issues:
+                    resolved = resolve_unknown_issue_operation(
+                        state,
+                        issues,
+                        args.operation_id,
+                        target_global_id=args.target_global_id,
+                        target_issue_index=args.target_issue_index,
                     )
                 print(
                     json.dumps(

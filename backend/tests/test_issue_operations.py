@@ -5,10 +5,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from gitferry.cli import main
 from gitferry.issue_operations import (
     execute_issue_operation,
     preflight_issue_operation,
     prepare_issue_operation,
+    resolve_unknown_issue_operation,
 )
 from gitferry.operations import OperationBlocked, OperationExecutor
 from gitferry.state_store import OperationConflict, OriginKey, StateStore
@@ -172,3 +174,72 @@ def test_separate_label_operation_owns_confirmed_issue_label_preflight(tmp_path:
         preflight_issue_operation(state, client, operation.operation_id)
 
     preflight_issue_operation(state, client, operation.operation_id, check_labels=False)
+
+
+def test_unknown_issue_requires_a_live_exact_candidate_after_restart(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state, origin = configured(tmp_path)
+    client = Issues()
+    client.lose_response = True
+    operation = prepare(state, origin)
+    with OperationExecutor(state, "lost") as executor, pytest.raises(OperationBlocked):
+        execute_issue_operation(state, executor, client, operation.operation_id)
+
+    evidence = tmp_path / "evidence.json"
+    assert (
+        main(
+            [
+                "state",
+                "resolve-unknown",
+                "--database",
+                str(tmp_path / "state.sqlite3"),
+                "--operation-id",
+                operation.operation_id,
+                "--target-global-id",
+                "101",
+                "--target-issue-index",
+                "7",
+                "--observed-intent",
+                str(evidence),
+                "--evidence",
+                "unverified",
+            ]
+        )
+        == 2
+    )
+    assert "resolve-unknown-issue" in capsys.readouterr().out
+
+    reopened = StateStore(tmp_path / "state.sqlite3")
+    candidates = [
+        ({"id": 102}, "identity changed"),
+        ({"number": 8}, "identity changed"),
+        ({"user": {"id": 99, "login": "author-b"}}, "native issue author"),
+        ({"body": "different remote body"}, "selected issue fields"),
+    ]
+    original = deepcopy(client.objects[7])
+    for change, error in candidates:
+        client.objects[7] = {**original, **change}
+        with pytest.raises(OperationBlocked, match=error):
+            resolve_unknown_issue_operation(
+                reopened,
+                client,
+                operation.operation_id,
+                target_global_id="101",
+                target_issue_index=7,
+            )
+        assert reopened.get_operation(operation.operation_id).status == "outcome_unknown"
+
+    client.objects[7] = original
+    resolved = resolve_unknown_issue_operation(
+        reopened,
+        client,
+        operation.operation_id,
+        target_global_id="101",
+        target_issue_index=7,
+    )
+    assert resolved.status == "confirmed"
+    mapping = reopened.get_object_mapping(origin, "b")
+    assert (mapping.target_global_id, mapping.target_issue_index) == ("101", 7)
+    assert mapping.target_native_created_at == original["created_at"]
+    assert client.posts == 1

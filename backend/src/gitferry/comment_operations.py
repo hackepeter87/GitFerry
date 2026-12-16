@@ -17,6 +17,7 @@ from gitferry.state_store import (
     OperationBlocked,
     OperationRecord,
     StateStore,
+    TargetConfirmation,
 )
 
 
@@ -250,16 +251,19 @@ def execute_comment_operation(
     return executor.execute(operation_id, create)
 
 
-def resolve_unknown_comment_operation(
+def verify_unknown_comment_operation(
     state: StateStore,
     client: CommentClient,
     operation_id: str,
     *,
     target_comment_id: str,
-) -> OperationRecord:
+) -> TargetConfirmation:
     operation = state.get_operation(operation_id)
-    if operation.status != "outcome_unknown" or operation.operation_type != "create_comment":
-        raise OperationBlocked("comment operation is not an unknown create awaiting resolution")
+    if operation.status != "outcome_unknown" or operation.operation_type not in (
+        "create_comment",
+        "update_comment",
+    ):
+        raise OperationBlocked("comment operation is not awaiting reconciliation")
     binding = state.get_identity_binding(str(operation.intent["author_binding_id"]))
     if (
         client.authenticated_login != binding.target_login
@@ -274,6 +278,16 @@ def resolve_unknown_comment_operation(
         or parent.target_repository_scope != operation.target_repository_scope
     ):
         raise OperationBlocked("expected parent issue has no matching target mapping")
+    expected_created_at = None
+    if operation.operation_type == "update_comment":
+        mapping = state.get_object_mapping(operation.origin_id, operation.target_instance_key)
+        if (
+            mapping.target_repository_scope != operation.target_repository_scope
+            or mapping.target_global_id != target_comment_id
+            or mapping.target_issue_index != parent.target_issue_index
+        ):
+            raise OperationBlocked("selected comment contradicts the immutable target mapping")
+        expected_created_at = mapping.target_native_created_at
     comment = client.verified_comment(
         operation.target_repository_scope, parent.target_issue_index, target_comment_id
     )
@@ -283,14 +297,31 @@ def resolve_unknown_comment_operation(
         expected_body=str(operation.intent["body"]),
         expected_author_login=binding.target_login,
         expected_author_id=binding.target_account_id,
+        expected_created_at=expected_created_at,
+    )
+    confirmation = confirmation_from_comment(comment, parent.target_issue_index)
+    if confirmation.target_global_id != target_comment_id:
+        raise OperationBlocked("live comment ID differs from the selected target")
+    return confirmation
+
+
+def resolve_unknown_comment_operation(
+    state: StateStore,
+    client: CommentClient,
+    operation_id: str,
+    *,
+    target_comment_id: str,
+) -> OperationRecord:
+    operation = state.get_operation(operation_id)
+    proof = verify_unknown_comment_operation(
+        state, client, operation_id, target_comment_id=target_comment_id
     )
     return state.resolve_unknown_operation(
         operation_id,
-        target_global_id=target_comment_id,
-        target_issue_index=parent.target_issue_index,
+        target_global_id=proof.target_global_id,
+        target_issue_index=proof.target_issue_index,
         observed_intent=operation.intent,
+        observed_state=proof.observed_state,
         evidence="operator-selected comment verified through complete expected-issue listing",
-        target_native_created_at=confirmation_from_comment(
-            comment, parent.target_issue_index
-        ).target_native_created_at,
+        target_native_created_at=proof.target_native_created_at,
     )

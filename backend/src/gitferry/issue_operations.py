@@ -229,3 +229,77 @@ def execute_issue_operation(
         )
 
     return executor.execute(operation_id, write)
+
+
+def verify_unknown_issue_operation(
+    state: StateStore,
+    client: IssueClient,
+    operation_id: str,
+    *,
+    target_global_id: str,
+    target_issue_index: int,
+) -> TargetConfirmation:
+    """Verify an operator-selected native issue without changing the journal."""
+    operation = state.get_operation(operation_id)
+    if operation.status != "outcome_unknown" or operation.operation_type not in (
+        "create_issue",
+        "update_issue",
+    ):
+        raise OperationBlocked("issue operation is not awaiting reconciliation")
+    binding = state.get_identity_binding(str(operation.intent["author_binding_id"]))
+    if (
+        binding.target_instance_key != operation.target_instance_key
+        or binding.target_login != client.authenticated_login
+    ):
+        raise OperationBlocked("reconciliation client is not the mapped issue author")
+    if target_issue_index < 1:
+        raise OperationBlocked("issue reconciliation needs a positive repository index")
+    native_created_at = None
+    if operation.operation_type == "update_issue":
+        mapping = state.get_object_mapping(operation.origin_id, operation.target_instance_key)
+        if (
+            mapping.target_repository_scope != operation.target_repository_scope
+            or mapping.target_global_id != target_global_id
+            or mapping.target_issue_index != target_issue_index
+        ):
+            raise OperationBlocked("selected issue contradicts the immutable target mapping")
+        native_created_at = mapping.target_native_created_at
+    elif state.get_origin(operation.origin_id).key.object_type != "issue":
+        raise OperationBlocked("issue operation has no verified issue origin")
+    value = client.get_issue(operation.target_repository_scope, target_issue_index)
+    return verify_issue(
+        value,
+        account_id=binding.target_account_id,
+        login=binding.target_login,
+        expected=operation.intent["values"],
+        global_id=target_global_id,
+        issue_index=target_issue_index,
+        created_at=native_created_at,
+    )
+
+
+def resolve_unknown_issue_operation(
+    state: StateStore,
+    client: IssueClient,
+    operation_id: str,
+    *,
+    target_global_id: str,
+    target_issue_index: int,
+) -> OperationRecord:
+    operation = state.get_operation(operation_id)
+    proof = verify_unknown_issue_operation(
+        state,
+        client,
+        operation_id,
+        target_global_id=target_global_id,
+        target_issue_index=target_issue_index,
+    )
+    return state.resolve_unknown_operation(
+        operation_id,
+        target_global_id=proof.target_global_id,
+        target_issue_index=proof.target_issue_index,
+        target_native_created_at=proof.target_native_created_at,
+        observed_intent=operation.intent,
+        observed_state=proof.observed_state,
+        evidence="operator-selected issue verified in its mapped repository",
+    )
