@@ -679,6 +679,9 @@ class PackageAdmissions:
         if artifact.digest_sha256 != review["digest_sha256"]:
             raise PackageAdmissionConflict("package changed after plan review")
         if artifact.document["schema_version"] in (5, 6):
+            includes_labels = any(
+                item["kind"] == "label" for item in selection["request"].get("content", [])
+            )
             for existing in PlanService(self.state).list():
                 request = existing["document"]["inventory"]["request"]
                 if (
@@ -688,8 +691,11 @@ class PackageAdmissions:
                 ):
                     if artifact.document["schema_version"] == 5:
                         return existing
+                    # Recompute dependencies for unconfirmed label plans. PlanService
+                    # reuses the saved draft when its current graph has the same digest.
                     current_authority = (
-                        existing["profile_revision"] == profile_revision
+                        not includes_labels
+                        and existing["profile_revision"] == profile_revision
                         and existing["evidence_digest"] == review["authority_digest"]
                     )
                     if (

@@ -26,6 +26,7 @@ from gitferry.issue_operations import execute_issue_operation, preflight_issue_o
 from gitferry.metadata_operations import (
     METADATA_OPERATION_TYPES,
     MetadataApplication,
+    label_name_dependencies,
 )
 from gitferry.native_application import NativePayloadApplication
 from gitferry.native_operations import NATIVE_OPERATION_TYPES
@@ -334,14 +335,28 @@ class GiteaPlanAdapter:
             for operation in portable_content
             if operation.operation_type == "create_label"
         }
+        label_moves = label_name_dependencies(portable_content)
         for operation in portable_content:
             self.scope = operation.target_repository_scope
             self.check = PreflightCheck.METADATA
+            mover = label_moves.get(operation.operation_id)
+            if mover is not None and mover.operation_id not in plan["document"]["dependencies"].get(
+                operation.operation_id, []
+            ):
+                raise OperationBlocked("label name reuse requires a newly reviewed plan")
+            moving_label_id = (
+                self.state.get_object_mapping(
+                    mover.origin_id, mover.target_instance_key
+                ).target_global_id
+                if mover is not None
+                else None
+            )
             self.metadata_apps[operation.operation_id].preflight(
                 operation.operation_id,
                 planned_repository=operation.target_repository_scope in planned_repositories,
                 planned_parent_scopes=planned_parent_scopes,
                 planned_label_scopes=planned_label_scopes,
+                vacating_label_id=moving_label_id,
             )
         planned_labels = {
             (operation.target_repository_scope, operation.intent["values"]["name"])

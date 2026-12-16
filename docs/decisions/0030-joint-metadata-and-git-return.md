@@ -38,8 +38,10 @@ The current implementation slice covers issue and normal-comment changes and sel
 label definitions. Label updates compare the B capture with the verified journal observation of
 the original forward package. On admission, A derives the label baseline from its retained
 forward package and checks its local mapping. A B-native label has a distinct origin and uses
-the existing create operation. Changes to issue-label assignments still require an explicit
-assignment comparison. The 0.5.0 acceptance requires the remaining portable metadata classes
-and their class-specific comparison, payload, parent, author and recovery evidence. The operation graph does not provide a
+the existing create operation. Reusing an old label name requires a dependency on the mapped
+label rename that frees it. Issue-label assignments still require comparison by stable label
+origin. Renaming a label attached to an issue currently surfaces as an assignment conflict
+because issue snapshots compare label names. The 0.5.0 acceptance requires the remaining
+portable metadata classes and their class-specific comparison, payload, parent, author and recovery evidence. The operation graph does not provide a
 transaction across Gitea API calls. Native creation times are separate from origin times, and a
 Gitea metadata preflight can race an external writer before a PATCH.

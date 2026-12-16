@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 from gitferry.metadata_operations import (
     MetadataApplication,
+    label_name_dependencies,
     prepare_metadata_operation,
     resolve_unknown_metadata_operation,
 )
@@ -175,6 +176,8 @@ def test_unknown_label_create_stays_blocked_without_second_post(tmp_path: Path) 
     )
     assert resolved.status == "confirmed"
     assert state.get_object_mapping(label, "b").target_global_id == "41"
+    event = state.operation_evidence(operation.operation_id)["events"][-1]
+    assert event["evidence"]["observed_state"] == operation.intent["values"]
 
 
 def test_unknown_asset_resolution_checks_parent_and_bytes(tmp_path: Path) -> None:
@@ -496,6 +499,58 @@ def test_label_update_reuses_mapping_and_stale_baseline_blocks_patch(tmp_path: P
         with pytest.raises(OperationBlocked, match="differ"):
             app.apply(stale.operation_id, executor)
     assert client.labels[0]["description"] == "Foreign change"
+
+
+def test_label_name_reuse_requires_the_mapped_label_to_move_first(tmp_path: Path) -> None:
+    state, _, original = configured(tmp_path)
+    replacement = state.register_origin(OriginKey("a", "acme/repo", "label", "2"))
+    values = {"name": "priority", "color": "aabbcc", "description": "Synthetic"}
+    state.add_object_mapping(original, "b", "acme/repo", "41")
+    state.create_transfer_round("label-round", "a", "b", "acme/repo")
+    state.create_baseline(
+        baseline_id="label-base",
+        transfer_round_id="label-round",
+        origin_id=original,
+        ruleset_name="gitea-label-fields",
+        ruleset_version=1,
+        baseline=values,
+        desired=values,
+        observed=values,
+        origin_created_at=None,
+        target_native_created_at=None,
+    )
+    common = {"target_instance_key": "b", "target_repository_scope": "acme/repo"}
+    rename = prepare_metadata_operation(
+        state,
+        origin_id=original,
+        operation_type="update_label",
+        baseline_id="label-base",
+        values={**values, "name": "renamed"},
+        **common,
+    )
+    create = prepare_metadata_operation(
+        state,
+        origin_id=replacement.id,
+        operation_type="create_label",
+        values=values,
+        **common,
+    )
+    client = MetadataClient()
+    client.labels = [{"id": 41, **values}]
+    app = MetadataApplication(state, client, tmp_path, max_bytes=1024)  # type: ignore[arg-type]
+
+    assert label_name_dependencies([create, rename]) == {create.operation_id: rename}
+    with pytest.raises(OperationBlocked, match="already exists"):
+        app.preflight(create.operation_id, vacating_label_id="999")
+    app.preflight(create.operation_id, vacating_label_id="41")
+    with OperationExecutor(state, "rename-then-create") as executor:
+        with pytest.raises(OperationBlocked, match="already exists"):
+            app.apply(create.operation_id, executor)
+        app.apply(rename.operation_id, executor)
+    app.preflight(create.operation_id)
+
+    assert client.labels[0]["name"] == "renamed"
+    assert client.label_posts == 0
 
 
 def test_attachment_upload_verifies_parent_and_remote_bytes(tmp_path: Path) -> None:

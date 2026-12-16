@@ -47,6 +47,7 @@ def _confirmed_label_values(
     with state.read_connection() as connection:
         rows = connection.execute(
             "SELECT DISTINCT operation.operation_id, operation.target_global_id, "
+            "operation.intent_json, operation.intent_hash, event.from_status, event.reason, "
             "event.evidence_json FROM transfer_plans AS plan "
             "JOIN plan_steps AS step USING (plan_id) "
             "JOIN operations AS operation USING (operation_id) "
@@ -61,10 +62,22 @@ def _confirmed_label_values(
         ).fetchall()
     if len(rows) != 1 or rows[0]["evidence_json"] is None:
         raise PackageError("label return has no verified forward import observation")
-    evidence = json.loads(rows[0]["evidence_json"]).get("observed_state")
+    row = rows[0]
+    event = json.loads(row["evidence_json"])
+    evidence = event.get("observed_state")
+    if (
+        evidence is None
+        and row["from_status"] == "outcome_unknown"
+        and row["reason"] == "explicit reconciliation"
+        and event.get("intent_hash") == row["intent_hash"]
+        and event.get("target_global_id") == row["target_global_id"]
+    ):
+        # Earlier label reconciliation checked every field against the durable
+        # intent and recorded its hash, but did not include a separate snapshot.
+        evidence = json.loads(row["intent_json"])["values"]
     if not isinstance(evidence, dict):
         raise PackageError("confirmed label import has no recorded selected fields")
-    return str(rows[0]["target_global_id"]), label_values(evidence)
+    return str(row["target_global_id"]), label_values(evidence)
 
 
 def build_label_return(

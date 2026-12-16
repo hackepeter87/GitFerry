@@ -463,12 +463,14 @@ def test_same_package_id_cannot_identify_changed_bytes(
 
 
 @pytest.mark.parametrize(
-    ("status", "revision", "digest", "reused"),
+    ("status", "revision", "digest", "labels", "reused"),
     [
-        ("draft", 1, "current", False),
-        ("draft", 2, "previous", False),
-        ("draft", 2, "current", True),
-        ("confirmed", 1, "previous", True),
+        ("draft", 1, "current", False, False),
+        ("draft", 2, "previous", False, False),
+        ("draft", 2, "current", False, True),
+        ("confirmed", 1, "previous", False, True),
+        ("draft", 2, "current", True, False),
+        ("confirmed", 2, "current", True, True),
     ],
 )
 def test_joint_return_plan_reuse_requires_current_authority_for_unfinished_plans(
@@ -477,6 +479,7 @@ def test_joint_return_plan_reuse_requires_current_authority_for_unfinished_plans
     status: str,
     revision: int,
     digest: str,
+    labels: bool,
     reused: bool,
 ) -> None:
     paths = RuntimePaths(tmp_path / "state.sqlite", tmp_path, tmp_path)
@@ -504,6 +507,15 @@ def test_joint_return_plan_reuse_requires_current_authority_for_unfinished_plans
             }
         ],
     }
+    if labels:
+        request["content"] = [
+            {
+                "origin_id": "synthetic-label",
+                "repository": "synthetic/selected",
+                "kind": "label",
+                "values": {"name": "priority"},
+            }
+        ]
     previous = {
         "plan_id": "previous",
         "status": status,

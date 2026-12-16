@@ -21,7 +21,10 @@ IMPORTED = {**ORIGINAL, "description": "Confirmed import"}
 CHANGED = {**IMPORTED, "color": "332211"}
 
 
-def test_label_return_uses_only_the_confirmation_of_the_exact_forward_package(tmp_path: Path):
+@pytest.mark.parametrize("legacy_reconciliation", [False, True])
+def test_label_return_uses_only_the_confirmation_of_the_exact_forward_package(
+    tmp_path: Path, legacy_reconciliation: bool
+):
     state, authority = _store(tmp_path)
     state.register_instance("source", "A", "https://source.example", "source-install")
     origin = state.register_origin(OriginKey("source", SCOPE, "label", "1"))
@@ -68,11 +71,24 @@ def test_label_return_uses_only_the_confirmation_of_the_exact_forward_package(tm
         service.queue(plan["plan_id"], plan["digest"])
         service.begin(plan["plan_id"])
         service.finish(plan["plan_id"], "running")
-        with OperationExecutor(state, "importing") as executor:
-            executor.execute(
+        if legacy_reconciliation and digest != forward.digest_sha256:
+            state.start_executor_session("interrupted import")
+            state.claim_operation(operation.operation_id, "interrupted import")
+            state.start_executor_session("restarted import", recover_abandoned=True)
+            state.resolve_unknown_operation(
                 operation.operation_id,
-                lambda _: TargetConfirmation("81", None, observed_state=IMPORTED),
+                target_global_id="81",
+                target_issue_index=None,
+                observed_intent=operation.intent,
+                evidence="Legacy label adapter verified the reviewed fields",
             )
+            state.end_executor_session("restarted import")
+        else:
+            with OperationExecutor(state, "importing") as executor:
+                executor.execute(
+                    operation.operation_id,
+                    lambda _: TargetConfirmation("81", None, observed_state=IMPORTED),
+                )
         service.finish(plan["plan_id"], "confirmed")
         if digest != forward.digest_sha256:
             with pytest.raises(PackageError, match="verified forward import"):

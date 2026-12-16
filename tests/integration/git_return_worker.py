@@ -799,13 +799,13 @@ def export_joint_return() -> dict[str, Any]:
         B_URL,
         "PATCH",
         f"/repos/{REPOSITORY}/labels/{imported_label['id']}",
-        json={"color": "112233", "description": "Updated on B"},
+        json={"name": "renamed-on-b", "color": "112233", "description": "Updated on B"},
     )
     new_label = _remote(
         B_URL,
         "POST",
         f"/repos/{REPOSITORY}/labels",
-        json={"name": "new-b-label", "color": "445566", "description": "Created on B"},
+        json={"name": "return-label", "color": "445566", "description": "Created on B"},
     )
     before_refs = _git_refs(B_ROOT, B_URL, REPOSITORY)
     base_oid = before_refs.get("refs/heads/main")
@@ -1088,15 +1088,15 @@ def apply_joint_return() -> dict[str, Any]:
         "new_comment_issue_url": matching[0].get("issue_url") if matching else None,
         "new_comment_parent_index": issue_mapping.target_issue_index,
         "joint_branch_oid": refs.get("refs/heads/joint-metadata-return"),
-        "label_update_preserved_id": label_map["return-label"]["id"] == existing_label["id"],
+        "label_update_preserved_id": label_map["renamed-on-b"]["id"] == existing_label["id"],
         "label_update_applied": (
-            label_map["return-label"]["color"].lstrip("#") == "112233"
-            and label_map["return-label"]["description"] == "Updated on B"
+            label_map["renamed-on-b"]["color"].lstrip("#") == "112233"
+            and label_map["renamed-on-b"]["description"] == "Updated on B"
         ),
         "new_label_b_origin_id": returned_new_label["origin"]["global_id"],
         "new_label_mapped_verified": (
-            new_label_mapping.target_global_id == str(label_map["new-b-label"]["id"])
-            and label_map["new-b-label"]["description"] == "Created on B"
+            new_label_mapping.target_global_id == str(label_map["return-label"]["id"])
+            and label_map["return-label"]["description"] == "Created on B"
         ),
         "label_count_increased_once": len(labels_after) == len(labels_before) + 1,
         "control_labels_unchanged": before_control_labels

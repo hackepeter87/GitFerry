@@ -13,7 +13,7 @@ from gitferry.git_return import compare_return_refs
 from gitferry.git_return_operations import prepare_git_ref_operation
 from gitferry.gitea_provisioning import _repository_segments
 from gitferry.issue_operations import prepare_issue_operation
-from gitferry.metadata_operations import prepare_metadata_operation
+from gitferry.metadata_operations import label_name_dependencies, prepare_metadata_operation
 from gitferry.provisioning import (
     BundleIntent,
     ProvisioningMember,
@@ -530,8 +530,11 @@ def prepare_transfer_plan(
                     if other.operation_type == "upload_lfs_object"
                     and other.target_repository_scope == operation.target_repository_scope
                 )
+    label_moves = label_name_dependencies(list(operations.values()))
     for operation in operations.values():
         parents = dependencies.setdefault(operation.operation_id, [])
+        if operation.operation_id in label_moves:
+            parents.append(label_moves[operation.operation_id].operation_id)
         if request.mode == "return" and operation.operation_type != "push_git_ref":
             parents.extend(return_refs.get(operation.target_repository_scope, ()))
         if operation.operation_type in (

@@ -145,6 +145,7 @@ def resolve_unknown_metadata_operation(
         if len(matches) != 1:
             raise OperationBlocked("selected target label is missing or ambiguous")
         verify_label(matches[0], intent["values"])
+        observed_state = dict(intent["values"])
     elif kind in ("create_release", "update_release"):
         binding = state.get_identity_binding(intent["author_binding_id"])
         if (
@@ -383,6 +384,31 @@ def prepare_metadata_operation(
     )
 
 
+def label_name_dependencies(operations: list[OperationRecord]) -> dict[str, OperationRecord]:
+    """Resolve name reuse to the exact label update that must run first."""
+    movers: dict[tuple[str, str], OperationRecord] = {}
+    desired: dict[tuple[str, str], OperationRecord] = {}
+    for operation in operations:
+        if operation.operation_type not in ("create_label", "update_label"):
+            continue
+        scope = operation.target_repository_scope
+        name = operation.intent["values"]["name"]
+        if (scope, name) in desired:
+            raise OperationBlocked("selected label operations want the same repository name")
+        desired[scope, name] = operation
+        if operation.operation_type == "update_label":
+            old_name = operation.intent["expected"]["name"]
+            if old_name != name:
+                if (scope, old_name) in movers:
+                    raise OperationBlocked(
+                        "selected label operations have ambiguous baseline names"
+                    )
+                movers[scope, old_name] = operation
+    return {
+        operation.operation_id: movers[key] for key, operation in desired.items() if key in movers
+    }
+
+
 class MetadataApplication:
     def __init__(
         self,
@@ -420,6 +446,7 @@ class MetadataApplication:
         planned_repository: bool = False,
         planned_parent_scopes: Mapping[str, str] | None = None,
         planned_label_scopes: Mapping[str, str] | None = None,
+        vacating_label_id: str | None = None,
     ) -> None:
         planned_parent_scopes = planned_parent_scopes or {}
         planned_label_scopes = planned_label_scopes or {}
@@ -430,11 +457,15 @@ class MetadataApplication:
             if planned_repository and operation.operation_type == "create_label":
                 return
             labels = self._labels(operation)
+            occupant = labels.get(operation.intent["values"]["name"])
+            occupied = str(occupant.get("id")) if occupant is not None else None
             if operation.operation_type == "create_label" and operation.status != "confirmed":
-                if operation.intent["values"]["name"] in labels:
+                if occupied is not None and occupied != vacating_label_id:
                     raise OperationBlocked("target label name already exists without this mapping")
                 return
             mapping = self._mapping(operation.origin_id, operation.target_instance_key)
+            if occupied not in (None, mapping.target_global_id, vacating_label_id):
+                raise OperationBlocked("target label name belongs to another label")
             matches = [
                 item for item in labels.values() if str(item.get("id")) == mapping.target_global_id
             ]
