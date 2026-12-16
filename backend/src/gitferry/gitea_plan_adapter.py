@@ -315,7 +315,11 @@ class GiteaPlanAdapter:
                 )
                 self.resources.enter_context(client)
             self.metadata_apps[operation.operation_id] = MetadataApplication(
-                self.state, client, package_root, max_bytes=maximum
+                self.state,
+                client,
+                package_root,
+                max_bytes=maximum,
+                persist_target_drift=request.mode == "return",
             )
         self.check = PreflightCheck.METADATA
         planned_repositories = {

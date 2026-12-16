@@ -1076,44 +1076,39 @@ class StateStore:
             connection.close()
         return self.get_operation(operation_id)
 
+    @staticmethod
+    def _block_prepared_operation(
+        connection: sqlite3.Connection, operation_id: str, reason: str
+    ) -> None:
+        row = connection.execute(
+            "SELECT status FROM operations WHERE operation_id = ?", (operation_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown operation: {operation_id}")
+        if row["status"] == "blocked_parent":
+            return
+        if row["status"] != "prepared":
+            raise OperationBlocked(
+                f"operation {operation_id} cannot be parent-blocked from {row['status']}"
+            )
+        timestamp = _now()
+        connection.execute(
+            "UPDATE operations SET status = 'blocked_parent', error_reason = ?, "
+            "updated_at = ? WHERE operation_id = ?",
+            (reason, timestamp, operation_id),
+        )
+        connection.execute(
+            "INSERT INTO operation_events "
+            "(operation_id, from_status, to_status, reason, created_at) "
+            "VALUES (?, 'prepared', 'blocked_parent', ?, ?)",
+            (operation_id, reason, timestamp),
+        )
+
     def block_operation_on_parent(self, operation_id: str, reason: str) -> OperationRecord:
         """Persist that no child POST was attempted because its parent is unresolved."""
-
         _require_text(reason, "reason")
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                "SELECT status FROM operations WHERE operation_id = ?", (operation_id,)
-            ).fetchone()
-            if row is None:
-                raise KeyError(f"unknown operation: {operation_id}")
-            if row["status"] == "blocked_parent":
-                connection.commit()
-                return self.get_operation(operation_id)
-            if row["status"] != "prepared":
-                raise OperationBlocked(
-                    f"operation {operation_id} cannot be parent-blocked from {row['status']}"
-                )
-            timestamp = _now()
-            connection.execute(
-                "UPDATE operations SET status = 'blocked_parent', error_reason = ?, "
-                "updated_at = ? WHERE operation_id = ?",
-                (reason, timestamp, operation_id),
-            )
-            connection.execute(
-                "INSERT INTO operation_events "
-                "(operation_id, from_status, to_status, reason, created_at) "
-                "VALUES (?, 'prepared', 'blocked_parent', ?, ?)",
-                (operation_id, reason, timestamp),
-            )
-            connection.commit()
-        except Exception:
-            if connection.in_transaction:
-                connection.rollback()
-            raise
-        finally:
-            connection.close()
+        with self.transaction() as connection:
+            self._block_prepared_operation(connection, operation_id, reason)
         return self.get_operation(operation_id)
 
     def unblock_parent_operation(self, operation_id: str, parent_origin_id: str) -> OperationRecord:

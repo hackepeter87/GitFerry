@@ -373,6 +373,27 @@ class PlanService:
                 )
             ]
 
+    def _block_dependents(self, connection: sqlite3.Connection, plan_id: str) -> None:
+        plan = self._read(connection, plan_id, include_events=False)
+        dependencies = plan["document"]["dependencies"]
+        unavailable = {
+            step["operation_id"]
+            for step in plan["operations"]
+            if step["status"]
+            in {"executing", "outcome_unknown", "conflict", "failed", "blocked_parent"}
+        }
+        # The persisted steps are topologically ordered, so a blocked child also
+        # prevents its prepared descendants in the same journal transaction.
+        for step in plan["operations"]:
+            operation_id = step["operation_id"]
+            if step["status"] == "prepared" and unavailable.intersection(
+                dependencies.get(operation_id, [])
+            ):
+                self.store._block_prepared_operation(
+                    connection, operation_id, "planned dependency requires reconciliation"
+                )
+                unavailable.add(operation_id)
+
     def _transition_row(
         self,
         c: sqlite3.Connection,
@@ -396,6 +417,8 @@ class PlanService:
             ).fetchone()
         ):
             raise PlanConflict("unconfirmed operations cannot be reported as complete")
+        if status in {"blocked", "failed"}:
+            self._block_dependents(c, plan_id)
         timestamp = now()
         c.execute(
             "UPDATE transfer_plans SET status=?,reason=?,updated_at=? WHERE plan_id=?",

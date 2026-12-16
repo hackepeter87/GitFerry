@@ -552,10 +552,29 @@ def test_label_update_reuses_mapping_and_stale_baseline_blocks_patch(tmp_path: P
         baseline_id="label-base-stale",
         values={"name": "priority", "color": "445566", "description": "New"},
     )
+    app = MetadataApplication(
+        state,
+        client,
+        tmp_path,
+        max_bytes=1024,
+        persist_target_drift=True,  # type: ignore[arg-type]
+    )
     with OperationExecutor(state, "stale") as executor:
         with pytest.raises(OperationBlocked, match="differ"):
             app.apply(stale.operation_id, executor)
     assert client.labels[0]["description"] == "Foreign change"
+    reopened = StateStore(state.path)
+    assert reopened.get_operation(stale.operation_id).status == "conflict"
+    assert (
+        reopened.operation_evidence(stale.operation_id)["conflicts"][0]["evidence"][
+            "write_attempted"
+        ]
+        is False
+    )
+    client.labels[0]["description"] = "Changed"
+    with pytest.raises(OperationBlocked, match="requires reconciliation"):
+        app.preflight(stale.operation_id)
+    assert reopened.get_baseline("label-base-stale").baseline["description"] == "Changed"
 
 
 def test_label_name_reuse_requires_the_mapped_label_to_move_first(tmp_path: Path) -> None:
