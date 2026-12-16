@@ -99,6 +99,7 @@ ASSERTIONS = frozenset(
         "git_joint_return_git_ref_and_control",
         "git_joint_return_replay_no_duplicate",
         "git_joint_return_label_definitions",
+        "git_joint_return_issue_label_origins",
     }
 )
 
@@ -724,6 +725,9 @@ def run_source_export_probe() -> dict[str, Any]:
         and joint_apply["new_label_b_origin_id"] == joint_export["new_label_id"]
         and joint_apply["label_count_increased_once"]
         and joint_apply["control_labels_unchanged"]
+    )
+    assertions["git_joint_return_issue_label_origins"] = (
+        joint_apply["original_assignment_verified"] and joint_apply["returned_assignment_verified"]
     )
     assertions["git_joint_return_replay_no_duplicate"] = (
         joint_replay["status"] == "confirmed"

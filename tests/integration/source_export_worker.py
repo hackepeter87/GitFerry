@@ -210,12 +210,12 @@ def capture() -> dict[str, Any]:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     token = _token()
     _setup_source_repository(token)
-    _admin_request(
+    label = _admin_request(
         token,
         "POST",
         f"/repos/{REPOSITORY}/labels",
         json={"name": "return-label", "color": "aabbcc", "description": "Original A label"},
-    )
+    ).json()
     # Seed the selected source object before the read-only capture starts.  The
     # capture itself is then limited to GETs plus Git upload-pack POSTs.
     issue = _source_request(
@@ -223,6 +223,12 @@ def capture() -> dict[str, Any]:
         "/repos/" + REPOSITORY + "/issues",
         json={"title": "Source export issue", "body": "Synthetic source-only capture"},
     ).json()
+    _admin_request(
+        token,
+        "PUT",
+        f"/repos/{REPOSITORY}/issues/{issue['number']}/labels",
+        json={"labels": [label["id"]]},
+    )
     _source_request(
         "POST",
         f"/repos/{REPOSITORY}/issues/{issue['number']}/comments",

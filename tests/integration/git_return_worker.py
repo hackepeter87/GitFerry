@@ -807,6 +807,12 @@ def export_joint_return() -> dict[str, Any]:
         f"/repos/{REPOSITORY}/labels",
         json={"name": "return-label", "color": "445566", "description": "Created on B"},
     )
+    _remote(
+        B_URL,
+        "PUT",
+        f"/repos/{REPOSITORY}/issues/{issue_number}/labels",
+        json={"labels": [imported_label["id"], new_label["id"]]},
+    )
     before_refs = _git_refs(B_ROOT, B_URL, REPOSITORY)
     base_oid = before_refs.get("refs/heads/main")
     if base_oid is None:
@@ -1099,6 +1105,10 @@ def apply_joint_return() -> dict[str, Any]:
             and label_map["return-label"]["description"] == "Created on B"
         ),
         "label_count_increased_once": len(labels_after) == len(labels_before) + 1,
+        "original_assignment_verified": [label["id"] for label in before_issue["labels"]]
+        == [existing_label["id"]],
+        "returned_assignment_verified": {str(label["id"]) for label in issue["labels"]}
+        == {str(existing_label["id"]), new_label_mapping.target_global_id},
         "control_labels_unchanged": before_control_labels
         == _remote(A_URL, "GET", f"/repos/{CONTROL_REPOSITORY}/labels"),
         "expected_joint_branch_oid": expected_branch_oid,
@@ -1191,6 +1201,11 @@ def replay_joint_return() -> dict[str, Any]:
             and issue_count == after_issue_count
             and comment_count == after_comment_count
             and labels == _remote(A_URL, "GET", f"/repos/{REPOSITORY}/labels")
+            and {entry["id"]: sorted(label["id"] for label in entry["labels"]) for entry in issues}
+            == {
+                entry["id"]: sorted(label["id"] for label in entry["labels"])
+                for entry in after_issues
+            }
         ),
         "package_digest": artifact.digest_sha256,
     }
