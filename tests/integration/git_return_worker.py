@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -46,7 +47,9 @@ B_RETURN_ARCHIVE = B_ROOT / "git-return-real.zip"
 A_RETURN_ARCHIVE = A_ROOT / "git-return-real.zip"
 B_JOINT_RETURN_ARCHIVE = B_ROOT / "joint-return-real.zip"
 A_JOINT_RETURN_ARCHIVE = A_ROOT / "joint-return-real.zip"
-ISSUE_ASSET = b"Synthetic B issue attachment\x00\xff"
+ISSUE_ASSET = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX1sAAAAASUVORK5CYII="
+)
 RELEASE_ASSET = b"Synthetic B release asset\x00\xfe"
 
 
@@ -837,15 +840,20 @@ def export_joint_return() -> dict[str, Any]:
             "prerelease": False,
         },
     )
-    for endpoint, filename, data in (
-        (f"issues/{issue_number}/assets", "offline-issue.bin", ISSUE_ASSET),
-        (f"releases/{created_release['id']}/assets", "offline-release.bin", RELEASE_ASSET),
+    for endpoint, filename, data, media_type in (
+        (f"issues/{issue_number}/assets", "offline-issue.png", ISSUE_ASSET, "image/png"),
+        (
+            f"releases/{created_release['id']}/assets",
+            "offline-release.bin",
+            RELEASE_ASSET,
+            "application/octet-stream",
+        ),
     ):
         target_remote(
             "POST",
             f"/repos/{REPOSITORY}/{endpoint}",
             username="ldap-writer",
-            files={"attachment": (filename, data, "application/octet-stream")},
+            files={"attachment": (filename, data, media_type)},
         )
     before_refs = _git_refs(B_ROOT, B_URL, REPOSITORY)
     base_oid = before_refs.get("refs/heads/main")
