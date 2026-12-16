@@ -257,3 +257,48 @@ def test_v6_label_assignment_uses_selected_scoped_origins(
             inspect_package(tmp_path).document["return_label_assignments"]
             == (package["return_label_assignments"])
         )
+
+
+@pytest.mark.parametrize("registered_realm", [True, False])
+def test_v6_release_carries_explicit_author_realm(tmp_path: Path, registered_realm: bool) -> None:
+    manifest = return_manifest()
+    package = return_package()
+    package["return_releases"] = [
+        {
+            "origin": {
+                "instance_key": manifest["sender"]["instance_key"],
+                "repository": manifest["selected_repositories"][0]["repository"],
+                "object_type": "release",
+                "global_id": "71",
+            },
+            "source_native_id": "71",
+            "source_created_at": "2026-11-20T10:31:00Z",
+            "origin_created_at": "2026-11-20T10:31:00Z",
+            "author": {
+                "realm_key": "synthetic-directory-b" if registered_realm else "unknown",
+                "login": "author-b",
+                "external_id": "81",
+                "ou_path": "/",
+            },
+            "comparison": {
+                "ruleset": "gitea-release-fields",
+                "ruleset_version": 1,
+                "original_baseline": None,
+                "confirmed_import": None,
+                "current": {
+                    "tag_name": "v1",
+                    "target_commitish": "main",
+                    "name": "Version one",
+                    "body": "Release notes",
+                    "draft": False,
+                    "prerelease": False,
+                },
+            },
+        }
+    ]
+    if not registered_realm:
+        with pytest.raises(PackageError, match="author references an undeclared realm"):
+            write_v6(tmp_path, manifest=manifest, package=package)
+    else:
+        write_v6(tmp_path, manifest=manifest, package=package)
+        assert inspect_package(tmp_path).document["return_releases"] == package["return_releases"]

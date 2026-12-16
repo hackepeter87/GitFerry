@@ -81,6 +81,11 @@ def _identities(artifact: PackageArtifact) -> list[dict[str, Any]]:
         for item in load_package_metadata(artifact).document["objects"]:
             if item["origin"]["object_type"] == "issue_comment":
                 add(item["author"], "author")
+    for item in artifact.document.get("content", []):
+        if item["kind"] == "release":
+            add(item["author"], "author")
+    for item in artifact.document.get("return_releases", []):
+        add(item["author"], "author")
     return [identities[key] for key in sorted(identities)]
 
 

@@ -445,6 +445,7 @@ def test_assignment_detects_wrong_native_issue_and_confirms_same_membership_with
 
     replacement = ReplacedIssue()
     replacement.issue_labels = [{"id": 41, "name": "renamed"}]
+    replacement.labels = list(replacement.issue_labels)
     app = MetadataApplication(state, replacement, tmp_path, max_bytes=1024)  # type: ignore[arg-type]
     with OperationExecutor(state, "wrong-replica") as executor:
         with pytest.raises(OperationBlocked, match="live issue identity"):
@@ -452,6 +453,10 @@ def test_assignment_detects_wrong_native_issue_and_confirms_same_membership_with
     client = MetadataClient()
     client.issue_labels = replacement.issue_labels
     app = MetadataApplication(state, client, tmp_path, max_bytes=1024)  # type: ignore[arg-type]
+    with OperationExecutor(state, "missing-native-label") as executor:
+        with pytest.raises(OperationBlocked, match="missing from the live repository"):
+            app.apply(operation.operation_id, executor)
+    client.labels = list(client.issue_labels)
     with OperationExecutor(state, "verify-only") as executor:
         result = app.apply(operation.operation_id, executor)
 

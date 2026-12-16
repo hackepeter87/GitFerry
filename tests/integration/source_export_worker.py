@@ -106,7 +106,7 @@ def _setup_source_repository(token: str) -> None:
         json={
             "name": "writer",
             "permission": "write",
-            "units_map": {"repo.code": "write", "repo.issues": "write"},
+            "units_map": {"repo.code": "write", "repo.issues": "write", "repo.releases": "write"},
         },
     ).json()
     _admin_request(
@@ -270,6 +270,19 @@ def capture() -> dict[str, Any]:
             profiles, SOURCE, expected_revision=1, evidence_digest=evidence["evidence_digest"]
         )
         seed_native_browser(ROOT, token)
+        _source_request(
+            "POST",
+            f"/repos/{REPOSITORY}/releases",
+            username="comment-author",
+            json={
+                "tag_name": "return-release",
+                "target_commitish": "main",
+                "name": "Original release",
+                "body": "Original A release",
+                "draft": False,
+                "prerelease": False,
+            },
+        )
         (ROOT / "remote-events.jsonl").unlink(missing_ok=True)
         return {"status": "prepared"}
 

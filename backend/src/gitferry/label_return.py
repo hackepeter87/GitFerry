@@ -75,6 +75,10 @@ def _confirmed_label_values(
     state: StateStore, forward: PackageArtifact, sender: str, scope: str, identifier: str
 ) -> tuple[str, dict[str, str]]:
     row = confirmed_forward_operation(state, forward, sender, scope, identifier, "create_label")
+    return str(row["target_global_id"]), label_values(verified_definition_observation(row))
+
+
+def verified_definition_observation(row: sqlite3.Row) -> dict[str, Any]:
     event = json.loads(row["evidence_json"])
     evidence = event.get("observed_state")
     if (
@@ -84,12 +88,12 @@ def _confirmed_label_values(
         and event.get("intent_hash") == row["intent_hash"]
         and event.get("target_global_id") == row["target_global_id"]
     ):
-        # Earlier label reconciliation checked every field against the durable
-        # intent and recorded its hash, but did not include a separate snapshot.
+        # Earlier reconciliation checked every selected field against the durable
+        # intent and recorded its hash, without a separate snapshot.
         evidence = json.loads(row["intent_json"])["values"]
     if not isinstance(evidence, dict):
-        raise PackageError("confirmed label import has no recorded selected fields")
-    return str(row["target_global_id"]), label_values(evidence)
+        raise PackageError("confirmed metadata import has no recorded selected fields")
+    return evidence
 
 
 def build_label_return(

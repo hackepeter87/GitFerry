@@ -336,6 +336,17 @@ class GiteaPlanAdapter:
             if operation.operation_type == "create_label"
         }
         label_moves = label_name_dependencies(portable_content)
+        planned_release_tags = {
+            (
+                operation.target_repository_scope,
+                operation.intent["ref"],
+                operation.intent["new_oid"],
+            )
+            for operation in (
+                self.state.get_operation(step["operation_id"]) for step in plan["operations"]
+            )
+            if operation.operation_type == "push_git_ref"
+        }
         for operation in portable_content:
             self.scope = operation.target_repository_scope
             self.check = PreflightCheck.METADATA
@@ -357,6 +368,12 @@ class GiteaPlanAdapter:
                 planned_parent_scopes=planned_parent_scopes,
                 planned_label_scopes=planned_label_scopes,
                 vacating_label_id=moving_label_id,
+                planned_release_tag=(
+                    operation.target_repository_scope,
+                    f"refs/tags/{operation.intent.get('values', {}).get('tag_name')}",
+                    operation.intent.get("tag_oid"),
+                )
+                in planned_release_tags,
             )
         planned_labels = {
             (operation.target_repository_scope, operation.intent["values"]["name"])

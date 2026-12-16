@@ -176,7 +176,7 @@ def _validate_v5(document: dict[str, Any]) -> None:
 def _validate_v6(document: dict[str, Any]) -> None:
     """Validate the v6 joint return carrier without importing local authority."""
     _validate_return_package(document)
-    from gitferry.metadata_operations import label_values
+    from gitferry.metadata_operations import label_values, release_values
 
     scopes = {item["repository"] for item in document["repositories"]}
     origins: set[tuple[str, str, str]] = set()
@@ -196,6 +196,24 @@ def _validate_v6(document: dict[str, Any]) -> None:
         for value in (original, imported, comparison["current"]):
             if value is not None and label_values(value) != value:
                 raise PackageError("return label fields are not normalized")
+
+    release_origins: set[tuple[str, str, str]] = set()
+    release_copies: set[tuple[str, str]] = set()
+    for release in document.get("return_releases", []):
+        origin = release["origin"]
+        key = _issue_key(origin)
+        native = (origin["repository"], release["source_native_id"])
+        if origin["repository"] not in scopes or key in release_origins or native in release_copies:
+            raise PackageError("return release is duplicated or outside the selected repositories")
+        release_origins.add(key)
+        release_copies.add(native)
+        comparison = release["comparison"]
+        original, imported = comparison["original_baseline"], comparison["confirmed_import"]
+        if (original is None) != (imported is None):
+            raise PackageError("return release needs both forward observations")
+        for value in (original, imported, comparison["current"]):
+            if value is not None:
+                release_values(value)
 
     assignments: set[tuple[str, str, str]] = set()
     for assignment in document.get("return_label_assignments", []):
@@ -224,8 +242,11 @@ def _validate_v6(document: dict[str, Any]) -> None:
     author_keys = [_issue_key(item["origin"]) for item in authors]
     if len(author_keys) != len(set(author_keys)):
         raise PackageError("duplicate issue author relation")
-    if any(item["author"]["realm_key"] not in realms for item in authors):
-        raise PackageError("issue author references an undeclared realm")
+    if any(
+        item["author"]["realm_key"] not in realms
+        for item in authors + document.get("return_releases", [])
+    ):
+        raise PackageError("return author references an undeclared realm")
 
 
 def _validate(document: dict[str, Any]) -> None:

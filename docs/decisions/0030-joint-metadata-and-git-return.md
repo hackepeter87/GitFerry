@@ -43,6 +43,9 @@ label rename that frees it. Issue-label assignments compare stable label origins
 assignment checks the mapped issue's native identity and its original label membership on A.
 Issue content updates precede assignment changes and renames of their original labels. A
 rename with unchanged membership verifies the relation without issuing an assignment PUT.
-The 0.5.0 acceptance still requires releases and asset payloads with their class-specific
-comparison, parent, author and recovery evidence. Native creation times remain separate from
-origin times. Gitea preflight reads can race an external writer before a later request.
+Release definitions use the same verified import comparison and carry an explicit local
+author decision. On return, release operations check the selected Git tag object from the
+reviewed plan. Updating release text preserves that tag object even after its original branch
+advances. Original and native creation times remain separate. The 0.5.0 acceptance still
+requires attachment and release-asset payloads and their class-specific recovery evidence.
+Gitea preflight reads can race an external writer before a later request.

@@ -813,6 +813,27 @@ def export_joint_return() -> dict[str, Any]:
         f"/repos/{REPOSITORY}/issues/{issue_number}/labels",
         json={"labels": [imported_label["id"], new_label["id"]]},
     )
+    releases = target_remote("GET", f"/repos/{REPOSITORY}/releases", username="ldap-writer")
+    imported_release = next(item for item in releases if item["tag_name"] == "return-release")
+    target_remote(
+        "PATCH",
+        f"/repos/{REPOSITORY}/releases/{imported_release['id']}",
+        username="ldap-writer",
+        json={"body": "Updated on B • release"},
+    )
+    created_release = target_remote(
+        "POST",
+        f"/repos/{REPOSITORY}/releases",
+        username="ldap-writer",
+        json={
+            "tag_name": "return-release-b",
+            "target_commitish": "main",
+            "name": "New B release",
+            "body": "B-born release",
+            "draft": False,
+            "prerelease": False,
+        },
+    )
     before_refs = _git_refs(B_ROOT, B_URL, REPOSITORY)
     base_oid = before_refs.get("refs/heads/main")
     if base_oid is None:
@@ -865,6 +886,7 @@ def export_joint_return() -> dict[str, Any]:
         "new_comment_author": created_comment["user"]["login"],
         "branch_oid": after_refs["refs/heads/joint-metadata-return"],
         "new_label_id": str(new_label["id"]),
+        "new_release_id": str(created_release["id"]),
         "source_unreachable": _unreachable("source", 3000),
     }
 
@@ -920,7 +942,11 @@ def apply_joint_return() -> dict[str, Any]:
             username=target_login,
             json={
                 "name": "joint-return-probe",
-                "scopes": ["read:user", "read:repository", "write:issue"],
+                "scopes": [
+                    "read:user",
+                    "write:repository" if target_login == "comment-author" else "read:repository",
+                    "write:issue",
+                ],
             },
         )["sha1"]
         ref = "joint-return-" + target_login
@@ -954,6 +980,7 @@ def apply_joint_return() -> dict[str, Any]:
     service.queue(plan["plan_id"], plan["digest"])
     before_control = _git_refs(A_ROOT, A_URL, CONTROL_REPOSITORY)
     labels_before = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/labels")
+    releases_before = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/releases")
     before_control_labels = _remote(A_URL, "GET", f"/repos/{CONTROL_REPOSITORY}/labels")
     issue_item = next(
         item for item in metadata["objects"] if item["origin"]["object_type"] == "issue"
@@ -1059,6 +1086,21 @@ def apply_joint_return() -> dict[str, Any]:
     new_label_mapping = state.get_object_mapping(
         label_origin_id(returned_new_label["origin"]), "source"
     )
+    original_release = next(
+        item for item in releases_before if item["tag_name"] == "return-release"
+    )
+    returned_releases = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/releases")
+    releases_by_tag = {item["tag_name"]: item for item in returned_releases}
+    updated_release = releases_by_tag["return-release"]
+    new_release = releases_by_tag["return-release-b"]
+    new_release_origin = next(
+        item["origin"]
+        for item in artifact.document["return_releases"]
+        if item["origin"]["instance_key"] == "target"
+    )
+    new_release_mapping = state.get_object_mapping(
+        origin_id("target", REPOSITORY, "release", new_release_origin["global_id"]), "source"
+    )
     existing_issue_preserved = (
         str(issue["id"]) == str(before_issue["id"])
         and issue["user"]["login"] == before_issue["user"]["login"]
@@ -1105,6 +1147,17 @@ def apply_joint_return() -> dict[str, Any]:
             and label_map["return-label"]["description"] == "Created on B"
         ),
         "label_count_increased_once": len(labels_after) == len(labels_before) + 1,
+        "release_identity_and_content_verified": (
+            updated_release["id"] == original_release["id"]
+            and updated_release["created_at"] == original_release["created_at"]
+            and updated_release["author"]["id"] == original_release["author"]["id"]
+            and updated_release["body"] == "Updated on B • release"
+            and new_release_mapping.target_global_id == str(new_release["id"])
+            and new_release["body"] == "B-born release"
+            and new_release["author"]["login"] == "comment-author"
+            and len(returned_releases) == len(releases_before) + 1
+        ),
+        "release_b_origin": new_release_origin["global_id"],
         "original_assignment_verified": [label["id"] for label in before_issue["labels"]]
         == [existing_label["id"]],
         "returned_assignment_verified": {str(label["id"]) for label in issue["labels"]}
@@ -1145,6 +1198,7 @@ def replay_joint_return() -> dict[str, Any]:
     issues = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues", params={"state": "all"})
     issue_count = len(issues)
     labels = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/labels")
+    releases = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/releases")
     comment_count = sum(
         len(_remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues/{item['number']}/comments"))
         for item in issues
@@ -1201,6 +1255,7 @@ def replay_joint_return() -> dict[str, Any]:
             and issue_count == after_issue_count
             and comment_count == after_comment_count
             and labels == _remote(A_URL, "GET", f"/repos/{REPOSITORY}/labels")
+            and releases == _remote(A_URL, "GET", f"/repos/{REPOSITORY}/releases")
             and {entry["id"]: sorted(label["id"] for label in entry["labels"]) for entry in issues}
             == {
                 entry["id"]: sorted(label["id"] for label in entry["labels"])

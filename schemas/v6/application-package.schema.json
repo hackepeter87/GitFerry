@@ -99,6 +99,13 @@
       "items": {
         "$ref": "#/$defs/returnLabelAssignment"
       }
+    },
+    "return_releases": {
+      "type": "array",
+      "maxItems": 10000,
+      "items": {
+        "$ref": "#/$defs/returnRelease"
+      }
     }
   },
   "$defs": {
@@ -590,6 +597,154 @@
           "type": "string",
           "pattern": "^[1-9][0-9]*$",
           "maxLength": 128
+        }
+      }
+    },
+    "releaseOrigin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instance_key",
+        "repository",
+        "object_type",
+        "global_id"
+      ],
+      "properties": {
+        "instance_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "repository": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 256
+        },
+        "object_type": {
+          "const": "release"
+        },
+        "global_id": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$",
+          "maxLength": 128
+        }
+      }
+    },
+    "releaseValues": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tag_name",
+        "target_commitish",
+        "name",
+        "body",
+        "draft",
+        "prerelease"
+      ],
+      "properties": {
+        "tag_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "target_commitish": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 255
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 1048576
+        },
+        "draft": {
+          "type": "boolean"
+        },
+        "prerelease": {
+          "type": "boolean"
+        }
+      }
+    },
+    "returnRelease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "source_native_id",
+        "source_created_at",
+        "origin_created_at",
+        "author",
+        "comparison"
+      ],
+      "properties": {
+        "origin": {
+          "$ref": "#/$defs/releaseOrigin"
+        },
+        "source_native_id": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$",
+          "maxLength": 128
+        },
+        "source_created_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "origin_created_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "author": {
+          "$ref": "#/$defs/selector"
+        },
+        "comparison": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "ruleset",
+            "ruleset_version",
+            "original_baseline",
+            "confirmed_import",
+            "current"
+          ],
+          "properties": {
+            "ruleset": {
+              "const": "gitea-release-fields"
+            },
+            "ruleset_version": {
+              "const": 1
+            },
+            "original_baseline": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/releaseValues"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "confirmed_import": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/releaseValues"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "current": {
+              "$ref": "#/$defs/releaseValues"
+            }
+          }
         }
       }
     }

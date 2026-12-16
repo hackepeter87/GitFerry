@@ -15,6 +15,7 @@ from gitferry.comment_operations import resolve_author_binding
 from gitferry.git_return import compare_return_refs
 from gitferry.label_assignment_return import select_assignment_returns
 from gitferry.label_return import select_label_returns
+from gitferry.release_return import release_baseline_id, release_origin_id
 from gitferry.state_codec import canonical_json, origin_id
 from gitferry.state_store import OperationBlocked, StateStore
 
@@ -161,7 +162,7 @@ def build_package_selection(
     objects = _manifest_objects(artifact, include_metadata)
     metadata: list[dict[str, Any]] = []
     content: list[dict[str, Any]] = []
-    portable_content = artifact.document.get("content", [])
+    portable_content = artifact.document.get("content", []) if include_metadata else []
     assignments = artifact.document.get("label_assignments", []) if include_metadata else []
     manifest_issue_origins = {
         _origin(item["origin"])
@@ -450,6 +451,86 @@ def _build_return_selection(
         content.extend(select_assignment_returns(state, document))
         conflicts.extend(label_conflicts)
         blocked_operations.extend(label_blocks)
+        for release in document.get("return_releases", []):
+            author = release["author"]
+            try:
+                binding = resolve_author_binding(state, author, target)
+            except (KeyError, OperationBlocked):
+                missing_bindings.append(_selector(author))
+                continue
+            reference = (author_credential_refs or {}).get(binding.binding_id)
+            if reference is None:
+                missing_credentials.append(binding.binding_id)
+                continue
+            credential_refs[binding.binding_id] = reference
+            identifier = release_origin_id(release["origin"])
+            comparison = release["comparison"]
+            original = comparison["original_baseline"]
+            imported = comparison["confirmed_import"]
+            current = comparison["current"]
+            baseline_id = None
+            if original is not None:
+                baseline_id = release_baseline_id(
+                    document["forward_reference"]["package_id"], identifier
+                )
+                try:
+                    baseline = state.get_baseline(baseline_id)
+                except KeyError:
+                    conflicts.append(
+                        {
+                            "ref": identifier,
+                            "code": "baseline-unavailable",
+                            "reason": "original release baseline requires local admission",
+                        }
+                    )
+                    continue
+                if baseline.baseline != original:
+                    conflicts.append(
+                        {
+                            "ref": identifier,
+                            "code": "baseline-mismatch",
+                            "reason": "original release baseline differs from local evidence",
+                        }
+                    )
+                    continue
+                current = {
+                    key: value if value != imported[key] else original[key]
+                    for key, value in current.items()
+                }
+                if current == original:
+                    continue
+                if any(current[key] != original[key] for key in ("tag_name", "target_commitish")):
+                    conflicts.append(
+                        {
+                            "ref": identifier,
+                            "code": "release-target-changed",
+                            "reason": "an existing release cannot change its tag or target",
+                        }
+                    )
+                    continue
+            content.append(
+                {
+                    "kind": "release",
+                    "origin_id": identifier,
+                    "repository": release["origin"]["repository"],
+                    "baseline_id": baseline_id,
+                    "values": current,
+                    "author": author,
+                }
+            )
+    selected_releases = {item["origin_id"] for item in content if item["kind"] == "release"}
+    if selected_releases:
+        with state.read_connection() as connection:
+            blocked_operations.extend(
+                str(row["operation_id"])
+                for row in connection.execute(
+                    "SELECT operation_id,origin_id FROM operations WHERE target_instance_key=? "
+                    "AND operation_type IN ('create_release','update_release') "
+                    "AND status IN ('outcome_unknown','executing','conflict','failed')",
+                    (target,),
+                )
+                if row["origin_id"] in selected_releases
+            )
     request = {
         "version": 2,
         "mode": "return",

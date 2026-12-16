@@ -33,6 +33,7 @@ from gitferry.metadata_return import build_metadata_return
 from gitferry.operations import OperationExecutor
 from gitferry.package_archive import _rename_noreplace, _sync_directory
 from gitferry.provisioning import BundleIntent
+from gitferry.release_return import build_release_returns, forward_selects_releases
 from gitferry.runtime import RuntimePaths
 from gitferry.source_catalog import _SourceReferences
 from gitferry.source_export_state import record_source_capture
@@ -777,6 +778,7 @@ class SourceExports:
         )
         if forward_metadata is not None:
             include_labels = forward_selects_labels(forward)
+            include_releases = forward_selects_releases(forward)
             snapshot = capture_source(
                 base_url,
                 token,
@@ -785,6 +787,7 @@ class SourceExports:
                 include_metadata=True,
                 include_members=False,
                 include_labels=include_labels,
+                include_releases=include_releases,
             )
             carrier, captured = build_source_documents(
                 self.state,
@@ -795,6 +798,7 @@ class SourceExports:
                 recipient=request["recipient_instance_key"],
                 include_metadata=True,
                 include_labels=include_labels,
+                include_releases=include_releases,
             )
             if captured is None:
                 raise SourceExportConflict("selected metadata capture is unavailable")
@@ -812,6 +816,7 @@ class SourceExports:
                     ),
                 )
                 returned_labels = build_label_return(self.state, forward, carrier)
+                returned_releases = build_release_returns(self.state, forward, carrier)
             except (KeyError, ManifestConflict, PackageError, ValueError) as exc:
                 raise SourceExportConflict(
                     "return metadata conflicts with the forward copy"
@@ -841,6 +846,7 @@ class SourceExports:
                 for item in returned["objects"]
                 if item["origin"]["object_type"] == "issue_comment"
             ]
+            selected_authors.extend(item["author"] for item in returned_releases)
             author_keys = {
                 (author["realm_key"], author["login"], author["external_id"], author["ou_path"])
                 for author in selected_authors
@@ -863,10 +869,12 @@ class SourceExports:
                 package["return_labels"] = returned_labels
             if returned_assignments:
                 package["return_label_assignments"] = returned_assignments
+            if returned_releases:
+                package["return_releases"] = returned_releases
             package["limitations"].append(
-                "Joint return covers issues, normal comments and selected repository labels and "
-                "assignments. Original creation times remain separate from native target times. "
-                "Attachments, releases and release assets are outside this package."
+                "Joint return covers issues, normal comments, selected labels and releases. "
+                "Original creation times remain separate from native target times. "
+                "Attachments and release assets are outside this package."
             )
         return write_package(directory, package)
 

@@ -294,7 +294,21 @@ def _content_operation(
     expected_origin_type = "issue" if item.kind == "label_assignment" else item.kind
     if origin.key.object_type != expected_origin_type:
         raise PlanConflict("portable content kind differs from its admitted origin")
+    tag_oid = None
     if item.kind == "release":
+        if request.mode == "return":
+            repository = next(
+                repo for repo in request.repositories if repo.repository == item.repository
+            )
+            comparison = repository.return_comparison or repository.comparison
+            ref = f"refs/tags/{item.values['tag_name']}"
+            if comparison is None:
+                raise PlanConflict("return release has no verified repository comparison")
+            tag_oid = comparison.desired.get(ref)
+            if tag_oid is None:
+                raise PlanConflict("return release requires a verified selected Git tag")
+            if item.baseline_id is not None and comparison.original_baseline.get(ref) != tag_oid:
+                raise PlanConflict("an existing release cannot change its pinned Git tag")
         if item.author is None:
             raise OperationBlocked("selected release has no explicit author")
         binding = resolve_author_binding(
@@ -360,6 +374,7 @@ def _content_operation(
                 values=item.values,
                 baseline_id=None,
                 author=item.author.model_dump() if item.author else None,
+                tag_oid=tag_oid,
             )
         except OperationConflict:
             raise OperationBlocked("portable content differs from the confirmed create") from None
@@ -380,6 +395,7 @@ def _content_operation(
         values=item.values,
         baseline_id=item.baseline_id,
         author=item.author.model_dump() if item.author else None,
+        tag_oid=tag_oid,
     )
 
 

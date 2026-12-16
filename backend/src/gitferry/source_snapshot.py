@@ -350,6 +350,16 @@ class _SnapshotReader:
                         "comments": [],
                         "attachments": [],
                     }
+                    if include_labels:
+                        label_ids = [
+                            (str(_id(label.get("id"), "issue label")), label["name"])
+                            for label in issue_labels
+                        ]
+                        if len({identifier for identifier, _ in label_ids}) != len(label_ids):
+                            raise SourceSnapshotError(
+                                "issue label membership repeats a native identifier"
+                            )
+                        issue["label_native_membership"] = sorted(label_ids)
                     if include_attachments:
                         for raw_asset in self._page(
                             f"/repos/{owner}/{name}/issues/{index}/assets", metadata=True

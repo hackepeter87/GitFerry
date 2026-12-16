@@ -100,8 +100,9 @@ def verify_release_target(
     expected: Mapping[str, Any],
     *,
     allow_missing_tag: bool = False,
+    tag_oid: str | None = None,
 ) -> None:
-    desired = client.resolve_git_target(repository, str(expected["target_commitish"]))
+    desired = tag_oid or client.resolve_git_target(repository, str(expected["target_commitish"]))
     actual = client.tag_target(repository, str(expected["tag_name"]))
     if actual is None and allow_missing_tag:
         return
@@ -138,6 +139,7 @@ def resolve_unknown_metadata_operation(
     intent = operation.intent
     target_issue_index: int | None = None
     observed_state: dict[str, Any] | None = None
+    native_created_at = None
     if kind in ("create_label", "update_label"):
         matches = [
             value for value in client.list_labels(scope) if str(value.get("id")) == target_global_id
@@ -160,7 +162,11 @@ def resolve_unknown_metadata_operation(
             author_login=binding.target_login,
             author_id=binding.target_account_id,
         )
-        verify_release_target(client, scope, intent["values"])
+        verify_release_target(client, scope, intent["values"], tag_oid=intent.get("tag_oid"))
+        observed_state = dict(intent["values"])
+        timestamp = value.get("created_at")
+        if isinstance(timestamp, str):
+            native_created_at = timestamp
     elif kind == "assign_issue_labels":
         issue = state.get_object_mapping(operation.origin_id, operation.target_instance_key)
         if (
@@ -221,6 +227,7 @@ def resolve_unknown_metadata_operation(
         observed_intent=intent,
         evidence=evidence,
         observed_state=observed_state,
+        target_native_created_at=native_created_at,
     )
 
 
@@ -273,9 +280,16 @@ def prepare_metadata_operation(
     values: Mapping[str, Any],
     baseline_id: str | None = None,
     author: Mapping[str, Any] | None = None,
+    tag_oid: str | None = None,
 ) -> OperationRecord:
     if operation_type not in METADATA_OPERATION_TYPES:
         raise ValueError("unsupported metadata operation")
+    if tag_oid is not None and (
+        operation_type not in ("create_release", "update_release")
+        or len(tag_oid) not in (40, 64)
+        or any(character not in "0123456789abcdef" for character in tag_oid)
+    ):
+        raise ValueError("invalid pinned release tag object")
     origin = state.get_origin(origin_id)
     allowed = {
         "create_label": "label",
@@ -295,6 +309,8 @@ def prepare_metadata_operation(
         ruleset = "gitea-label-fields"
     elif operation_type in ("create_release", "update_release"):
         intent = {"values": release_values(values)}
+        if tag_oid is not None:
+            intent["tag_oid"] = tag_oid
         ruleset = "gitea-release-fields"
         if author is None:
             raise OperationBlocked("release operation requires an explicit author binding")
@@ -448,6 +464,34 @@ class MetadataApplication:
             result[name] = item
         return result
 
+    def _assignment_label_ids(
+        self,
+        operation: OperationRecord,
+        planned: Mapping[str, str],
+        *,
+        planned_repository: bool = False,
+    ) -> list[int]:
+        scope = operation.target_repository_scope
+        mapped_ids = []
+        for origin in operation.intent["label_origin_ids"]:
+            try:
+                mapping = self._mapping(origin, operation.target_instance_key)
+            except OperationBlocked:
+                if operation.status != "confirmed" and planned.get(origin) == scope:
+                    continue
+                raise OperationBlocked(
+                    "planned issue labels have no target mapping or create"
+                ) from None
+            if mapping.target_repository_scope != scope:
+                raise OperationBlocked("mapped label belongs to another repository")
+            mapped_ids.append(int(mapping.target_global_id))
+        if mapped_ids and (
+            planned_repository
+            or not set(mapped_ids) <= {int(item["id"]) for item in self.client.list_labels(scope)}
+        ):
+            raise OperationBlocked("mapped desired label is missing from the live repository")
+        return mapped_ids
+
     def preflight(
         self,
         operation_id: str,
@@ -456,6 +500,7 @@ class MetadataApplication:
         planned_parent_scopes: Mapping[str, str] | None = None,
         planned_label_scopes: Mapping[str, str] | None = None,
         vacating_label_id: str | None = None,
+        planned_release_tag: bool = False,
     ) -> None:
         planned_parent_scopes = planned_parent_scopes or {}
         planned_label_scopes = planned_label_scopes or {}
@@ -514,7 +559,8 @@ class MetadataApplication:
                         self.client,
                         operation.target_repository_scope,
                         wanted,
-                        allow_missing_tag=True,
+                        allow_missing_tag=planned_release_tag or "tag_oid" not in operation.intent,
+                        tag_oid=operation.intent.get("tag_oid"),
                     )
                 except MetadataTargetConflict as exc:
                     raise OperationBlocked(
@@ -541,7 +587,17 @@ class MetadataApplication:
                     author_login=binding.target_login,
                     author_id=binding.target_account_id,
                 )
-                verify_release_target(self.client, operation.target_repository_scope, expected)
+                verify_release_target(
+                    self.client,
+                    operation.target_repository_scope,
+                    expected,
+                    tag_oid=operation.intent.get("tag_oid"),
+                )
+                if (
+                    mapping.target_native_created_at is not None
+                    and value.get("created_at") != mapping.target_native_created_at
+                ):
+                    raise MetadataTargetConflict("mapped release creation time differs")
             except MetadataTargetConflict as exc:
                 raise OperationBlocked("mapped target release differs from the baseline") from exc
             return
@@ -554,38 +610,16 @@ class MetadataApplication:
                     != operation.target_repository_scope
                 ):
                     raise
-                missing = []
-                for origin_id in operation.intent["label_origin_ids"]:
-                    if planned_label_scopes.get(origin_id) == operation.target_repository_scope:
-                        continue
-                    try:
-                        self._mapping(origin_id, operation.target_instance_key)
-                    except OperationBlocked:
-                        missing.append(origin_id)
-                if missing:
-                    raise OperationBlocked(
-                        "planned issue labels have no target mapping or create"
-                    ) from None
+                self._assignment_label_ids(
+                    operation, planned_label_scopes, planned_repository=planned_repository
+                )
                 return
             if (
                 issue.target_repository_scope != operation.target_repository_scope
                 or issue.target_issue_index is None
             ):
                 raise OperationBlocked("mapped issue has no repository index")
-            desired_ids: list[int] = []
-            for origin_id in operation.intent["label_origin_ids"]:
-                try:
-                    mapping = self._mapping(origin_id, operation.target_instance_key)
-                except OperationBlocked:
-                    if (
-                        operation.status != "confirmed"
-                        and planned_label_scopes.get(origin_id) == operation.target_repository_scope
-                    ):
-                        continue
-                    raise
-                if mapping.target_repository_scope != operation.target_repository_scope:
-                    raise OperationBlocked("mapped label belongs to another repository")
-                desired_ids.append(int(mapping.target_global_id))
+            desired_ids = self._assignment_label_ids(operation, planned_label_scopes)
             expected_ids: list[int] = []
             for origin_id in operation.intent["expected"]["label_origin_ids"]:
                 mapping = self._mapping(origin_id, operation.target_instance_key)
@@ -724,7 +758,12 @@ class MetadataApplication:
                     author_login=binding.target_login,
                     author_id=binding.target_account_id,
                 )
-                verify_release_target(self.client, scope, operation.intent["values"])
+                verify_release_target(
+                    self.client,
+                    scope,
+                    operation.intent["values"],
+                    tag_oid=operation.intent.get("tag_oid"),
+                )
                 created_at = value.get("created_at")
                 return TargetConfirmation(
                     identifier,
@@ -744,7 +783,17 @@ class MetadataApplication:
                     author_login=binding.target_login,
                     author_id=binding.target_account_id,
                 )
-                verify_release_target(self.client, scope, operation.intent["values"])
+                verify_release_target(
+                    self.client,
+                    scope,
+                    operation.intent["values"],
+                    tag_oid=operation.intent.get("tag_oid"),
+                )
+                if (
+                    mapping.target_native_created_at is not None
+                    and value.get("created_at") != mapping.target_native_created_at
+                ):
+                    raise MetadataTargetConflict("updated release creation time differs")
                 return TargetConfirmation(
                     identifier, None, mapping.target_native_created_at, operation.intent["values"]
                 )
