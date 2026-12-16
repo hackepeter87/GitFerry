@@ -22,6 +22,7 @@ from typing import Any
 
 import httpx
 import plan_worker
+from gitferry.application_package import PackageArtifact, inspect_package
 from gitferry.connection_probe import LocalReferences
 from gitferry.git_return_operations import reconcile_git_ref_operation
 from gitferry.gitea_plan_adapter import GiteaPlanAdapter
@@ -46,7 +47,6 @@ A_URL = "http://source:3000"
 B_URL = "http://target:3000"
 B_RETURN_ARCHIVE = B_ROOT / "git-return-real.zip"
 A_RETURN_ARCHIVE = A_ROOT / "git-return-real.zip"
-B_JOINT_RETURN_ARCHIVE = B_ROOT / "joint-return-real.zip"
 A_JOINT_RETURN_ARCHIVE = A_ROOT / "joint-return-real.zip"
 ISSUE_ASSET = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX1sAAAAASUVORK5CYII="
@@ -799,17 +799,9 @@ def _remote(
     return response.json() if response.content else None
 
 
-def export_joint_return() -> dict[str, Any]:
-    """Capture the v6 Git+issue+comment return from B after the v5 Git probe."""
+def prepare_joint_return() -> dict[str, Any]:
+    """Create offline work through Gitea before the operator exports it in the browser."""
     from package_admission_worker import remote as target_remote
-
-    receipt_state = StateStore(_paths(B_ROOT).state_database)
-    with receipt_state.read_connection() as connection:
-        receipt = connection.execute(
-            "SELECT package_id,digest_sha256 FROM package_receipts ORDER BY received_at LIMIT 1"
-        ).fetchone()
-    if receipt is None:
-        raise RuntimeError("forward package receipt is missing on B")
 
     issues = _remote(B_URL, "GET", f"/repos/{REPOSITORY}/issues", params={"state": "all"})
     if not issues:
@@ -842,6 +834,27 @@ def export_joint_return() -> dict[str, Any]:
         f"/repos/{REPOSITORY}/issues/{issue_number}/comments",
         username="ldap-writer",
         json={"body": "Synthetic comment created on B for joint return."},
+    )
+    offline_issue = target_remote(
+        "POST",
+        f"/repos/{REPOSITORY}/issues",
+        username="ldap-writer",
+        json={
+            "title": "B-born desktop return issue",
+            "body": "Offline body • Markdown **bold**\nSecond line",
+        },
+    )
+    offline_child = target_remote(
+        "POST",
+        f"/repos/{REPOSITORY}/issues/{offline_issue['number']}/comments",
+        username="ldap-writer",
+        json={"body": created_comment["body"]},
+    )
+    target_remote(
+        "POST",
+        f"/repos/{REPOSITORY}/issues/comments/{offline_child['id']}/assets",
+        username="ldap-writer",
+        files={"attachment": ("offline-comment.png", ISSUE_ASSET, "image/png")},
     )
     target_labels = _remote(B_URL, "GET", f"/repos/{REPOSITORY}/labels")
     imported_label = next(label for label in target_labels if label["name"] == "return-label")
@@ -913,42 +926,17 @@ def export_joint_return() -> dict[str, Any]:
     if after_refs.get("refs/heads/joint-metadata-return") != base_oid:
         raise RuntimeError("joint return branch did not point to the existing reachable B commit")
 
-    repository = _admin_repository(B_URL)
-    request = {
-        "version": 6,
-        "mode": "return",
-        "forward_package_id": receipt["package_id"],
-        "forward_package_digest": receipt["digest_sha256"],
-        "source_instance_key": "target",
-        "source_profile_revision": 1,
-        "recipient_instance_key": "source",
-        "repositories": [{"repository": REPOSITORY, "global_id": str(repository["id"])}],
-        "include_metadata": True,
-        "include_members": False,
-    }
-    jobs = SourceExportJobs(
-        receipt_state, _paths(B_ROOT), LocalReferences(B_ROOT / "secrets", B_ROOT)
-    )
-    plan_worker.ROOT = B_ROOT
-    plan_worker.URL = B_URL
-    with plan_worker.proxy(preserve_origin=True):
-        jobs.create("joint-return-real", request)
-        result = jobs.run_next()
-    if result is None or result["status"] != "ready":
-        raise RuntimeError("v6 joint return export did not reach ready")
-    stream, details = jobs.open_download("joint-return-real")
-    with stream, B_JOINT_RETURN_ARCHIVE.open("wb") as output:
-        shutil.copyfileobj(stream, output)
     return {
-        "status": details["status"],
-        "package_digest": details["package_digest"],
-        "archive_sha256": details["archive_sha256"],
         "issue_number": issue_number,
         "changed_issue_body": changed_issue_body,
         "original_comment_id": original_comment["id"],
         "changed_comment_body": changed_comment_body,
         "new_comment_id": created_comment["id"],
         "new_comment_author": created_comment["user"]["login"],
+        "new_issue_id": str(offline_issue["id"]),
+        "new_issue_origin_created_at": offline_issue["created_at"],
+        "new_child_id": str(offline_child["id"]),
+        "new_child_origin_created_at": offline_child["created_at"],
         "branch_oid": after_refs["refs/heads/joint-metadata-return"],
         "new_label_id": str(new_label["id"]),
         "new_release_id": str(created_release["id"]),
@@ -956,50 +944,35 @@ def export_joint_return() -> dict[str, Any]:
     }
 
 
-def apply_joint_return() -> dict[str, Any]:
-    """Admit and apply v6 only after explicit, local A-side author bindings."""
+def _joint_transport(paths: RuntimePaths) -> PackageArtifact:
+    location = paths.work_directory / "joint-return-inspection"
+    if not location.exists():
+        return receive_package_archive(A_JOINT_RETURN_ARCHIVE, location)
+    return inspect_package(location)
+
+
+def _joint_plan(service: PlanService, digest: str) -> dict[str, Any]:
+    plans = [
+        plan
+        for plan in service.list()
+        if plan["document"]["inventory"]["request"].get("package_digest") == digest
+    ]
+    if len(plans) != 1 or plans[0]["status"] != "confirmed":
+        raise RuntimeError("joint return must have one confirmed application plan")
+    return plans[0]
+
+
+def prepare_joint_target() -> dict[str, Any]:
+    """Supply local credentials and observe A before any approval or plan writes."""
     from gitferry.application_package import load_package_metadata
 
     paths = _paths(A_ROOT)
     state = StateStore(paths.state_database)
-    package_ref = "received-joint-return"
-    destination = paths.package_directory / package_ref
-    if not destination.exists():
-        receive_package_archive(A_JOINT_RETURN_ARCHIVE, destination)
-    admissions = PackageAdmissions(state, paths)
-    artifact = admissions.artifact(package_ref)
+    artifact = _joint_transport(paths)
     if artifact.document.get("schema_version") != 6 or not artifact.document.get("metadata"):
-        raise RuntimeError("file transfer did not deliver the v6 metadata return")
+        raise RuntimeError("browser download did not deliver the v6 metadata return")
     metadata = load_package_metadata(artifact).document
-    claims_by_login: dict[str, dict[str, str]] = {}
-    for claim in metadata.get("identity_claims", []):
-        claims_by_login[str(claim["login"])] = {
-            key: str(claim[key]) for key in ("realm_key", "login", "external_id", "ou_path")
-        }
-    target_for_source = {"ldap-reader": "issue-author", "ldap-writer": "comment-author"}
-    binding_refs: dict[str, str] = {}
-    local_refs = LocalReferences(A_ROOT / "secrets", A_ROOT / "ca")
-    for proposal in artifact.document.get("realms", []):
-        state.register_realm(
-            proposal["realm_key"], "Locally accepted synthetic B Gitea realm", "synthetic-b"
-        )
-    for login, claim in sorted(claims_by_login.items()):
-        target_login = target_for_source.get(login)
-        if target_login is None:
-            raise RuntimeError(f"v6 return has an unexpected synthetic author: {login}")
-        account = _remote(A_URL, "GET", f"/users/{target_login}")
-        binding_id = "joint-b-author-" + login
-        binding = state.confirm_identity_binding(
-            binding_id=binding_id,
-            source_realm_key=claim["realm_key"],
-            source_login=claim["login"],
-            source_external_id=claim["external_id"],
-            source_ou_path=claim["ou_path"],
-            target_instance_key="source",
-            target_account_id=int(account["id"]),
-            target_login=target_login,
-            mapping_version=1,
-        )
+    for target_login in ("issue-author", "comment-author"):
         token = _remote(
             A_URL,
             "POST",
@@ -1014,41 +987,17 @@ def apply_joint_return() -> dict[str, Any]:
                 ],
             },
         )["sha1"]
-        ref = "joint-return-" + target_login
-        secret = A_ROOT / "secrets" / ref
+        secret = A_ROOT / "secrets" / ("joint-return-" + target_login)
         secret.write_text(str(token), encoding="ascii")
         secret.chmod(0o600)
-        binding_refs[binding.binding_id] = ref
-
-    admissions.admit(
-        package_ref,
-        target_instance_key="source",
-        profile_revision=1,
-        expected_digest=artifact.digest_sha256,
-    )
-    review = admissions.plan_review(
-        package_ref,
-        target_instance_key="source",
-        profile_revision=1,
-        include_metadata=True,
-        author_credential_refs=binding_refs,
-    )
-    plan = admissions.prepare_plan(
-        package_ref,
-        target_instance_key="source",
-        profile_revision=1,
-        expected_review_digest=review["review_digest"],
-        include_metadata=True,
-        author_credential_refs=binding_refs,
-    )
-    service = PlanService(state)
-    service.queue(plan["plan_id"], plan["digest"])
     before_control = _git_refs(A_ROOT, A_URL, CONTROL_REPOSITORY)
     labels_before = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/labels")
     releases_before = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/releases")
     before_control_labels = _remote(A_URL, "GET", f"/repos/{CONTROL_REPOSITORY}/labels")
     issue_item = next(
-        item for item in metadata["objects"] if item["origin"]["object_type"] == "issue"
+        item
+        for item in metadata["objects"]
+        if item["origin"]["object_type"] == "issue" and item["origin"]["instance_key"] == "source"
     )
     issue_origin_id = origin_id(
         issue_item["origin"]["instance_key"],
@@ -1089,23 +1038,54 @@ def apply_joint_return() -> dict[str, Any]:
         for item in before_comments
         if str(item["id"]) == existing_comment_mapping.target_global_id
     )
-    plan_worker.ROOT = A_ROOT
-    plan_worker.URL = A_URL
-    adapters: list[DiagnosticReturnAdapter] = []
+    snapshot = {
+        "control": before_control,
+        "control_labels": before_control_labels,
+        "labels": labels_before,
+        "releases": releases_before,
+        "issue": before_issue,
+        "comment": before_comment,
+        "issues": len(
+            _remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues", params={"state": "all"})
+        ),
+    }
+    (A_ROOT / "joint-return-before.json").write_text(json.dumps(snapshot))
+    return {"package_digest": artifact.digest_sha256}
 
-    def adapter(_: dict[str, Any]) -> DiagnosticReturnAdapter:
-        created = DiagnosticReturnAdapter(state, paths, local_refs)
-        adapters.append(created)
-        return created
 
-    with plan_worker.proxy(preserve_origin=True):
-        applied = PlanRunner(service, adapter).run(plan["plan_id"])
-    if applied["status"] != "confirmed":
-        diagnostic = adapters[-1].preflight_failure if adapters else "adapter unavailable"
-        raise RuntimeError(
-            f"v6 joint return ended as {applied['status']}: {applied.get('reason')}; {diagnostic}"
-        )
+def verify_joint_return() -> dict[str, Any]:
+    from gitferry.application_package import load_package_metadata
 
+    paths = _paths(A_ROOT)
+    state = StateStore(paths.state_database)
+    artifact = _joint_transport(paths)
+    metadata = load_package_metadata(artifact).document
+    applied = _joint_plan(PlanService(state), artifact.digest_sha256)
+    snapshot = json.loads((A_ROOT / "joint-return-before.json").read_text())
+    before_control = snapshot["control"]
+    before_control_labels = snapshot["control_labels"]
+    labels_before = snapshot["labels"]
+    releases_before = snapshot["releases"]
+    before_issue = snapshot["issue"]
+    before_comment = snapshot["comment"]
+    issue_item = next(
+        item
+        for item in metadata["objects"]
+        if item["origin"]["object_type"] == "issue" and item["origin"]["instance_key"] == "source"
+    )
+    issue_mapping = state.get_object_mapping(
+        origin_id("source", REPOSITORY, "issue", issue_item["origin"]["global_id"]), "source"
+    )
+    existing_comment_item = next(
+        item
+        for item in metadata["objects"]
+        if item["origin"]["object_type"] == "issue_comment"
+        and item["origin"]["instance_key"] == "source"
+    )
+    existing_comment_mapping = state.get_object_mapping(
+        origin_id("source", REPOSITORY, "comment", existing_comment_item["origin"]["global_id"]),
+        "source",
+    )
     after_control = _git_refs(A_ROOT, A_URL, CONTROL_REPOSITORY)
     issue = _remote(
         A_URL,
@@ -1130,6 +1110,7 @@ def apply_joint_return() -> dict[str, Any]:
         for item in metadata["objects"]
         if item["origin"]["object_type"] == "issue_comment"
         and item["origin"]["instance_key"] == "target"
+        and item["origin"]["parent_issue_origin"]["instance_key"] == "source"
     )
     new_comment_mapping = state.get_object_mapping(
         origin_id(
@@ -1166,21 +1147,53 @@ def apply_joint_return() -> dict[str, Any]:
     new_release_mapping = state.get_object_mapping(
         origin_id("target", REPOSITORY, "release", new_release_origin["global_id"]), "source"
     )
+    created_issue_item = next(
+        item
+        for item in metadata["objects"]
+        if item["origin"]["object_type"] == "issue" and item["origin"]["instance_key"] == "target"
+    )
+    created_issue_origin = origin_id(
+        "target", REPOSITORY, "issue", created_issue_item["origin"]["global_id"]
+    )
+    created_issue_mapping = state.get_object_mapping(created_issue_origin, "source")
+    created_issue = _remote(
+        A_URL, "GET", f"/repos/{REPOSITORY}/issues/{created_issue_mapping.target_issue_index}"
+    )
+    created_child_item = next(
+        item
+        for item in metadata["objects"]
+        if item["origin"]["object_type"] == "issue_comment"
+        and item["origin"]["parent_issue_origin"]["instance_key"] == "target"
+    )
+    created_child_origin = origin_id(
+        "target", REPOSITORY, "comment", created_child_item["origin"]["global_id"]
+    )
+    created_child_mapping = state.get_object_mapping(created_child_origin, "source")
+    child_rows = _remote(
+        A_URL,
+        "GET",
+        f"/repos/{REPOSITORY}/issues/{created_issue_mapping.target_issue_index}/comments",
+    )
+    created_child = next(
+        item for item in child_rows if str(item["id"]) == created_child_mapping.target_global_id
+    )
     asset_expectations = {
-        "attachment": (f"issues/{issue_mapping.target_issue_index}/assets", ISSUE_ASSET),
-        "release_asset": (f"releases/{new_release['id']}/assets", RELEASE_ASSET),
+        "offline-issue.png": (f"issues/{issue_mapping.target_issue_index}/assets", ISSUE_ASSET),
+        "offline-comment.png": (f"issues/comments/{created_child['id']}/assets", ISSUE_ASSET),
+        "offline-release.bin": (f"releases/{new_release['id']}/assets", RELEASE_ASSET),
     }
     asset_checks = {}
-    for kind, (asset_endpoint, expected_data) in asset_expectations.items():
-        descriptor = next(
-            item for item in artifact.document["return_assets"] if item["kind"] == kind
+    for descriptor in artifact.document["return_assets"]:
+        asset_name = descriptor["name"]
+        asset_endpoint, expected_data = asset_expectations[asset_name]
+        identifier = origin_id(
+            "target", REPOSITORY, descriptor["kind"], descriptor["origin"]["global_id"]
         )
-        identifier = origin_id("target", REPOSITORY, kind, descriptor["origin"]["global_id"])
         mapping = state.get_object_mapping(identifier, "source")
         native_assets = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/{asset_endpoint}")
         operation = next(step for step in applied["operations"] if step["origin_id"] == identifier)
         event = state.operation_evidence(operation["operation_id"])["events"][-1]
-        asset_checks[kind] = (
+        asset_checks[asset_name] = (
             mapping.target_global_id in {str(asset["id"]) for asset in native_assets}
             and event["evidence"]["observed_state"]["sha256"]
             == hashlib.sha256(expected_data).hexdigest()
@@ -1199,7 +1212,26 @@ def apply_joint_return() -> dict[str, Any]:
     )
     return {
         "status": applied["status"],
+        "plan_id": applied["plan_id"],
         "package_digest": artifact.digest_sha256,
+        "new_issue_id": created_issue_item["origin"]["global_id"],
+        "new_child_id": created_child_item["origin"]["global_id"],
+        "new_issue_origin_created_at": state.get_origin(created_issue_origin).key.origin_created_at,
+        "new_child_origin_created_at": state.get_origin(created_child_origin).key.origin_created_at,
+        "new_issue_child_verified": (
+            created_issue_mapping.target_global_id == str(created_issue["id"])
+            and created_issue_mapping.target_native_created_at == created_issue["created_at"]
+            and created_child_mapping.target_native_created_at == created_child["created_at"]
+            and state.get_origin(created_child_origin).key.parent_origin_id == created_issue_origin
+            and created_issue["body"] == created_issue_item["comparison"]["current"]["body"]
+            and created_issue["user"]["login"] == created_child["user"]["login"] == "comment-author"
+            and len(child_rows) == len(matching) == 1
+            and created_child["body"] == matching[0]["body"]
+            and created_child["id"] != matching[0]["id"]
+            and created_child["issue_url"].endswith(f"/{created_issue['number']}")
+            and len(_remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues", params={"state": "all"}))
+            == snapshot["issues"] + 1
+        ),
         "issue_id": str(issue["id"]),
         "issue_author": issue["user"]["login"],
         "issue_created_at": issue["created_at"],
@@ -1259,20 +1291,18 @@ def replay_joint_return() -> dict[str, Any]:
     """Repeat v6 review/prepare/run and prove package receipt does not duplicate objects."""
     paths = _paths(A_ROOT)
     state = StateStore(paths.state_database)
-    package_ref = "received-joint-return"
+    artifact = _joint_transport(paths)
+    with state.read_connection() as connection:
+        receipt = connection.execute(
+            "SELECT package_ref FROM package_receipts WHERE digest_sha256=?",
+            (artifact.digest_sha256,),
+        ).fetchone()
+    if receipt is None:
+        raise RuntimeError("browser import has no matching receipt")
+    package_ref = receipt["package_ref"]
     admissions = PackageAdmissions(state, paths)
-    artifact = admissions.artifact(package_ref)
     service = PlanService(state)
-    candidates = [
-        plan
-        for plan in service.list()
-        if plan["document"]["inventory"]["request"].get("package_digest") == artifact.digest_sha256
-    ]
-    if len(candidates) != 1:
-        raise RuntimeError("joint return must have one durable application plan")
-    plan = candidates[0]
-    if plan["status"] != "confirmed":
-        raise RuntimeError("joint return plan was not confirmed before replay")
+    plan = _joint_plan(service, artifact.digest_sha256)
     credential_refs = plan["document"]["inventory"]["request"]["author_credential_refs"]
     with state.read_connection() as connection:
         before = {
@@ -1360,8 +1390,9 @@ def main() -> None:
         "protected-a": protected_return,
         "crash-a": crash_return,
         "recover-a": recover_return,
-        "export-joint-b": export_joint_return,
-        "apply-joint-a": apply_joint_return,
+        "prepare-joint-b": prepare_joint_return,
+        "prepare-joint-a": prepare_joint_target,
+        "verify-joint-a": verify_joint_return,
         "replay-joint-a": replay_joint_return,
     }
     parser = argparse.ArgumentParser()

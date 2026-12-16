@@ -375,11 +375,32 @@ def run_source_export_probe() -> dict[str, Any]:
     return_crash = _git_return_worker("gitferry-a", "crash-a", expected_exit_code=42)
     return_recovery = _git_return_worker("gitferry-a", "recover-a")
     return_replay = _git_return_worker("gitferry-a", "replay-a")
-    joint_export = _git_return_worker("gitferry-b", "export-joint-b")
+    joint_source = _git_return_worker("gitferry-b", "prepare-joint-b")
     joint_archive = PACKAGE / "joint-return-real.zip"
-    docker_copy("gitferry-b:/state/package-admission/joint-return-real.zip", joint_archive)
+    _target_worker("start-browser")
+    try:
+        with browser_tunnel(COMPOSE) as base_url:
+            joint_export = _run_browser(joint_archive, "return-export", base_url)
+    finally:
+        _target_worker("stop-browser")
+    digest = hashlib.sha256(joint_archive.read_bytes()).hexdigest()
+    if digest != joint_export["archive_sha256"]:
+        raise ProbeFailure("return browser did not download the verified archive bytes")
     docker_copy(joint_archive, "gitferry-a:/state/source-export/joint-return-real.zip")
-    joint_apply = _git_return_worker("gitferry-a", "apply-joint-a")
+    prepared_a = _git_return_worker("gitferry-a", "prepare-joint-a")
+    _worker("start-browser")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            joint_browser = _run_browser(joint_archive, "return-import", base_url)
+    finally:
+        _worker("stop-browser")
+    _worker("start-browser")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            joint_restart = _run_browser(joint_archive, "return-restart", base_url)
+    finally:
+        _worker("stop-browser")
+    joint_apply = _git_return_worker("gitferry-a", "verify-joint-a")
     joint_replay = _git_return_worker("gitferry-a", "replay-joint-a")
     (WORK / "git-return-evidence.json").write_text(
         json.dumps(
@@ -390,7 +411,10 @@ def run_source_export_probe() -> dict[str, Any]:
                 "crash": return_crash,
                 "recovery": return_recovery,
                 "replay": return_replay,
+                "joint_source": joint_source,
                 "joint_export": joint_export,
+                "joint_browser": joint_browser,
+                "joint_restart": joint_restart,
                 "joint_apply": joint_apply,
                 "joint_replay": joint_replay,
             },
@@ -698,18 +722,35 @@ def run_source_export_probe() -> dict[str, Any]:
         and return_protected["control_unchanged"]
     )
     assertions["git_joint_return_v6_file_only"] = (
-        joint_export["status"] == "ready"
+        joint_export["downloaded"]
+        and joint_export["request_version"] == 6
         and joint_archive.is_file()
         and joint_apply["status"] == "confirmed"
         and joint_apply["package_digest"] == joint_export["package_digest"]
-        and joint_export["source_unreachable"]
+        and prepared_a["package_digest"] == joint_apply["package_digest"]
+        and joint_source["source_unreachable"]
         and joint_apply["target_unreachable"]
+        and joint_browser["blocked_without_bindings"]
+        and joint_browser["confirmed"]
+        and joint_apply["plan_id"] == joint_browser["plan_id"] == joint_restart["plan_id"]
+        and joint_restart["read_only"]
+        and all(
+            browser_evidence["secure_session"] and browser_evidence["keyboard_interactions"] > 0
+            for browser_evidence in (joint_export, joint_browser, joint_restart)
+        )
     )
     assertions["git_joint_return_metadata_identity_and_parent"] = (
         joint_apply["existing_issue_preserved"]
         and joint_apply["issue_author"] == "issue-author"
         and joint_apply["issue_body"] == joint_apply["expected_issue_body"]
         and joint_apply["existing_comment_preserved"]
+        and joint_apply["new_issue_child_verified"]
+        and joint_apply["new_issue_id"] == joint_source["new_issue_id"]
+        and joint_apply["new_child_id"] == joint_source["new_child_id"]
+        and joint_apply["new_issue_origin_created_at"]
+        == joint_source["new_issue_origin_created_at"]
+        and joint_apply["new_child_origin_created_at"]
+        == joint_source["new_child_origin_created_at"]
         and joint_apply["new_comment_matches"] == 1
         and joint_apply["new_comment_id_matches_mapping"]
         and joint_apply["new_comment_origin_instance"] == "target"
@@ -720,7 +761,7 @@ def run_source_export_probe() -> dict[str, Any]:
         )
     )
     assertions["git_joint_return_git_ref_and_control"] = (
-        joint_apply["joint_branch_oid"] == joint_export["branch_oid"]
+        joint_apply["joint_branch_oid"] == joint_source["branch_oid"]
         and joint_apply["joint_branch_oid"] == joint_apply["expected_joint_branch_oid"]
         and joint_apply["control_unchanged"]
     )
@@ -728,7 +769,7 @@ def run_source_export_probe() -> dict[str, Any]:
         joint_apply["label_update_preserved_id"]
         and joint_apply["label_update_applied"]
         and joint_apply["new_label_mapped_verified"]
-        and joint_apply["new_label_b_origin_id"] == joint_export["new_label_id"]
+        and joint_apply["new_label_b_origin_id"] == joint_source["new_label_id"]
         and joint_apply["label_count_increased_once"]
         and joint_apply["control_labels_unchanged"]
     )
@@ -737,11 +778,12 @@ def run_source_export_probe() -> dict[str, Any]:
     )
     assertions["git_joint_return_release_origins"] = (
         joint_apply["release_identity_and_content_verified"]
-        and joint_apply["release_b_origin"] == joint_export["new_release_id"]
+        and joint_apply["release_b_origin"] == joint_source["new_release_id"]
     )
     assertions["git_joint_return_asset_parents_and_bytes"] = joint_apply["asset_checks"] == {
-        "attachment": True,
-        "release_asset": True,
+        "offline-issue.png": True,
+        "offline-comment.png": True,
+        "offline-release.bin": True,
     }
     assertions["git_joint_return_replay_no_duplicate"] = (
         joint_replay["status"] == "confirmed"

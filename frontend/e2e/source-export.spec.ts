@@ -108,7 +108,7 @@ test(`creates a ${includeMetadata ? "joint metadata and Git" : "Git"} return req
   await page.getByLabel("Recipient registration").selectOption(recipient.instance_key);
   await page.getByLabel("Return selected Git changes from an admitted package").check();
   await page.getByLabel("Admitted forward package").selectOption(forwardReceipt.package_id);
-  if (includeMetadata) await page.getByLabel("Include issue and normal comment changes").check();
+  if (includeMetadata) await page.getByLabel("Include supported metadata changes").check();
   await expect(page.getByText(`Forward digest: ${forwardReceipt.digest_sha256}`)).toBeVisible();
   await page.getByRole("button", { name: "Create and queue export" }).click();
   await expect(page.getByRole("status").filter({ hasText: "was queued" })).toBeVisible();

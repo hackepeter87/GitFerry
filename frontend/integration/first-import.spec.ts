@@ -469,3 +469,142 @@ test("phase6 reopens and approves restored directory conflicts", async ({ page }
   expect(keyboardInteractions).toBeGreaterThan(0);
   record({ status: "passed", explicit_review: bindings.length, persisted_approved: bindings.length });
 });
+
+test("return-export downloads the joint archive from the isolated B browser", async ({ page }) => {
+  if (!sourceDownload) throw new Error("return download path is required");
+  await login(page);
+  await choose(page, page.getByLabel("Source connection"), "target");
+  await choose(page, page.getByLabel("Organization", { exact: true }), "source-export-lab");
+  const repository = page.locator(".browse-grid label").filter({
+    has: page.getByText("source-export-lab/selected", { exact: true }),
+  });
+  await check(page, repository.getByRole("checkbox"));
+  await tabTo(page, page.getByRole("radio", { name: "Create a first-import package" }));
+  await page.keyboard.press("ArrowRight");
+  await expect(page.getByRole("radio", { name: /Return selected Git changes/ })).toBeChecked();
+  const receipts = page.getByLabel("Admitted forward package");
+  const receipt = receipts.locator('option:not([value=""])');
+  await expect(receipt).toHaveCount(1);
+  await choose(page, receipts, (await receipt.getAttribute("value"))!);
+  await choose(page, page.getByLabel("Recipient registration"), "source");
+  await check(page, page.getByLabel("Include supported metadata changes"));
+  const submitted = page.waitForResponse((response) =>
+    response.request().method() === "POST" && new URL(response.url()).pathname === "/api/v1/exports",
+  );
+  await activate(page, page.getByRole("button", { name: "Create and queue export" }));
+  const response = await submitted;
+  expect(response.ok(), await response.text()).toBeTruthy();
+  const queued = await response.json();
+  expect(queued.request).toMatchObject({
+    mode: "return", version: 6, source_instance_key: "target", recipient_instance_key: "source",
+  });
+  const row = page.locator(".export-list li").filter({ hasText: queued.export_id });
+  await expect(row.locator(".export-status")).toHaveText("ready", { timeout: 60_000 });
+  const download = page.waitForEvent("download");
+  await activate(page, row.getByRole("link", { name: "Download archive" }));
+  await (await download).saveAs(sourceDownload);
+  const completed = await (await page.request.get(`/api/v1/exports/${queued.export_id}`)).json();
+  record({
+    downloaded: true, export_id: queued.export_id, request_version: queued.request.version,
+    archive_sha256: completed.archive_sha256, package_digest: completed.package_digest,
+  });
+});
+
+test("return-import uses local author decisions and executes the reviewed archive on A", async ({ page }) => {
+  if (!archive) throw new Error("the B browser download is required");
+  await login(page);
+  await page.getByLabel("Package archive (.zip)").setInputFiles(archive);
+  await activate(page, page.getByRole("button", { name: "Send package" }));
+  const uploaded = page.locator(".package-row").first();
+  await expect(uploaded.locator(".package-status")).toHaveText("Ready for review", { timeout: 30_000 });
+  await activate(page, uploaded);
+  const panel = page.locator(".package-admission-panel");
+  await choose(page, panel.getByLabel("Locally approved target"), "source");
+  await activate(page, panel.getByRole("button", { name: "Load prerequisites" }));
+  await expect(panel.getByRole("heading", { name: "Sender proposal" })).toBeVisible();
+
+  const confirmSender = panel.getByRole("button", { name: "Confirm sender locally" });
+  if (await confirmSender.isVisible()) {
+    await enter(page, panel.getByLabel("Local sender display name"), "Offline B installation");
+    await enter(page, panel.getByLabel("Local sender base URL"), "https://target.invalid");
+    await activate(page, confirmSender);
+    await expect(confirmSender).toHaveCount(0);
+  }
+  const pendingRealm = panel.locator(".mapping-row").filter({
+    has: page.getByRole("button", { name: "Confirm realm locally" }),
+  });
+  while (await pendingRealm.count()) {
+    const count = await pendingRealm.count();
+    const realm = pendingRealm.first();
+    await enter(page, realm.getByLabel("Display name", { exact: true }), "Reviewed native B accounts");
+    await enter(page, realm.getByLabel("External marker"), "synthetic-b");
+    await activate(page, realm.getByRole("button", { name: "Confirm realm locally" }));
+    await expect(pendingRealm).toHaveCount(count - 1);
+  }
+
+  const admit = panel.getByRole("button", { name: "Admit package locally" });
+  const review = panel.getByRole("button", { name: "Review plan selection" });
+  const prepare = panel.getByRole("button", { name: "Prepare draft for Transfer plans" });
+  await activate(page, admit);
+  await activate(page, review);
+  await expect(panel.getByRole("heading", { name: "Plan review", exact: true })).toBeVisible();
+  await expect(prepare).toBeDisabled();
+
+  for (const [login, actor] of [["ldap-reader", "issue-author"], ["ldap-writer", "comment-author"]]) {
+    const identity = panel.locator(".identity-row").filter({ has: page.getByText(login, { exact: true }) });
+    await expect(identity).toHaveCount(1);
+    await enter(page, identity.getByLabel("Target login", { exact: true }), actor);
+    await enter(page, identity.getByLabel(/Author credential reference/), `joint-return-${actor}`);
+    await activate(page, identity.getByRole("button", { name: "Check target account" }));
+    const bind = identity.getByRole("button", { name: "Confirm binding", exact: true });
+    await activate(page, bind);
+    await expect(identity).toContainText(`Already bound to ${actor}`);
+  }
+  await activate(page, admit);
+  await activate(page, review);
+  await expect(prepare).toBeEnabled();
+  const submitted = page.waitForResponse((response) => response.url().endsWith("/prepare-plan"));
+  await activate(page, prepare);
+  const response = await submitted;
+  expect(response.ok(), await response.text()).toBeTruthy();
+  const prepared = await response.json();
+  const plans = page.locator(".plans-panel");
+  await activate(page, plans.getByRole("button", { name: "Request prerequisite preview" }));
+  await expect(plans.locator(".preview-box dd").filter({ hasText: /^passed$/ })).toBeVisible({ timeout: 60_000 });
+  await activate(page, plans.getByRole("button", { name: "Start reviewed plan" }));
+  await expect(plans.locator(".plan-detail-heading")).toContainText("Confirmed", { timeout: 60_000 });
+  await expect(plans.locator(".operation-list")).toContainText("create issue");
+  await expect(plans.locator(".operation-list")).toContainText("upload attachment");
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  record({ blocked_without_bindings: true, confirmed: true, plan_id: prepared.plan_id });
+});
+
+test("return-restart reopens durable comparison and results on A without writing", async ({ page }) => {
+  const mutations: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() !== "GET" && /\/api\/v1\/(packages|package-uploads|plans)(\/|$)/.test(path)) {
+      mutations.push(path);
+    }
+  });
+  await login(page);
+  const saved = await (await page.request.get("/api/v1/plans")).json();
+  const candidates = saved.filter((plan: { status: string; document: { inventory: { request: { mode: string; metadata?: unknown[] } } } }) =>
+    plan.status === "confirmed" && plan.document.inventory.request.mode === "return" &&
+    Boolean(plan.document.inventory.request.metadata?.length),
+  );
+  expect(candidates).toHaveLength(1);
+  const selected = candidates[0];
+  const row = page.locator(".plan-row").filter({ hasText: selected.round_key });
+  await activate(page, row);
+  await expect(page.locator(".plan-detail-heading")).toContainText("Confirmed");
+  const change = page.locator(".operation-list > li").filter({ hasText: "update issue" });
+  await activate(page, change.getByText("Origin and comparison", { exact: true }));
+  await expect(change.getByText("Original baseline", { exact: true })).toBeVisible();
+  await expect(change.getByText("Target mapping", { exact: true })).toBeVisible();
+  await page.reload();
+  await activate(page, row);
+  await expect(page.locator(".plan-detail-heading")).toContainText("Confirmed");
+  expect(mutations).toEqual([]);
+  record({ read_only: true, plan_id: selected.plan_id });
+});

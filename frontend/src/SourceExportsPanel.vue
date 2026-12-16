@@ -239,8 +239,8 @@ function formatSize(size: number | null): string {
       </select>
       <p class="supporting">Only locally received and validated package receipts are offered. The package digest and repository mappings remain local facts.</p>
       <p v-if="selectedForward" class="supporting">Forward digest: <code>{{ selectedForward.digest_sha256 }}</code>.</p>
-      <label><input v-model="returnMetadata" type="checkbox" :disabled="saving"> Include issue and normal comment changes</label>
-      <p class="supporting">Issue and comment changes require a confirmed forward import. Labels, attachments, releases and release assets are outside this return selection.</p>
+      <label><input v-model="returnMetadata" type="checkbox" :disabled="saving"> Include supported metadata changes</label>
+      <p class="supporting">A confirmed forward import is required. This includes supported issue, comment, label, attachment, release and release file changes from the forward selection. Deletions and attachment replacements are outside this return.</p>
     </template>
     <fieldset v-if="mode === 'first-import'" class="export-options">
       <legend>Archive contents</legend>
