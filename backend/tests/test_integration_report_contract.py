@@ -1352,6 +1352,22 @@ def test_native_payload_assertion_is_mandatory(tmp_path: Path, mutation: str) ->
 
 
 @pytest.mark.parametrize(
+    ("version", "expected"), [(2, "failed"), (3, "passed"), (4, "passed"), (5, "failed")]
+)
+def test_native_payload_report_accepts_only_the_forward_native_carriers(
+    version: int, expected: str
+) -> None:
+    report = complete_probe_report()
+    report["source_exports"]["source_browser"]["inventory_request_version"] = version
+    entry = next(
+        item
+        for item in report_contract().evidence_catalog(report, True)
+        if item["id"] == "native_payload_capture_and_restart_safety"
+    )
+    assert entry["status"] == expected
+
+
+@pytest.mark.parametrize(
     "mutation",
     ["wrong_crash_exit", "unknown_bypassed", "repeated_replay_upload", "failed_resolve"],
 )

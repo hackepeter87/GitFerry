@@ -343,7 +343,8 @@ def _native_payload_evidence(report: dict[str, Any]) -> bool:
             for refs in browser["wiki"].values()
         )
         and isinstance(browser_request_version, int)
-        and browser_request_version == 3
+        # Both contracts carry the same verified native Git, LFS and wiki payloads.
+        and browser_request_version in (3, 4)
     ):
         return False
     negatives = evidence.get("negatives")
