@@ -101,6 +101,7 @@ ASSERTIONS = frozenset(
         "git_joint_return_label_definitions",
         "git_joint_return_issue_label_origins",
         "git_joint_return_release_origins",
+        "git_joint_return_asset_parents_and_bytes",
     }
 )
 
@@ -734,6 +735,10 @@ def run_source_export_probe() -> dict[str, Any]:
         joint_apply["release_identity_and_content_verified"]
         and joint_apply["release_b_origin"] == joint_export["new_release_id"]
     )
+    assertions["git_joint_return_asset_parents_and_bytes"] = joint_apply["asset_checks"] == {
+        "attachment": True,
+        "release_asset": True,
+    }
     assertions["git_joint_return_replay_no_duplicate"] = (
         joint_replay["status"] == "confirmed"
         and joint_replay["same_plan"]

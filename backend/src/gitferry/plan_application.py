@@ -546,6 +546,18 @@ def prepare_transfer_plan(
                     if other.operation_type == "upload_lfs_object"
                     and other.target_repository_scope == operation.target_repository_scope
                 )
+    release_tags: set[tuple[str, str]] = set()
+    release_names: set[tuple[str, str]] = set()
+    for operation in operations.values():
+        if operation.operation_type not in ("create_release", "update_release"):
+            continue
+        scope = operation.target_repository_scope
+        values = operation.intent["values"]
+        tag, name = (scope, values["tag_name"]), (scope, values["name"])
+        if tag in release_tags or name in release_names:
+            raise PlanConflict("multiple selected releases claim the same repository tag or name")
+        release_tags.add(tag)
+        release_names.add(name)
     label_moves = label_name_dependencies(list(operations.values()))
     issue_updates = {
         operation.origin_id: operation

@@ -77,6 +77,10 @@ class GiteaMetadataClient(GiteaProvisioningClient):
         owner, name = _repository_segments(repository)
         return self._object("GET", f"/repos/{owner}/{name}/issues/{int(issue_index)}")
 
+    def list_issue_comments(self, repository: str, issue_index: int) -> list[dict[str, Any]]:
+        owner, name = _repository_segments(repository)
+        return self._list(f"/repos/{owner}/{name}/issues/{int(issue_index)}/comments")
+
     def list_issue_labels(self, repository: str, issue_index: int) -> list[dict[str, Any]]:
         owner, name = _repository_segments(repository)
         return self._list(f"/repos/{owner}/{name}/issues/{int(issue_index)}/labels")

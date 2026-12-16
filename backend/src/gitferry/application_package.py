@@ -176,7 +176,7 @@ def _validate_v5(document: dict[str, Any]) -> None:
 def _validate_v6(document: dict[str, Any]) -> None:
     """Validate the v6 joint return carrier without importing local authority."""
     _validate_return_package(document)
-    from gitferry.metadata_operations import label_values, release_values
+    from gitferry.metadata_operations import asset_values, label_values, release_values
 
     scopes = {item["repository"] for item in document["repositories"]}
     origins: set[tuple[str, str, str]] = set()
@@ -197,8 +197,46 @@ def _validate_v6(document: dict[str, Any]) -> None:
             if value is not None and label_values(value) != value:
                 raise PackageError("return label fields are not normalized")
 
+    asset_origins: set[tuple[str, str, str, str]] = set()
+    members: set[str] = set()
+    for asset in document.get("return_assets", []):
+        origin = asset["origin"]
+        parent = asset["parent_origin"]
+        member = str(package_path(asset["file"]["path"]))
+        asset_key = (*_issue_key(origin), str(origin["object_type"]))
+        parent_types = (
+            {"release"} if asset["kind"] == "release_asset" else {"issue", "issue_comment"}
+        )
+        if (
+            origin["repository"] not in scopes
+            or origin["instance_key"] != document["sender"]["instance_key"]
+            or origin["global_id"] != asset["source_native_id"]
+            or origin["repository"] != asset["repository"]
+            or origin["object_type"] != asset["kind"]
+            or parent["repository"] != origin["repository"]
+            or parent["object_type"] not in parent_types
+            or asset_key in asset_origins
+            or member in members
+            or not member.startswith("assets/")
+        ):
+            raise PackageError("invalid returned asset origin, parent or payload member")
+        asset_origins.add(asset_key)
+        members.add(member)
+        asset_values(
+            {
+                "name": asset["name"],
+                "media_type": asset["media_type"],
+                "size": asset["file"]["size"],
+                "sha256": asset["file"]["sha256"],
+                "member": member,
+                "parent_origin_id": canonical_json(parent),
+            }
+        )
+
     release_origins: set[tuple[str, str, str]] = set()
     release_copies: set[tuple[str, str]] = set()
+    release_tags: set[tuple[str, str]] = set()
+    release_names: set[tuple[str, str]] = set()
     for release in document.get("return_releases", []):
         origin = release["origin"]
         key = _issue_key(origin)
@@ -208,6 +246,13 @@ def _validate_v6(document: dict[str, Any]) -> None:
         release_origins.add(key)
         release_copies.add(native)
         comparison = release["comparison"]
+        current = comparison["current"]
+        tag = (origin["repository"], current["tag_name"])
+        name = (origin["repository"], current["name"])
+        if tag in release_tags or name in release_names:
+            raise PackageError("multiple returned releases claim the same repository tag or name")
+        release_tags.add(tag)
+        release_names.add(name)
         original, imported = comparison["original_baseline"], comparison["confirmed_import"]
         if (original is None) != (imported is None):
             raise PackageError("return release needs both forward observations")
@@ -453,6 +498,9 @@ def _contents(directory: Path, document: dict[str, Any]) -> dict[str, tuple[int,
                 raise PackageError("comment author references an undeclared realm")
             if data["payloads"]:
                 raise PackageError("v6 embedded metadata payloads are not supported")
+            from gitferry.package_metadata import metadata_contents
+
+            files.update(metadata_contents(directory, document))
         return files
     if document["schema_version"] >= 2:
         reference = document["inventory"]

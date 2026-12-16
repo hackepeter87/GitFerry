@@ -90,10 +90,11 @@ def validate_metadata_descriptors(document: dict[str, Any]) -> None:
 
 
 def metadata_contents(directory: Path, document: dict[str, Any]) -> dict[str, tuple[int, str]]:
-    if document["schema_version"] != 4:
+    version = document["schema_version"]
+    if version not in (4, 6):
         return {}
     files: dict[str, tuple[int, str]] = {}
-    for item in document["content"]:
+    for item in document["content"] if version == 4 else document.get("return_assets", []):
         if item["kind"] not in ("attachment", "release_asset"):
             continue
         descriptor = item["file"]

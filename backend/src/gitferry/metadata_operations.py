@@ -20,7 +20,13 @@ from gitferry.gitea_metadata import (
 )
 from gitferry.operations import OperationExecutor
 from gitferry.state_codec import canonical_json
-from gitferry.state_store import OperationBlocked, OperationRecord, StateStore, TargetConfirmation
+from gitferry.state_store import (
+    ObjectMappingRecord,
+    OperationBlocked,
+    OperationRecord,
+    StateStore,
+    TargetConfirmation,
+)
 
 METADATA_OPERATION_TYPES = frozenset(
     {
@@ -156,15 +162,21 @@ def resolve_unknown_metadata_operation(
         ):
             raise OperationBlocked("release reconciliation client differs from the author")
         value = client.get_release(scope, target_global_id)
-        verify_release(
+        observed_id = verify_release(
             value,
             intent["values"],
             author_login=binding.target_login,
             author_id=binding.target_account_id,
         )
+        timestamp = value.get("created_at")
+        if observed_id != target_global_id or (
+            mapped is not None
+            and mapped.target_native_created_at is not None
+            and timestamp != mapped.target_native_created_at
+        ):
+            raise OperationBlocked("release ID or creation time differs from the verified target")
         verify_release_target(client, scope, intent["values"], tag_oid=intent.get("tag_oid"))
         observed_state = dict(intent["values"])
-        timestamp = value.get("created_at")
         if isinstance(timestamp, str):
             native_created_at = timestamp
     elif kind == "assign_issue_labels":
@@ -191,19 +203,7 @@ def resolve_unknown_metadata_operation(
         observed_state = _label_assignment_observation(actual_ids, actual)
     else:
         parent = state.get_object_mapping(intent["parent_origin_id"], operation.target_instance_key)
-        if parent.target_repository_scope != scope:
-            raise OperationBlocked("asset parent mapping belongs to another repository")
-        parent_type = state.get_origin(intent["parent_origin_id"]).key.object_type
-        if parent_type not in ("issue", "comment", "release"):
-            raise OperationBlocked("asset parent mapping has an unsupported type")
-        parent_kind: ParentKind = (
-            "release" if kind == "upload_release_asset" else cast(ParentKind, parent_type)
-        )
-        parent_id = parent.target_global_id
-        if parent_kind == "issue":
-            if parent.target_issue_index is None:
-                raise OperationBlocked("mapped issue has no repository index")
-            parent_id = str(parent.target_issue_index)
+        parent_kind, parent_id = _asset_parent_location(state, client, operation, parent)
         matches = [
             value
             for value in client.list_assets(scope, parent_kind, parent_id)
@@ -219,6 +219,10 @@ def resolve_unknown_metadata_operation(
             )
         if (size, digest) != (intent["size"], intent["sha256"]):
             raise OperationBlocked("selected target asset bytes differ from the uncertain write")
+        observed_state = {"name": intent["name"], "size": size, "sha256": digest}
+        timestamp = matches[0].get("created_at")
+        if isinstance(timestamp, str):
+            native_created_at = timestamp
 
     return state.resolve_unknown_operation(
         operation_id,
@@ -237,6 +241,38 @@ def _require_assignment_issue(
     issue = client.get_issue(scope, index)
     if str(issue.get("id")) != native_id or issue.get("number") != index:
         raise OperationBlocked("live issue identity differs from the assignment target")
+
+
+def _asset_parent_location(
+    state: StateStore,
+    client: GiteaMetadataClient,
+    operation: OperationRecord,
+    parent: ObjectMappingRecord,
+) -> tuple[ParentKind, str]:
+    scope = operation.target_repository_scope
+    if parent.target_repository_scope != scope:
+        raise OperationBlocked("asset parent belongs to another repository")
+    key = state.get_origin(parent.origin_id).key
+    if key.object_type == "release":
+        release = client.get_release(scope, parent.target_global_id)
+        if str(release.get("id")) != parent.target_global_id:
+            raise OperationBlocked("live release identity differs from the asset parent")
+        return "release", parent.target_global_id
+    if key.object_type == "issue":
+        if parent.target_issue_index is None:
+            raise OperationBlocked("mapped issue has no repository index")
+        _require_assignment_issue(client, scope, parent.target_issue_index, parent.target_global_id)
+        return "issue", str(parent.target_issue_index)
+    if key.object_type == "comment" and key.parent_origin_id is not None:
+        issue = state.get_object_mapping(key.parent_origin_id, operation.target_instance_key)
+        if issue.target_repository_scope != scope or issue.target_issue_index is None:
+            raise OperationBlocked("comment's issue mapping differs from the asset repository")
+        _require_assignment_issue(client, scope, issue.target_issue_index, issue.target_global_id)
+        comments = client.list_issue_comments(scope, issue.target_issue_index)
+        if not any(str(comment.get("id")) == parent.target_global_id for comment in comments):
+            raise OperationBlocked("live issue does not contain the mapped asset parent comment")
+        return "comment", parent.target_global_id
+    raise OperationBlocked("asset parent mapping has an unsupported type")
 
 
 def _label_assignment_observation(
@@ -656,21 +692,7 @@ class MetadataApplication:
             ):
                 return
             raise
-        if parent.target_repository_scope != operation.target_repository_scope:
-            raise OperationBlocked("asset parent mapping belongs to another repository")
-        parent_type = self.state.get_origin(intent["parent_origin_id"]).key.object_type
-        if parent_type not in ("issue", "comment", "release"):
-            raise OperationBlocked("asset parent mapping has an unsupported type")
-        parent_kind: ParentKind = (
-            "release"
-            if operation.operation_type == "upload_release_asset"
-            else cast(ParentKind, parent_type)
-        )
-        parent_id = parent.target_global_id
-        if parent_kind == "issue":
-            if parent.target_issue_index is None:
-                raise OperationBlocked("mapped issue has no repository index")
-            parent_id = str(parent.target_issue_index)
+        parent_kind, parent_id = _asset_parent_location(self.state, self.client, operation, parent)
         assets = self.client.list_assets(operation.target_repository_scope, parent_kind, parent_id)
         if operation.status == "confirmed":
             mapping = self._mapping(operation.origin_id, operation.target_instance_key)
@@ -799,19 +821,9 @@ class MetadataApplication:
                 )
             intent = operation.intent
             parent = self._mapping(intent["parent_origin_id"], operation.target_instance_key)
-            if parent.target_repository_scope != scope:
-                raise OperationBlocked("asset parent mapping belongs to another repository")
-            parent_type = self.state.get_origin(intent["parent_origin_id"]).key.object_type
-            if parent_type not in ("issue", "comment", "release"):
-                raise OperationBlocked("asset parent mapping has an unsupported type")
-            parent_kind: ParentKind = (
-                "release" if kind == "upload_release_asset" else cast(ParentKind, parent_type)
+            parent_kind, parent_id = _asset_parent_location(
+                self.state, self.client, operation, parent
             )
-            parent_id = parent.target_global_id
-            if parent_kind == "issue":
-                if parent.target_issue_index is None:
-                    raise OperationBlocked("mapped issue has no repository index")
-                parent_id = str(parent.target_issue_index)
             value = self.client.upload_asset(
                 scope,
                 parent_kind,

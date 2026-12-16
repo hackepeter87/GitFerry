@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -45,6 +46,8 @@ B_RETURN_ARCHIVE = B_ROOT / "git-return-real.zip"
 A_RETURN_ARCHIVE = A_ROOT / "git-return-real.zip"
 B_JOINT_RETURN_ARCHIVE = B_ROOT / "joint-return-real.zip"
 A_JOINT_RETURN_ARCHIVE = A_ROOT / "joint-return-real.zip"
+ISSUE_ASSET = b"Synthetic B issue attachment\x00\xff"
+RELEASE_ASSET = b"Synthetic B release asset\x00\xfe"
 
 
 class DiagnosticReturnAdapter(GiteaPlanAdapter):
@@ -834,6 +837,16 @@ def export_joint_return() -> dict[str, Any]:
             "prerelease": False,
         },
     )
+    for endpoint, filename, data in (
+        (f"issues/{issue_number}/assets", "offline-issue.bin", ISSUE_ASSET),
+        (f"releases/{created_release['id']}/assets", "offline-release.bin", RELEASE_ASSET),
+    ):
+        target_remote(
+            "POST",
+            f"/repos/{REPOSITORY}/{endpoint}",
+            username="ldap-writer",
+            files={"attachment": (filename, data, "application/octet-stream")},
+        )
     before_refs = _git_refs(B_ROOT, B_URL, REPOSITORY)
     base_oid = before_refs.get("refs/heads/main")
     if base_oid is None:
@@ -1101,6 +1114,25 @@ def apply_joint_return() -> dict[str, Any]:
     new_release_mapping = state.get_object_mapping(
         origin_id("target", REPOSITORY, "release", new_release_origin["global_id"]), "source"
     )
+    asset_expectations = {
+        "attachment": (f"issues/{issue_mapping.target_issue_index}/assets", ISSUE_ASSET),
+        "release_asset": (f"releases/{new_release['id']}/assets", RELEASE_ASSET),
+    }
+    asset_checks = {}
+    for kind, (asset_endpoint, expected_data) in asset_expectations.items():
+        descriptor = next(
+            item for item in artifact.document["return_assets"] if item["kind"] == kind
+        )
+        identifier = origin_id("target", REPOSITORY, kind, descriptor["origin"]["global_id"])
+        mapping = state.get_object_mapping(identifier, "source")
+        native_assets = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/{asset_endpoint}")
+        operation = next(step for step in applied["operations"] if step["origin_id"] == identifier)
+        event = state.operation_evidence(operation["operation_id"])["events"][-1]
+        asset_checks[kind] = (
+            mapping.target_global_id in {str(asset["id"]) for asset in native_assets}
+            and event["evidence"]["observed_state"]["sha256"]
+            == hashlib.sha256(expected_data).hexdigest()
+        )
     existing_issue_preserved = (
         str(issue["id"]) == str(before_issue["id"])
         and issue["user"]["login"] == before_issue["user"]["login"]
@@ -1158,6 +1190,7 @@ def apply_joint_return() -> dict[str, Any]:
             and len(returned_releases) == len(releases_before) + 1
         ),
         "release_b_origin": new_release_origin["global_id"],
+        "asset_checks": asset_checks,
         "original_assignment_verified": [label["id"] for label in before_issue["labels"]]
         == [existing_label["id"]],
         "returned_assignment_verified": {str(label["id"]) for label in issue["labels"]}

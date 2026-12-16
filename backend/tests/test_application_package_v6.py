@@ -259,8 +259,8 @@ def test_v6_label_assignment_uses_selected_scoped_origins(
         )
 
 
-@pytest.mark.parametrize("registered_realm", [True, False])
-def test_v6_release_carries_explicit_author_realm(tmp_path: Path, registered_realm: bool) -> None:
+@pytest.mark.parametrize("case", ["valid", "unknown-realm", "duplicate-tag"])
+def test_v6_release_carries_explicit_author_realm_and_unique_tag(tmp_path: Path, case: str) -> None:
     manifest = return_manifest()
     package = return_package()
     package["return_releases"] = [
@@ -275,7 +275,7 @@ def test_v6_release_carries_explicit_author_realm(tmp_path: Path, registered_rea
             "source_created_at": "2026-11-20T10:31:00Z",
             "origin_created_at": "2026-11-20T10:31:00Z",
             "author": {
-                "realm_key": "synthetic-directory-b" if registered_realm else "unknown",
+                "realm_key": "unknown" if case == "unknown-realm" else "synthetic-directory-b",
                 "login": "author-b",
                 "external_id": "81",
                 "ou_path": "/",
@@ -296,8 +296,19 @@ def test_v6_release_carries_explicit_author_realm(tmp_path: Path, registered_rea
             },
         }
     ]
-    if not registered_realm:
+    if case == "unknown-realm":
         with pytest.raises(PackageError, match="author references an undeclared realm"):
+            write_v6(tmp_path, manifest=manifest, package=package)
+    elif case == "duplicate-tag":
+        previous = package["return_releases"][0]
+        package["return_releases"].append(
+            {
+                **previous,
+                "source_native_id": "72",
+                "origin": {**previous["origin"], "global_id": "72"},
+            }
+        )
+        with pytest.raises(PackageError, match="same repository tag or name"):
             write_v6(tmp_path, manifest=manifest, package=package)
     else:
         write_v6(tmp_path, manifest=manifest, package=package)

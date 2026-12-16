@@ -287,6 +287,25 @@ def test_selected_capability_facts_block_transfer(content_class: str, mutate, re
     )
 
 
+@pytest.mark.parametrize(("release_permission", "ready"), [("write", True), ("read", False)])
+def test_release_unit_must_match_supported_team_permissions(
+    release_permission: str, ready: bool
+) -> None:
+    value = _document(requested_classes=["teams"])
+    team = next(
+        item for item in value["repositories"][0]["classes"] if item["content_class"] == "teams"
+    )["objects"][0]
+    team["facts"].update(
+        permission="write",
+        units_map={
+            "repo.code": "write",
+            "repo.issues": "write",
+            "repo.releases": release_permission,
+        },
+    )
+    assert inventory_summary(parse_inventory(value))["transfer_ready"] is ready
+
+
 def test_technical_owner_is_explicitly_excluded_but_ordinary_team_is_blocked() -> None:
     value = _document(requested_classes=["teams"])
     team = next(

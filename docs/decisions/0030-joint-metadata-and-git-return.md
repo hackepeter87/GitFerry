@@ -46,6 +46,9 @@ rename with unchanged membership verifies the relation without issuing an assign
 Release definitions use the same verified import comparison and carry an explicit local
 author decision. On return, release operations check the selected Git tag object from the
 reviewed plan. Updating release text preserves that tag object even after its original branch
-advances. Original and native creation times remain separate. The 0.5.0 acceptance still
-requires attachment and release-asset payloads and their class-specific recovery evidence.
-Gitea preflight reads can race an external writer before a later request.
+advances. Original and native creation times remain separate. New issue or comment attachments
+and release assets carry exact bytes, file digests and stable parent origins. Existing assets
+must match their confirmed import bytes and parent on B. Asset preflight rechecks the mapped
+native parent on A before any upload, and reconciliation requires exact bytes on that parent.
+The 0.5.0 acceptance requires real release and asset return evidence. Gitea preflight reads
+can race an external writer before a later request.

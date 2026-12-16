@@ -90,7 +90,8 @@ def verified_definition_observation(row: sqlite3.Row) -> dict[str, Any]:
     ):
         # Earlier reconciliation checked every selected field against the durable
         # intent and recorded its hash, without a separate snapshot.
-        evidence = json.loads(row["intent_json"])["values"]
+        intent = json.loads(row["intent_json"])
+        evidence = intent.get("values", intent)
     if not isinstance(evidence, dict):
         raise PackageError("confirmed metadata import has no recorded selected fields")
     return evidence

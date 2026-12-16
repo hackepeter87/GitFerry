@@ -197,15 +197,21 @@ def _facts(
             admitted = _record_in_connection(
                 connection, metadata, local_instance_key=target, direction="received"
             )
+            from gitferry.asset_return import admit_asset_returns
             from gitferry.label_assignment_return import admit_assignment_returns
             from gitferry.label_return import admit_return_labels
             from gitferry.release_return import admit_release_returns
 
             labels = admit_return_labels(connection, artifact, forward)
             releases = admit_release_returns(connection, artifact, forward)
+            assets = admit_asset_returns(connection, artifact, forward)
             admit_assignment_returns(connection, artifact, forward)
             facts["origin_ids"] = sorted(
-                set(facts["origin_ids"]) | set(admitted.origin_ids) | set(labels) | set(releases)
+                set(facts["origin_ids"])
+                | set(admitted.origin_ids)
+                | set(labels)
+                | set(releases)
+                | set(assets)
             )
             blocked_statuses = {}
             for operation_id in admitted.blocked_operations:

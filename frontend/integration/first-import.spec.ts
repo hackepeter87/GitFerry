@@ -127,6 +127,7 @@ test("phase0 selects an approved repository and downloads its export", async ({ 
   await check(page, page.getByLabel("Include native wiki history"));
   await check(page, page.getByLabel("Include labels and issue label assignments"));
   await check(page, page.getByLabel("Include releases and release assets"));
+  await check(page, page.getByLabel("Include issue and comment attachments"));
   const inventoryQueuedResponse = page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/v1/inventories");
   await activate(page, page.getByRole("button", { name: "Inspect selected content" }));
   const inventoryQueued = await inventoryQueuedResponse;

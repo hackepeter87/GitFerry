@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from gitferry.application_package import PackageArtifact, load_package_metadata
+from gitferry.asset_return import select_asset_returns
 from gitferry.comment_operations import resolve_author_binding
 from gitferry.git_return import compare_return_refs
 from gitferry.label_assignment_return import select_assignment_returns
@@ -518,18 +519,24 @@ def _build_return_selection(
                     "author": author,
                 }
             )
-    selected_releases = {item["origin_id"] for item in content if item["kind"] == "release"}
-    if selected_releases:
+        content.extend(select_asset_returns(document))
+    selected_portable_content = {
+        item["origin_id"]
+        for item in content
+        if item["kind"] in ("release", "attachment", "release_asset")
+    }
+    if selected_portable_content:
         with state.read_connection() as connection:
             blocked_operations.extend(
                 str(row["operation_id"])
                 for row in connection.execute(
                     "SELECT operation_id,origin_id FROM operations WHERE target_instance_key=? "
-                    "AND operation_type IN ('create_release','update_release') "
+                    "AND operation_type IN ('create_release','update_release',"
+                    "'upload_attachment','upload_release_asset') "
                     "AND status IN ('outcome_unknown','executing','conflict','failed')",
                     (target,),
                 )
-                if row["origin_id"] in selected_releases
+                if row["origin_id"] in selected_portable_content
             )
     request = {
         "version": 2,

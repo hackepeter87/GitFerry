@@ -21,6 +21,12 @@ from gitferry.application_package import (
     load_package_metadata,
     write_package,
 )
+from gitferry.asset_return import (
+    build_asset_returns,
+    download_asset_member,
+    native_assets,
+    selected_asset_kinds,
+)
 from gitferry.connection_probe import ConnectionUnavailable, LocalReferences, probe_connection
 from gitferry.connection_profiles import ProfileConflict, ProfileService, _identifier
 from gitferry.content_inventory import InventoryDocument, InventoryError, export_classes
@@ -536,18 +542,7 @@ class SourceExports:
             if request["version"] == 4:
                 from gitferry.gitea_metadata import GiteaMetadataClient
 
-                native_assets: dict[tuple[str, str, str], dict[str, Any]] = {}
-                for repository in snapshot["repositories"]:
-                    scope = repository["repository"]
-                    for issue in repository["issues"]:
-                        for asset in issue["attachments"]:
-                            native_assets[(scope, "attachment", asset["global_id"])] = asset
-                        for comment in issue["comments"]:
-                            for asset in comment["attachments"]:
-                                native_assets[(scope, "attachment", asset["global_id"])] = asset
-                    for release in repository["releases"]:
-                        for asset in release["assets"]:
-                            native_assets[(scope, "release_asset", asset["global_id"])] = asset
+                asset_sources = native_assets(snapshot)
                 (directory / "assets").mkdir(mode=0o700, exist_ok=True)
                 content_client = GiteaMetadataClient(
                     profile.base_url,
@@ -559,22 +554,10 @@ class SourceExports:
                     for item in package["content"]:
                         if item["kind"] not in ("attachment", "release_asset"):
                             continue
-                        source_asset = native_assets[
-                            (item["repository"], item["kind"], item["source_native_id"])
-                        ]
-                        destination = directory / item["file"]["path"]
-                        size, digest, media_type = content_client.download_asset(
-                            {
-                                "uuid": source_asset["uuid"],
-                                "size": source_asset["size"],
-                                "browser_download_url": source_asset["download_url"],
-                            },
-                            destination,
-                            max_bytes=remaining_bytes,
+                        key = (item["repository"], item["kind"], item["source_native_id"])
+                        remaining_bytes -= download_asset_member(
+                            content_client, asset_sources[key], directory, item, remaining_bytes
                         )
-                        remaining_bytes -= size
-                        item["file"].update(size=size, sha256=digest)
-                        item["media_type"] = media_type.split(";", 1)[0]
             observed = capture_source(profile.base_url, token, context, selections, **options)
             if canonical_json(observed) != canonical_json(snapshot):
                 raise SourceExportConflict("selected source data changed while capturing")
@@ -779,15 +762,21 @@ class SourceExports:
         if forward_metadata is not None:
             include_labels = forward_selects_labels(forward)
             include_releases = forward_selects_releases(forward)
+            asset_kinds = selected_asset_kinds(forward)
+            options: dict[str, Any] = {
+                "include_metadata": True,
+                "include_members": False,
+                "include_labels": include_labels,
+                "include_releases": include_releases,
+                "include_attachments": "attachment" in asset_kinds,
+                "include_release_assets": "release_asset" in asset_kinds,
+            }
             snapshot = capture_source(
                 base_url,
                 token,
                 context,
                 request["repositories"],
-                include_metadata=True,
-                include_members=False,
-                include_labels=include_labels,
-                include_releases=include_releases,
+                **options,
             )
             carrier, captured = build_source_documents(
                 self.state,
@@ -799,6 +788,8 @@ class SourceExports:
                 include_metadata=True,
                 include_labels=include_labels,
                 include_releases=include_releases,
+                include_attachments=options["include_attachments"],
+                include_release_assets=options["include_release_assets"],
             )
             if captured is None:
                 raise SourceExportConflict("selected metadata capture is unavailable")
@@ -817,6 +808,30 @@ class SourceExports:
                 )
                 returned_labels = build_label_return(self.state, forward, carrier)
                 returned_releases = build_release_returns(self.state, forward, carrier)
+                returned_assets = []
+                if asset_kinds:
+                    from gitferry.gitea_metadata import GiteaMetadataClient
+
+                    content_client = GiteaMetadataClient(
+                        base_url, username=login, token=token, verify=context
+                    )
+                    with content_client:
+                        returned_assets = build_asset_returns(
+                            self.state,
+                            forward,
+                            carrier,
+                            snapshot,
+                            content_client,
+                            directory,
+                            remaining_bytes,
+                        )
+                    observed = capture_source(
+                        base_url, token, context, request["repositories"], **options
+                    )
+                    if canonical_json(observed) != canonical_json(snapshot):
+                        raise SourceExportConflict(
+                            "selected data changed while capturing return assets"
+                        )
             except (KeyError, ManifestConflict, PackageError, ValueError) as exc:
                 raise SourceExportConflict(
                     "return metadata conflicts with the forward copy"
@@ -871,10 +886,12 @@ class SourceExports:
                 package["return_label_assignments"] = returned_assignments
             if returned_releases:
                 package["return_releases"] = returned_releases
+            if returned_assets:
+                package["return_assets"] = returned_assets
             package["limitations"].append(
-                "Joint return covers issues, normal comments, selected labels and releases. "
-                "Original creation times remain separate from native target times. "
-                "Attachments and release assets are outside this package."
+                "Joint return covers issues, normal comments, selected labels, releases and new "
+                "assets. Original creation times remain separate from native target times. "
+                "Existing binary replacements are unsupported."
             )
         return write_package(directory, package)
 

@@ -320,9 +320,12 @@ def inventory_summary(document: InventoryDocument) -> dict[str, Any]:
                             units.get("repo.code") not in {"read", "write"}
                             or units.get("repo.issues") != units.get("repo.code")
                             or any(
-                                k not in {"repo.code", "repo.issues"} and v != "none"
+                                k not in {"repo.code", "repo.issues", "repo.releases"}
+                                and v != "none"
                                 for k, v in units.items()
                             )
+                            or units.get("repo.releases")
+                            not in {None, "none", units.get("repo.code")}
                             or permission not in {"none", units.get("repo.code")}
                         ):
                             reason = (

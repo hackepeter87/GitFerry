@@ -106,6 +106,13 @@
       "items": {
         "$ref": "#/$defs/returnRelease"
       }
+    },
+    "return_assets": {
+      "type": "array",
+      "maxItems": 10000,
+      "items": {
+        "$ref": "#/$defs/returnAsset"
+      }
     }
   },
   "$defs": {
@@ -745,6 +752,154 @@
               "$ref": "#/$defs/releaseValues"
             }
           }
+        }
+      }
+    },
+    "assetOrigin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instance_key",
+        "repository",
+        "object_type",
+        "global_id"
+      ],
+      "properties": {
+        "instance_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "repository": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 256
+        },
+        "object_type": {
+          "enum": [
+            "attachment",
+            "release_asset"
+          ]
+        },
+        "global_id": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$",
+          "maxLength": 128
+        }
+      }
+    },
+    "parentOrigin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instance_key",
+        "repository",
+        "object_type",
+        "global_id"
+      ],
+      "properties": {
+        "instance_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "repository": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 256
+        },
+        "object_type": {
+          "enum": [
+            "issue",
+            "issue_comment",
+            "release"
+          ]
+        },
+        "global_id": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$",
+          "maxLength": 128
+        }
+      }
+    },
+    "returnAsset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "origin",
+        "repository",
+        "source_native_id",
+        "parent_origin",
+        "name",
+        "media_type",
+        "source_created_at",
+        "file"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "attachment",
+            "release_asset"
+          ]
+        },
+        "origin": {
+          "$ref": "#/$defs/assetOrigin"
+        },
+        "repository": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 256
+        },
+        "source_native_id": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "parent_origin": {
+          "$ref": "#/$defs/parentOrigin"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "media_type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "source_created_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "file": {
+          "$ref": "#/$defs/file"
+        }
+      }
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "size",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1099511627776
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         }
       }
     }
