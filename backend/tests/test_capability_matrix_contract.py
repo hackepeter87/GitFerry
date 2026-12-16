@@ -110,13 +110,25 @@ def test_matrix_local_evidence_links_resolve() -> None:
             assert (MATRIX.parent / link).resolve().exists(), (row["ID"], link)
 
 
-def test_matrix_does_not_overstate_label_return_and_names_foundational_gap_owners() -> None:
+def test_matrix_bounds_proven_metadata_return_and_names_foundational_gap_owners() -> None:
     rows = {row["ID"].strip("`"): row for row in matrix_rows()}
     labels = rows["labels"]
 
     assert labels["Implementation"] == "supported-with-limits"
     assert labels["First import"] == "supported-with-limits"
-    assert labels["Return"] == "not-checked"
+    for capability in ("labels", "attachments", "releases-assets"):
+        row = rows[capability]
+        assert row["Return"] == "supported-with-limits"
+        assert "../tests/integration/git_return_worker.py" in row["Evidence"]
+    assert "Removal and deletion remain outside" in labels["Limits / decisions"]
+    assert (
+        "Comment-attachment return still needs a live roundtrip"
+        in (rows["attachments"]["Limits / decisions"])
+    )
+    assert (
+        "Deletion and asset replacement remain outside"
+        in (rows["releases-assets"]["Limits / decisions"])
+    )
     for capability_id, (release, issue) in EXPLICIT_GAP_OWNERS.items():
         row = rows[capability_id]
         assert row["Target release"] == release
