@@ -126,8 +126,9 @@ The integration suite exercises recovery of issues, labels, releases, normal com
 attachments and release files after interrupted creates. Its separate Git probe checks
 selected ref drift, reconciliation and restart replay. The bounded desktop return uses the same
 saved plan and backend. The live integration verifies the file-only roundtrip and reopening
-without target writes. Browser reconciliation
-with live fault injection and acceptance of the exact release candidate remain separate.
+without target writes. It also checks browser reconciliation after the response to a successful
+Gitea issue creation is lost. The dependent comment waits for confirmation and an explicit
+resume. Acceptance of the exact release candidate remains separate.
 CLI recovery remains available for LFS, wiki and other existing operator commands. [Durable-state commands](verification-durable-state-restart.md)
 
 

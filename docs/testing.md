@@ -1046,8 +1046,16 @@ comment and release files by mapped parent, native ID and byte digest. A fresh b
 the same plan after the application process restarts, with no writes to Gitea or duplicate
 objects on replay. The excluded repository and its labels remain unchanged.
 
+The desktop probe drops the HTTP response after Gitea accepts the B-born issue on A. The plan
+retains an unresolved issue and an unsent dependent comment after restarting GitFerry. The
+operator first supplies the ID and issue number of an unrelated A issue and receives HTTP 409.
+The operator then supplies the independently identified new issue. The browser displays the
+live author and content proof before confirmation. The proxy log stays unchanged through
+confirmation. A separate resume step writes the dependent objects, and the final Gitea readback
+shows one issue POST and the expected parent and child mappings.
+
 Deletion, asset replacement and native historical creation-time restoration for new replicas
-remain outside this proof. Explicit uncertain-result recovery is checked separately.
+remain outside this proof. The injected network fault is a connection drop after HTTP 201.
 
 
 ## Native create recovery matrix

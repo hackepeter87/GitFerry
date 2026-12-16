@@ -1061,7 +1061,13 @@ def test_source_capture_assertion_is_required(tmp_path: Path, assertion: str) ->
 
 
 @pytest.mark.parametrize(
-    "missing", ["issue_post", "unknown_after_restart", "wrong_candidate_rejected"]
+    "missing",
+    [
+        "issue_post",
+        "unknown_after_restart",
+        "wrong_candidate_rejected",
+        "no_remote_writes_during_confirmation",
+    ],
 )
 def test_desktop_return_recovery_requires_fault_and_confirmation_evidence(
     tmp_path: Path, missing: str
