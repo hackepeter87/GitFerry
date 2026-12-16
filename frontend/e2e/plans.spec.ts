@@ -258,3 +258,34 @@ test("desktop reconciliation previews live evidence before explicit confirmation
   expect(previews).toBe(2);
   expect(confirmations).toBe(1);
 });
+
+test("desktop comparison keeps original baseline and recorded target values distinct", async ({ page }) => {
+  const operation = {
+    ...plan.operations[0], operation_type: "push_git_ref", origin_id: "source-repository",
+    status: "conflict", intent: { ref: "refs/heads/main", old_oid: "baseline-oid", new_oid: "desired-oid" },
+  };
+  const conflicted = { ...plan, status: "blocked", operations: [operation] };
+  await page.route("**/api/v1/plans", (route) => route.fulfill({ json: [conflicted] }));
+  await page.route(/\/api\/v1\/plans\/a[^?]*$/, (route) => {
+    if (route.request().url().endsWith("/evidence")) {
+      expect(route.request().method()).toBe("GET");
+      return route.fulfill({ json: {
+        origin: { instance: "source.synthetic", repository: "synthetic-org/synthetic-repo", global_id: "42" },
+        target: { instance: "target.synthetic", repository: "synthetic-org/synthetic-repo", global_id: "51", issue_index: null },
+        parent: null,
+        observation: { created_at: "2026-01-01T00:00:00Z", facts: { ref: "refs/heads/main", object_id: "drifted-oid" } },
+      } });
+    }
+    return route.fulfill({ json: conflicted });
+  });
+  await signIn(page);
+  const review = page.getByText("Origin and comparison", { exact: true });
+  await review.focus();
+  await review.press("Enter");
+  await expect(page.getByText("Original baseline", { exact: true })).toBeVisible();
+  for (const oid of ["baseline-oid", "desired-oid", "drifted-oid"]) {
+    await expect(page.locator("pre", { hasText: oid })).toBeVisible();
+  }
+  await expect(page.getByText("Conflict — review required", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Start reviewed plan" })).toBeDisabled();
+});

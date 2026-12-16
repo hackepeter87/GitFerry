@@ -9,6 +9,7 @@ from typing import Any, Protocol
 from gitferry.baselines import issue_baseline
 from gitferry.comment_operations import resolve_author_binding
 from gitferry.operations import OperationExecutor
+from gitferry.plan_diagnostics import bounded_observation
 from gitferry.state_codec import canonical_json
 from gitferry.state_store import OperationBlocked, OperationRecord, StateStore, TargetConfirmation
 
@@ -186,11 +187,23 @@ def preflight_issue_operation(
         )
     except OperationBlocked as exc:
         if operation.status != "confirmed":
+            evidence: dict[str, Any] = {"target_global_id": mapping.target_global_id}
+            author = value.get("user")
+            if (
+                str(value.get("id")) == mapping.target_global_id
+                and value.get("number") == mapping.target_issue_index
+                and value.get("pull_request") is None
+                and (
+                    mapping.target_native_created_at is None
+                    or value.get("created_at") == mapping.target_native_created_at
+                )
+                and isinstance(author, Mapping)
+                and str(author.get("id")) == str(binding.target_account_id)
+                and author.get("login") == binding.target_login
+            ):
+                evidence["observed_state"] = bounded_observation(issue_values(value))
             state.mark_operation_conflict(
-                operation_id,
-                conflict_type="issue_target_drift",
-                reason=str(exc),
-                evidence={"target_global_id": mapping.target_global_id},
+                operation_id, conflict_type="issue_target_drift", reason=str(exc), evidence=evidence
             )
         raise
 

@@ -14,6 +14,7 @@ from gitferry.comment_operations import execute_comment_operation, preflight_com
 from gitferry.connection_probe import LocalReferences, probe_connection
 from gitferry.connection_profiles import ProfileService
 from gitferry.content_inventory import InventoryDocument
+from gitferry.gitea_bundles import GitReturnRefDrift
 from gitferry.gitea_comments import GiteaCommentClient
 from gitferry.gitea_issues import GiteaIssueClient
 from gitferry.gitea_provisioning import (
@@ -603,17 +604,26 @@ class GiteaPlanAdapter:
                             repository.repository, ref.removeprefix("refs/heads/")
                         ):
                             protected_refs.add(ref)
-                        self.bundles.preflight_return_ref(
-                            repository.repository,
-                            bundle_member=operation.intent["bundle"]["member"],
-                            bundle_sha256=operation.intent["bundle"]["sha256"],
-                            bundle_size=operation.intent["bundle"]["size"],
-                            expected_repository_id=str(operation.intent["repository_id"]),
-                            ref=ref,
-                            expected_old_oid=operation.intent["old_oid"],
-                            desired_oid=str(operation.intent["new_oid"]),
-                            protected_refs=protected_refs,
-                        )
+                        try:
+                            self.bundles.preflight_return_ref(
+                                repository.repository,
+                                bundle_member=operation.intent["bundle"]["member"],
+                                bundle_sha256=operation.intent["bundle"]["sha256"],
+                                bundle_size=operation.intent["bundle"]["size"],
+                                expected_repository_id=str(operation.intent["repository_id"]),
+                                ref=ref,
+                                expected_old_oid=operation.intent["old_oid"],
+                                desired_oid=str(operation.intent["new_oid"]),
+                                protected_refs=protected_refs,
+                            )
+                        except GitReturnRefDrift as exc:
+                            self.state.mark_operation_conflict(
+                                operation.operation_id,
+                                conflict_type="git_target_drift",
+                                reason=str(exc),
+                                evidence=exc.evidence,
+                            )
+                            raise
                     continue
                 if self.content_inventory is not None and self.bundles._local_refs(
                     imported.destination

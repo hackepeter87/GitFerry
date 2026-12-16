@@ -670,6 +670,7 @@ def run_source_export_probe() -> dict[str, Any]:
         return_drift["status"] == "blocked"
         and return_drift["no_push"]
         and return_drift["cleanup_restored"]
+        and return_drift["persisted_after_live_ref_restored"]
     )
     assertions["git_return_protected_ref_blocks_before_push"] = (
         return_protected["status"] == "blocked" and return_protected["no_push"]

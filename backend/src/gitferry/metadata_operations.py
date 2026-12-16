@@ -18,6 +18,7 @@ from gitferry.gitea_metadata import (
     verify_release,
 )
 from gitferry.operations import OperationExecutor, RemoteWriteConflict
+from gitferry.plan_diagnostics import bounded_observation
 from gitferry.state_codec import canonical_json
 from gitferry.state_store import (
     ObjectMappingRecord,
@@ -42,6 +43,10 @@ METADATA_OPERATION_TYPES = frozenset(
 
 class MetadataTargetDrift(OperationBlocked):
     """Live evidence contradicts the selected metadata write."""
+
+    def __init__(self, reason: str, *, observation: dict[str, Any] | None = None) -> None:
+        super().__init__(reason)
+        self.observation = bounded_observation(observation) if observation is not None else None
 
 
 def label_values(value: Mapping[str, Any]) -> dict[str, str]:
@@ -578,6 +583,7 @@ class MetadataApplication:
                         "repository": operation.target_repository_scope,
                         "origin_id": operation.origin_id,
                         "write_attempted": False,
+                        **({"observed_state": exc.observation} if exc.observation else {}),
                     },
                 )
             raise
@@ -622,7 +628,12 @@ class MetadataApplication:
             try:
                 verify_label(matches[0], expected)
             except MetadataTargetConflict as exc:
-                raise MetadataTargetDrift("mapped target label differs from the baseline") from exc
+                raise MetadataTargetDrift(
+                    "mapped target label differs from the baseline",
+                    observation={
+                        key: matches[0].get(key) for key in ("name", "color", "description")
+                    },
+                ) from exc
             return
         if operation.operation_type in ("create_release", "update_release"):
             binding = self.state.get_identity_binding(operation.intent["author_binding_id"])

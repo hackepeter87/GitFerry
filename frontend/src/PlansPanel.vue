@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ApiError, cancelPlan, getPlan, listPlans, preparePlan, queuePlan, requestPlanPreview, type PlanOperation, type PlanStatus, type TransferPlan } from "./api";
 import InventoryCoverage from "./InventoryCoverage.vue";
+import OperationReview from "./OperationReview.vue";
 import ReconcileOperation from "./ReconcileOperation.vue";
 
 const emit = defineEmits<{ (event: "session-expired"): void }>();
@@ -261,6 +262,10 @@ function handleError(cause: unknown, fallback: string): void {
         <section aria-labelledby="storage-title"><h4 id="storage-title">Required local free-space estimate</h4><p v-if="requiredBytes !== null" class="storage-estimate">{{ requiredBytes.toLocaleString() }} bytes</p><p v-else class="alert">The server did not provide a storage estimate. Refresh the plan before proceeding.</p><p class="supporting">This saved plan requires this much free space on each package and working filesystem. The bounded estimate includes 64 MiB plus three times the selected bundle bytes; it is not a measured remote Gitea capacity requirement or a guarantee about Git expansion. Prerequisite preview and execution check local free space again.</p></section>
         <section v-if="selectedActors.length" aria-labelledby="actors-title"><h4 id="actors-title">Locally confirmed identities</h4><ul><li v-for="actor in selectedActors" :key="String(actor.binding_id)">{{ actor.source_realm_key }} / {{ actor.source_login }} → {{ actor.target_login }} (target account {{ actor.target_account_id }})</li></ul></section>
         <section aria-labelledby="operations-title"><h4 id="operations-title">Operations and dependency evidence</h4><p v-if="!selected.operations?.length" class="supporting">No operation details were returned.</p><ol v-else class="operation-list"><li v-for="operation in selected.operations" :key="operation.operation_id"><div><strong>{{ operationLabel(operation) }}</strong><span v-if="operation.target_repository_scope"> · {{ operation.target_repository_scope }}</span></div><span class="operation-status" :data-status="operation.status">{{ operationStatus(operation.status) }}</span><details v-if="operationContent(operation)"><summary>Content to apply</summary><pre class="operation-content">{{ operationContent(operation) }}</pre></details><details v-if="operation.operation_id || operation.target_global_id"><summary>Operation details</summary><dl><div><dt>Operation ID</dt><dd><code>{{ operation.operation_id }}</code></dd></div><div v-if="dependencies(operation).length"><dt>Depends on</dt><dd>{{ dependencies(operation).join(", ") }}</dd></div><div v-if="operation.target_global_id"><dt>Target ID</dt><dd><code>{{ operation.target_global_id }}</code></dd></div><div v-if="operation.error_reason"><dt>Reason</dt><dd>{{ operation.error_reason }}</dd></div></dl></details>
+          <OperationReview v-if="operation.origin_id"
+            :key="`${selected.plan_id}:${operation.operation_id}:${operation.status}`"
+            :plan-id="selected.plan_id" :operation="operation"
+            @session-expired="emit('session-expired')" />
           <ReconcileOperation v-if="operation.reconciliation"
             :key="`${selected.plan_id}:${selected.digest}:${operation.operation_id}`"
             :plan-id="selected.plan_id" :digest="selected.digest" :operation-id="operation.operation_id"

@@ -282,3 +282,55 @@ def test_recovery_repository_id_uses_durable_origin_and_ignores_first_import_cla
         }
     )
     assert _repository_id(state, explicit, issue) == "84"
+
+
+def test_plan_operation_evidence_reads_selected_replica_and_saved_observation(
+    tmp_path: Path,
+) -> None:
+    from gitferry.plan_application import prepare_transfer_plan
+    from gitferry.state_store import OriginKey
+
+    state, selection = configured_plan(tmp_path)
+    plan = prepare_transfer_plan(state, selection)
+    issue, comment = plan["operations"]
+    other_origin = state.register_origin(OriginKey("source", "org/repo", "issue", "498", 8))
+    other_plan = prepare_transfer_plan(
+        state,
+        {
+            **selection,
+            "round_key": "other-plan",
+            "metadata": [{**selection["metadata"][1], "origin_id": other_origin.id}],
+        },
+    )
+    other_operation_id = other_plan["operations"][0]["operation_id"]
+    state.add_object_mapping(issue["origin_id"], "target", "org/repo", "123", target_issue_index=8)
+    state.unblock_parent_operation(comment["operation_id"], issue["origin_id"])
+    state.mark_operation_conflict(
+        comment["operation_id"],
+        conflict_type="comment_target_drift",
+        reason="synthetic drift",
+        evidence={"observed_state": {"body": "changed at target"}},
+    )
+    client, _ = _client(state)
+    root = f"/api/v1/plans/{plan['plan_id']}/operations"
+    with client:
+        response = client.get(f"{root}/{comment['operation_id']}/evidence")
+        assert response.status_code == 200
+        details = response.json()
+        assert details["origin"]["global_id"] == "200"
+        assert details["target"] is None
+        assert details["parent"]["target_global_id"] == "123"
+        assert details["observation"]["facts"] == {"body": "changed at target"}
+        assert client.get(f"{root}/{other_operation_id}/evidence").status_code == 404
+    with TestClient(
+        create_app(auth_service=AuthService(state)), base_url="https://testserver"
+    ) as anonymous:
+        assert anonymous.get(f"{root}/{comment['operation_id']}/evidence").status_code == 401
+    with state.read_connection() as connection:
+        query = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT evidence_json FROM operation_events "
+            "WHERE operation_id=? ORDER BY event_id DESC LIMIT 1",
+            (comment["operation_id"],),
+        ).fetchone()[3]
+    assert "operation_events_by_operation" in query
+    assert state.get_operation(comment["operation_id"]).status == "conflict"

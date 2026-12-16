@@ -80,7 +80,13 @@ reference directories. Execution requires these directories to exist.
 ## Recovery
 
 The plan screen keeps the selected scope, operation state and closed diagnostic reason visible.
-Its recovery link opens this guide; observation and reload never repeat a write.
+Open **Origin and comparison** for the selected operation to inspect its origin, locally mapped
+target and parent, original baseline, desired values and the last recorded target observation,
+where available. Opening it reads the local journal. It does not refresh Gitea or change the
+baseline. Selected Git ref drift records the observed ref and blocks another attempt even after
+the live ref is restored. A fresh comparison requires a new explicitly reviewed transfer round.
+
+The recovery link opens this guide. Observation and reload never repeat a write.
 
 | Visible condition | Operator action |
 | --- | --- |
@@ -103,8 +109,10 @@ plan separately after reviewing its prerequisites. The proof expires after five 
 a different session, application restart, changed target or changed local approval needs a fresh review. A foreign writer can still change Gitea between the read and local commit.
 
 The desktop action uses the saved repository mapping and the operation's bounded verifier.
-The integration suite exercises normal comments, issue attachments and ordinary returned Git refs.
-Additional issue, label and release reconciliation branches still need live qualification.
+The integration suite exercises recovery of issues, labels, releases, normal comments,
+attachments and release files after interrupted creates. Its separate Git probe checks
+selected ref drift, reconciliation and restart replay. The full desktop return and exact
+candidate still require their own acceptance.
 CLI recovery remains available for LFS, wiki and other existing operator commands. [Durable-state commands](verification-durable-state-restart.md)
 
 

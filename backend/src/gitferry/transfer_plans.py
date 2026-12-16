@@ -364,6 +364,64 @@ class PlanService:
         with self.store.read_connection() as c:
             return self._read(c, plan_id)
 
+    def operation_review(self, plan_id: str, operation_id: str) -> dict[str, Any]:
+        with self.store.read_connection() as connection:
+            connection.execute("BEGIN")
+            plan = self._read(connection, plan_id, include_events=False)
+            selected = next(
+                (step for step in plan["operations"] if step["operation_id"] == operation_id),
+                None,
+            )
+            if selected is None:
+                raise PlanConflict("operation is not in this plan")
+            origin = connection.execute(
+                "SELECT origin_instance_key AS instance, origin_repository_scope AS repository, "
+                "origin_global_id AS global_id, origin_issue_index AS issue_index, "
+                "object_type, parent_origin_id FROM object_origins WHERE origin_id=?",
+                (selected["origin_id"],),
+            ).fetchone()
+            target = connection.execute(
+                "SELECT target_instance_key AS instance, target_repository_scope AS repository, "
+                "target_global_id AS global_id, target_issue_index AS issue_index "
+                "FROM object_mappings WHERE origin_id=? AND target_instance_key=?",
+                (selected["origin_id"], selected["target_instance_key"]),
+            ).fetchone()
+            parent_id = origin["parent_origin_id"] if origin else None
+            if parent_id is None:
+                parent_id = selected["intent"].get("parent_origin_id")
+            parent = None
+            if parent_id is not None:
+                parent = connection.execute(
+                    "SELECT o.origin_global_id AS origin_global_id, "
+                    "m.target_global_id AS target_global_id "
+                    "FROM object_origins o LEFT JOIN object_mappings m "
+                    "ON m.origin_id=o.origin_id AND m.target_instance_key=? "
+                    "WHERE o.origin_id=?",
+                    (selected["target_instance_key"], parent_id),
+                ).fetchone()
+            observation = connection.execute(
+                "SELECT json_extract(evidence_json, '$.observed_state') AS facts, created_at "
+                "FROM operation_events WHERE operation_id=? AND "
+                "json_type(evidence_json, '$.observed_state')='object' "
+                "ORDER BY event_id DESC LIMIT 1",
+                (operation_id,),
+            ).fetchone()
+            return {
+                "origin": dict(origin) if origin else None,
+                "target": dict(target) if target else None,
+                "parent": (
+                    {"origin_id": parent_id, **dict(parent)} if parent is not None else None
+                ),
+                "observation": (
+                    {
+                        "facts": json.loads(observation["facts"]),
+                        "created_at": observation["created_at"],
+                    }
+                    if observation
+                    else None
+                ),
+            }
+
     def reconciliation_plan(
         self, connection: sqlite3.Connection, plan_id: str, digest: str, operation_id: str
     ) -> dict[str, Any]:
@@ -461,6 +519,10 @@ class PlanService:
                 "SELECT 1 FROM plan_steps s JOIN operations selected USING(operation_id) "
                 "JOIN operations other ON other.origin_id=selected.origin_id "
                 "AND other.target_instance_key=selected.target_instance_key "
+                "AND (selected.operation_type != 'push_git_ref' "
+                "OR other.operation_type != 'push_git_ref' "
+                "OR json_extract(other.intent_json, '$.ref') "
+                "IS json_extract(selected.intent_json, '$.ref')) "
                 "WHERE s.plan_id=? AND other.status IN "
                 "('executing','outcome_unknown','conflict','failed') LIMIT 1",
                 (plan_id,),

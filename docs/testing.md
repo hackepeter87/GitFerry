@@ -1044,3 +1044,16 @@ does not create new local mappings. The probe checks the control repository and 
 Comment-attachment return still needs a live roundtrip. Deletion, asset replacement and
 native historical creation-time restoration for newly created replicas remain outside this
 proof. The tested issue attachment is a PNG accepted by the Gitea attachment policy.
+
+
+## Native create recovery matrix
+
+The application-plan probe injects process exit after a successful Gitea write and drops
+successful POST responses before GitFerry can read them. It covers issues, comments, labels,
+releases, issue attachments and release files on the pinned Gitea 28.4.0 fixture.
+For each case, the harness checks the native endpoint, one accepted POST, one new native ID,
+the unresolved journal after restart, refusal to run a new plan round, and explicit verification
+of the intended target. A matching operator-selected object can be confirmed through the
+authenticated plan API, then replayed without any further writes. The report preserves fault
+mode and observed result separately. These probes are distinct from the browser interaction
+and do not establish end-to-end release-candidate acceptance.

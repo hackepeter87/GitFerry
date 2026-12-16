@@ -9,13 +9,14 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import traceback
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -532,18 +533,38 @@ def _run_return_plan(
 
 
 def drift_return() -> dict[str, Any]:
-    state, paths, service, plan, _ = _prepare_return_plan()
+    state, paths, _, plan, _ = _prepare_return_plan()
+    # Persist this negative case in its own local database so the separate success
+    # and crash probes never clear or reuse a recorded conflict.
+    isolated_database = paths.state_database.with_name("git-return-drift.sqlite3")
+    with state.read_connection() as source, closing(sqlite3.connect(isolated_database)) as copy:
+        source.backup(copy)
+    drift_state = StateStore(isolated_database)
+    service = PlanService(drift_state)
     control = _git_refs(A_ROOT, A_URL, CONTROL_REPOSITORY)
     _git_set_return_ref(A_ROOT, A_URL)
     drifted = _git_refs(A_ROOT, A_URL, REPOSITORY)
     try:
-        result = _run_return_plan(state, paths, service, plan)
+        result = _run_return_plan(drift_state, paths, service, plan)
         after = _git_refs(A_ROOT, A_URL, REPOSITORY)
     finally:
         _git_set_return_ref(A_ROOT, A_URL, delete=True)
     restored = _git_refs(A_ROOT, A_URL, REPOSITORY)
+    conflict = next(step for step in result["operations"] if step["status"] == "conflict")
+    reopened = StateStore(isolated_database)
+    retry = _run_return_plan(reopened, paths, PlanService(reopened), plan)
+    incident = reopened.operation_evidence(conflict["operation_id"])["conflicts"][0]
+    persisted = (
+        incident["type"] == "git_target_drift"
+        and incident["evidence"]["observed_state"]
+        == {"ref": "refs/heads/offline-return", "object_id": drifted["refs/heads/offline-return"]}
+        and retry["status"] == "blocked"
+        and reopened.get_operation(conflict["operation_id"]).status == "conflict"
+        and _git_refs(A_ROOT, A_URL, REPOSITORY) == restored
+    )
     return {
         "status": result["status"],
+        "persisted_after_live_ref_restored": persisted,
         "reason": result.get("reason"),
         "no_push": after == drifted,
         "cleanup_restored": "refs/heads/offline-return" not in restored,

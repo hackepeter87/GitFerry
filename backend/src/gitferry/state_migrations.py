@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -819,5 +819,9 @@ CREATE TABLE git_import_observations (
 );
 CREATE INDEX git_import_observations_target
     ON git_import_observations(target_instance_key, target_repository_scope);
+""",
+    21: """
+CREATE INDEX operation_events_by_operation
+    ON operation_events(operation_id, event_id);
 """,
 }

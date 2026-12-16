@@ -12,6 +12,7 @@ from gitferry.gitea_comments import (
     verify_comment_facts,
 )
 from gitferry.operations import OperationExecutor
+from gitferry.plan_diagnostics import bounded_observation
 from gitferry.state_store import (
     IdentityBindingRecord,
     OperationBlocked,
@@ -142,6 +143,7 @@ def preflight_comment_operation(
         ):
             return
         raise OperationBlocked("comment parent has no confirmed target mapping") from None
+    current: dict[str, Any] | None = None
     try:
         if (
             parent.target_repository_scope != operation.target_repository_scope
@@ -176,11 +178,21 @@ def preflight_comment_operation(
         )
     except CommentTargetConflict as exc:
         if operation.status != "confirmed":
+            evidence: dict[str, Any] = {"expected_parent_origin": parent_origin}
+            if current is not None:
+                author = current.get("user")
+                if (
+                    isinstance(author, Mapping)
+                    and str(author.get("id")) == str(binding.target_account_id)
+                    and author.get("login") == binding.target_login
+                    and isinstance(current.get("body"), str)
+                ):
+                    evidence["observed_state"] = bounded_observation({"body": current["body"]})
             state.mark_operation_conflict(
                 operation_id,
                 conflict_type="comment_target_drift",
                 reason=str(exc),
-                evidence={"expected_parent_origin": parent_origin},
+                evidence=evidence,
             )
         raise OperationBlocked(
             "comment target differs from its expected parent or baseline"

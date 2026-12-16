@@ -105,6 +105,19 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
                 503, "state_unavailable", "Local state is unavailable"
             ) from None
 
+    @router.get("/{plan_id}/operations/{operation_id}/evidence")
+    def operation_evidence(plan_id: str, operation_id: str, request: Request) -> dict[str, Any]:
+        try:
+            return service(request).operation_review(plan_id, operation_id)
+        except PlanConflict:
+            raise AuthBoundaryError(
+                404, "operation_not_found", "Operation not found in this plan"
+            ) from None
+        except StateStoreError:
+            raise AuthBoundaryError(
+                503, "state_unavailable", "Local state is unavailable"
+            ) from None
+
     @router.post("/prepare", dependencies=write)
     async def prepare(request: Request) -> dict[str, Any]:
         try:

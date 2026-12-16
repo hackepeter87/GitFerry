@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 from enum import Enum
+from typing import Any
 
+from gitferry.state_codec import canonical_json
 from gitferry.state_store import OperationBlocked
 
 
@@ -28,3 +31,11 @@ class PreflightBlocked(OperationBlocked):
         super().__init__(check.value)
         self.check = check
         self.scope = scope
+
+
+def bounded_observation(values: dict[str, Any]) -> dict[str, Any]:
+    """Record selected comparison facts or a digest when the observation is large."""
+    encoded = canonical_json(values).encode()
+    if len(encoded) <= 16 * 1024:
+        return values
+    return {"selected_fields_sha256": hashlib.sha256(encoded).hexdigest(), "size": len(encoded)}

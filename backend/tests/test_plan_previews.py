@@ -196,6 +196,7 @@ def test_schema_11_upgrade_preserves_existing_plan_and_operation(tmp_path):
         c.execute("DROP TABLE identity_decision_events")
         c.execute("DROP TABLE identity_candidates")
         c.execute("DROP TABLE plan_previews")
+        c.execute("DROP INDEX operation_events_by_operation")
         c.execute("DELETE FROM schema_migrations WHERE version>=12")
         c.execute("PRAGMA user_version=11")
     migrated = StateStore(store.path)

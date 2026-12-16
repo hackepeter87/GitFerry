@@ -214,3 +214,42 @@ def test_inconsistent_stored_projection_is_rejected(tmp_path: Path, column: str)
             connection.execute("UPDATE plan_steps SET snapshot_json='{}'")
     with pytest.raises(PlanConflict):
         service.get(plan["plan_id"])
+
+
+def test_git_drift_blocks_same_ref_after_restart_but_leaves_other_refs_available(tmp_path):
+    store, evidence = _store(tmp_path)
+    origin = store.register_origin(OriginKey("target", "owner/repo", "repository", "99"))
+
+    def prepare(operation_id, ref):
+        store.prepare_operation(
+            operation_id=operation_id,
+            origin_id=origin.id,
+            target_instance_key="target",
+            target_repository_scope="owner/repo",
+            operation_type="push_git_ref",
+            mapping_version=1,
+            baseline_id=None,
+            intent={"ref": ref, "old_oid": "1" * 40, "new_oid": "2" * 40},
+        )
+
+    prepare("first", "refs/heads/primary")
+    store.mark_operation_conflict(
+        "first",
+        conflict_type="git_target_drift",
+        reason="selected Git ref changed",
+        evidence={"observed_state": {"ref": "refs/heads/primary", "object_id": "3" * 40}},
+    )
+    prepare("same-ref", "refs/heads/primary")
+    prepare("other-ref", "refs/heads/separate")
+    reopened = PlanService(StateStore(store.path))
+    expected = {"same-ref": "blocked", "other-ref": "preflighting"}
+    for operation, status in expected.items():
+        plan = _plan(
+            reopened,
+            evidence,
+            operation_ids=[operation],
+            dependencies={operation: []},
+            round_key=operation,
+        )
+        reopened.queue(plan["plan_id"], plan["digest"])
+        assert reopened.begin(plan["plan_id"])["status"] == status
