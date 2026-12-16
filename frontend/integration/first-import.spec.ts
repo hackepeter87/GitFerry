@@ -582,7 +582,7 @@ test("return-import keeps an ambiguous issue write and its dependent comment hal
   record({ blocked_without_bindings: true, outcome_unknown: true, blocked_parent: true, plan_id: prepared.plan_id });
 });
 
-test("return-recover verifies a native candidate after restart before resuming the plan", async ({ page }) => {
+test("return-recover verifies a native candidate after restart and confirms locally", async ({ page }) => {
   const localEvidence = process.env.GITFERRY_INTEGRATION_OPERATOR_EVIDENCE;
   if (!localEvidence) throw new Error("local A operator inspection is required");
   const candidate = JSON.parse(readFileSync(localEvidence, "utf8")) as {
@@ -608,8 +608,18 @@ test("return-recover verifies a native candidate after restart before resuming t
 
   await enter(page, id, candidate.decoy_id);
   await enter(page, issueIndex, String(candidate.decoy_index));
+  const rejected = page.waitForResponse((response) =>
+    response.request().method() === "POST" && response.url().endsWith(`/${candidate.operation_id}/reconciliation/preview`),
+  );
   await activate(page, checkTarget);
+  const decoyResponse = await rejected;
+  expect(decoyResponse.status()).toBe(409);
+  expect(await decoyResponse.json()).toMatchObject({ error: { code: "reconciliation_unverified" } });
   await expect(operation.getByRole("alert")).toBeVisible();
+  const afterDecoy = await (await page.request.get(`/api/v1/plans/${candidate.plan_id}`)).json();
+  expect(afterDecoy.operations.find((item: { operation_id: string }) =>
+    item.operation_id === candidate.operation_id,
+  )).toMatchObject({ status: "outcome_unknown", target_global_id: null });
   await expect(confirm).toHaveCount(0);
   await expect(operation.getByText("Reconciliation required — may already be written")).toBeVisible();
 
@@ -618,20 +628,39 @@ test("return-recover verifies a native candidate after restart before resuming t
   await activate(page, checkTarget);
   await expect(operation.getByRole("heading", { name: "Verified live target" })).toBeFocused();
   await expect(operation.getByText(candidate.native_author, { exact: true })).toBeVisible();
-  await expect(operation.locator("pre", { hasText: candidate.native_title })).toBeVisible();
+  await expect(operation.locator(".reconciliation pre", { hasText: candidate.native_title })).toBeVisible();
   await expect(operation.getByText("Reconciliation required — may already be written")).toBeVisible();
   await activate(page, confirm);
   await expect(operation.getByText("Confirmed", { exact: true })).toBeVisible();
 
+  await expect(plans.getByText("Waiting for parent — not sent").first()).toBeVisible();
+  record({
+    plan_id: candidate.plan_id, unknown_after_restart: true, wrong_candidate_rejected: true,
+    target_verified_before_confirmation: true, issue_confirmed: true,
+  });
+});
+
+test("return-resume executes dependent writes after the parent was confirmed locally", async ({ page }) => {
+  const localEvidence = process.env.GITFERRY_INTEGRATION_OPERATOR_EVIDENCE;
+  if (!localEvidence) throw new Error("local A operator inspection is required");
+  const candidate = JSON.parse(readFileSync(localEvidence, "utf8")) as {
+    plan_id: string; operation_id: string;
+  };
+  await login(page);
+  const localPlan = await (await page.request.get(`/api/v1/plans/${candidate.plan_id}`)).json();
+  const saved = localPlan.operations.find((item: { operation_id: string }) =>
+    item.operation_id === candidate.operation_id,
+  );
+  expect(saved).toMatchObject({ status: "confirmed" });
+  const plans = page.locator(".plans-panel");
+  await activate(page, plans.locator(".plan-row").filter({ hasText: localPlan.round_key }));
+  await expect(plans.getByText("Waiting for parent — not sent").first()).toBeVisible();
   await activate(page, plans.getByRole("button", { name: "Retry prerequisite preview" }));
   await expect(plans.locator(".preview-box dd").filter({ hasText: /^passed$/ })).toBeVisible({ timeout: 60_000 });
   await activate(page, plans.getByRole("button", { name: "Start reviewed plan" }));
   await expect(plans.locator(".plan-detail-heading")).toContainText("Confirmed", { timeout: 60_000 });
   await expect(plans.getByText("Waiting for parent — not sent")).toHaveCount(0);
-  record({
-    plan_id: candidate.plan_id, unknown_after_restart: true, wrong_candidate_rejected: true,
-    target_verified_before_confirmation: true, confirmed: true,
-  });
+  record({ plan_id: candidate.plan_id, confirmed: true });
 });
 
 test("return-restart reopens durable comparison and results on A without writing", async ({ page }) => {

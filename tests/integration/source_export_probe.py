@@ -412,11 +412,16 @@ def run_source_export_probe() -> dict[str, Any]:
     operator = _git_return_worker("gitferry-a", "observe-interrupted-joint-a")
     operator_path = WORK / "joint-return-local-operator.json"
     operator_path.write_text(json.dumps(operator))
+    writes_before_reconciliation = a_side_writes()
     _worker("start-browser")
     try:
         with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
             joint_recovery = _run_browser(
                 joint_archive, "return-recover", base_url, operator_evidence=operator_path
+            )
+            joint_recovery_read_only = a_side_writes() == writes_before_reconciliation
+            joint_resume = _run_browser(
+                joint_archive, "return-resume", base_url, operator_evidence=operator_path
             )
     finally:
         _worker("stop-browser")
@@ -461,6 +466,8 @@ def run_source_export_probe() -> dict[str, Any]:
                 "joint_export": joint_export,
                 "joint_browser": joint_browser,
                 "joint_recovery": joint_recovery,
+                "joint_recovery_read_only": joint_recovery_read_only,
+                "joint_resume": joint_resume,
                 "joint_fault_issue_posts": marked_issue_posts,
                 "joint_blocked_child_count": operator["blocked_child_count"],
                 "joint_restart": joint_restart,
@@ -781,16 +788,23 @@ def run_source_export_probe() -> dict[str, Any]:
         and joint_source["source_unreachable"]
         and joint_apply["target_unreachable"]
         and joint_browser["blocked_without_bindings"]
-        and joint_recovery["confirmed"]
+        and joint_resume["confirmed"]
         and joint_apply["plan_id"]
         == joint_browser["plan_id"]
         == joint_recovery["plan_id"]
+        == joint_resume["plan_id"]
         == joint_restart["plan_id"]
         and joint_restart["read_only"]
         and joint_no_remote_writes_after_restart
         and all(
             browser_evidence["secure_session"] and browser_evidence["keyboard_interactions"] > 0
-            for browser_evidence in (joint_export, joint_browser, joint_recovery, joint_restart)
+            for browser_evidence in (
+                joint_export,
+                joint_browser,
+                joint_recovery,
+                joint_resume,
+                joint_restart,
+            )
         )
     )
     assertions["git_joint_return_desktop_unknown_resolution"] = (
@@ -802,7 +816,9 @@ def run_source_export_probe() -> dict[str, Any]:
         and joint_recovery["unknown_after_restart"]
         and joint_recovery["wrong_candidate_rejected"]
         and joint_recovery["target_verified_before_confirmation"]
-        and joint_recovery["confirmed"]
+        and joint_recovery["issue_confirmed"]
+        and joint_recovery_read_only
+        and joint_resume["confirmed"]
     )
     assertions["git_joint_return_metadata_identity_and_parent"] = (
         joint_apply["existing_issue_preserved"]
@@ -947,7 +963,9 @@ def run_source_export_probe() -> dict[str, Any]:
             "unknown_after_restart": joint_recovery["unknown_after_restart"],
             "wrong_candidate_rejected": joint_recovery["wrong_candidate_rejected"],
             "verified_before_confirmation": joint_recovery["target_verified_before_confirmation"],
-            "plan_confirmed": joint_recovery["confirmed"],
+            "issue_confirmed": joint_recovery["issue_confirmed"],
+            "no_remote_writes_during_confirmation": joint_recovery_read_only,
+            "plan_confirmed": joint_resume["confirmed"],
             "read_only_after_restart": joint_no_remote_writes_after_restart,
         },
         "identity_recovery": identity_recovery,

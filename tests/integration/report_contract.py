@@ -782,6 +782,8 @@ def _desktop_return_recovery_evidence(report: dict[str, Any]) -> bool:
                 "unknown_after_restart",
                 "wrong_candidate_rejected",
                 "verified_before_confirmation",
+                "issue_confirmed",
+                "no_remote_writes_during_confirmation",
                 "plan_confirmed",
                 "read_only_after_restart",
             )

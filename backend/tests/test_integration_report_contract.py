@@ -297,6 +297,8 @@ def complete_probe_report() -> dict[str, object]:
                 "unknown_after_restart": True,
                 "wrong_candidate_rejected": True,
                 "verified_before_confirmation": True,
+                "issue_confirmed": True,
+                "no_remote_writes_during_confirmation": True,
                 "plan_confirmed": True,
                 "read_only_after_restart": True,
             },
