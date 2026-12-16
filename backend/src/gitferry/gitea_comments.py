@@ -80,6 +80,18 @@ class GiteaCommentClient:
         issue_url = comment.get("issue_url")
         return isinstance(issue_url, str) and issue_url.rstrip("/").endswith(f"/{issue_index}")
 
+    def verify_parent_issue(self, repository: str, issue_index: int, issue_global_id: str) -> None:
+        value = self._request("GET", f"/repos/{repository}/issues/{issue_index}")
+        if (
+            not isinstance(value, dict)
+            or value.get("pull_request") is not None
+            or type(value.get("number")) is not int
+            or value["number"] != issue_index
+            or type(value.get("id")) is not int
+            or str(value["id"]) != issue_global_id
+        ):
+            raise CommentTargetConflict("live parent issue differs from the immutable mapping")
+
     def verified_comment(
         self, repository: str, issue_index: int, comment_global_id: str
     ) -> dict[str, Any]:

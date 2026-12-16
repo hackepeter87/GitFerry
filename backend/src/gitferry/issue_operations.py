@@ -106,6 +106,8 @@ def verify_issue(
     issue_index: int | None = None,
     created_at: str | None = None,
 ) -> TargetConfirmation:
+    if value.get("pull_request") is not None:
+        raise OperationBlocked("target is a pull request, not a normal issue")
     user = value.get("user")
     if (
         not isinstance(user, Mapping)
@@ -264,6 +266,8 @@ def verify_unknown_issue_operation(
         ):
             raise OperationBlocked("selected issue contradicts the immutable target mapping")
         native_created_at = mapping.target_native_created_at
+        if not native_created_at:
+            raise OperationBlocked("mapped issue has no recorded native creation time")
     elif state.get_origin(operation.origin_id).key.object_type != "issue":
         raise OperationBlocked("issue operation has no verified issue origin")
     value = client.get_issue(operation.target_repository_scope, target_issue_index)

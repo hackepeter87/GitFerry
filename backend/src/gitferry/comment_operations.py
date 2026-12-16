@@ -24,6 +24,10 @@ from gitferry.state_store import (
 class CommentClient(Protocol):
     authenticated_login: str
 
+    def verify_parent_issue(
+        self, repository: str, issue_index: int, issue_global_id: str
+    ) -> None: ...
+
     def verified_comment(
         self, repository: str, issue_index: int, comment_global_id: str
     ) -> dict[str, Any]: ...
@@ -288,6 +292,11 @@ def verify_unknown_comment_operation(
         ):
             raise OperationBlocked("selected comment contradicts the immutable target mapping")
         expected_created_at = mapping.target_native_created_at
+        if not expected_created_at:
+            raise OperationBlocked("mapped comment has no recorded native creation time")
+    client.verify_parent_issue(
+        operation.target_repository_scope, parent.target_issue_index, parent.target_global_id
+    )
     comment = client.verified_comment(
         operation.target_repository_scope, parent.target_issue_index, target_comment_id
     )

@@ -28,6 +28,7 @@ from gitferry.comment_operations import resolve_unknown_comment_operation
 from gitferry.gitea_comments import CommentTargetConflict, GiteaCommentClient
 from gitferry.gitea_issues import GiteaIssueClient
 from gitferry.gitea_metadata import GiteaMetadataClient, MetadataTargetConflict
+from gitferry.gitea_provisioning import ProvisioningTargetConflict
 from gitferry.issue_operations import resolve_unknown_issue_operation
 from gitferry.metadata_operations import (
     METADATA_OPERATION_TYPES,
@@ -456,6 +457,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             StateStoreError,
             CommentTargetConflict,
             MetadataTargetConflict,
+            ProvisioningTargetConflict,
             httpx.HTTPError,
         ) as exc:
             print(json.dumps({"status": "failed", "error": str(exc)}, sort_keys=True))
