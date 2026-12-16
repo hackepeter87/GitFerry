@@ -344,7 +344,13 @@ def qualify_metadata_create_recovery() -> dict[str, Any]:
                 len(added) != 1
                 or len(current) != len(original) + 1
                 or len(accepted) != 1
-                or accepted[0] != {"method": "POST", "path": f"/api/v1{path}", "status": 201}
+                or accepted[0]
+                != {
+                    "method": "POST",
+                    "path": f"/api/v1{path}",
+                    "status": 201,
+                    **({"response_dropped": True} if fault == "lost" else {}),
+                }
             ):
                 raise ProbeFailure(f"{case}: expected exactly one accepted create and native ID")
             restarted = worker("resume", case)["plan"]

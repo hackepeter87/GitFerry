@@ -733,11 +733,23 @@ def _metadata_create_recovery_evidence(report: dict[str, Any]) -> bool:
         if not isinstance(evidence, dict):
             return False
         write = evidence.get("accepted_remote_write")
+        endpoints = {
+            "issue": "issues",
+            "label": "labels",
+            "release": "releases",
+            "attachment": "issues/1/assets",
+            "release_asset": "releases/[1-9][0-9]*/assets",
+        }
+        endpoint = endpoints[case.rsplit("-", 1)[0]]
+        path = write.get("path") if isinstance(write, dict) else None
         if (
             evidence.get("worker_exit") != (91 if case.endswith("-crash") else 0)
             or not isinstance(write, dict)
             or write.get("method") != "POST"
             or write.get("status") != 201
+            or not isinstance(path, str)
+            or not re.fullmatch(r"/api/v1/repos/application-plan-lab/selected/" + endpoint, path)
+            or write.get("response_dropped", False) is not case.endswith("-lost")
             or evidence.get("unknown_after_restart") is not True
             or evidence.get("new_round_blocked") is not True
             or evidence.get("wrong_native_id_rejected") is not True

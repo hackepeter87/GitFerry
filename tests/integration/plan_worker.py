@@ -155,6 +155,11 @@ def proxy(
                     b"http://target:3000/attachments/",
                     b"https://localhost:34443/attachments/",
                 )
+            drop_create_response = (
+                lost_create_path == self.path
+                and self.command == "POST"
+                and response.status_code == 201
+            )
             if self.command in ("POST", "PATCH", "PUT"):
                 with (ROOT / "remote-events.jsonl").open("a") as stream:
                     stream.write(
@@ -163,6 +168,7 @@ def proxy(
                                 "method": self.command,
                                 "path": self.path,
                                 "status": response.status_code,
+                                **({"response_dropped": True} if drop_create_response else {}),
                                 **(
                                     {"lfs_operation": json.loads(body).get("operation")}
                                     if self.path.endswith("/objects/batch")
@@ -190,11 +196,7 @@ def proxy(
                 self.connection.shutdown(socket.SHUT_RDWR)
                 self.connection.close()
                 return
-            if (
-                lost_create_path == self.path
-                and self.command == "POST"
-                and response.status_code == 201
-            ):
+            if drop_create_response:
                 self.connection.shutdown(socket.SHUT_RDWR)
                 self.connection.close()
                 return

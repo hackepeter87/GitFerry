@@ -390,7 +390,19 @@ def complete_probe_report() -> dict[str, object]:
                 "metadata_create_matrix": {
                     case: {
                         "worker_exit": 91 if case.endswith("-crash") else 0,
-                        "accepted_remote_write": {"method": "POST", "status": 201},
+                        "accepted_remote_write": {
+                            "method": "POST",
+                            "status": 201,
+                            "path": "/api/v1/repos/application-plan-lab/selected/"
+                            + {
+                                "issue": "issues",
+                                "label": "labels",
+                                "release": "releases",
+                                "attachment": "issues/1/assets",
+                                "release_asset": "releases/2/assets",
+                            }[case.rsplit("-", 1)[0]],
+                            **({"response_dropped": True} if case.endswith("-lost") else {}),
+                        },
                         "unknown_after_restart": True,
                         "new_round_blocked": True,
                         "wrong_native_id_rejected": True,
@@ -934,6 +946,17 @@ def test_application_plan_assertion_is_required(tmp_path: Path, assertion: str) 
     del report["application_plans"]["assertions"][assertion]
     results = prepare_results(tmp_path, report)
     assert not module.probe_contract_is_complete(results)
+
+
+@pytest.mark.parametrize("mutated_field", ["path", "response_dropped"])
+def test_create_recovery_requires_matching_endpoint_and_lost_response_marker(
+    tmp_path: Path, mutated_field: str
+) -> None:
+    module = report_contract()
+    report = complete_probe_report()
+    evidence = report["application_plans"]["interruptions"]["metadata_create_matrix"]["label-lost"]
+    del evidence["accepted_remote_write"][mutated_field]
+    assert not module.probe_contract_is_complete(prepare_results(tmp_path, report))
 
 
 @pytest.mark.parametrize(
