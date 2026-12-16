@@ -95,6 +95,7 @@ ASSERTIONS = frozenset(
         "git_return_replay_restart_no_duplicate",
         "git_return_control_and_network_isolation",
         "git_joint_return_v6_file_only",
+        "git_joint_return_desktop_unknown_resolution",
         "git_joint_return_metadata_identity_and_parent",
         "git_joint_return_git_ref_and_control",
         "git_joint_return_replay_no_duplicate",
@@ -207,7 +208,12 @@ def _git_return_worker(
 
 
 def _run_browser(
-    archive: Path, phase: str, base_url: str, *, evidence_name: str | None = None
+    archive: Path,
+    phase: str,
+    base_url: str,
+    *,
+    evidence_name: str | None = None,
+    operator_evidence: Path | None = None,
 ) -> dict[str, Any]:
     evidence_name = evidence_name or phase
     evidence = WORK / f"browser-{evidence_name}.json"
@@ -218,6 +224,7 @@ def _run_browser(
         "GITFERRY_INTEGRATION_APP_URL": base_url,
         "GITFERRY_INTEGRATION_BROWSER_OUTPUT": str(WORK / ("browser-" + evidence_name)),
         "GITFERRY_INTEGRATION_SOURCE_DOWNLOAD": str(archive),
+        "GITFERRY_INTEGRATION_OPERATOR_EVIDENCE": str(operator_evidence or ""),
     }
     with (WORK / f"browser-{evidence_name}.log").open("wb") as log:
         result = subprocess.run(  # noqa: S603
@@ -388,12 +395,44 @@ def run_source_export_probe() -> dict[str, Any]:
         raise ProbeFailure("return browser did not download the verified archive bytes")
     docker_copy(joint_archive, "gitferry-a:/state/source-export/joint-return-real.zip")
     prepared_a = _git_return_worker("gitferry-a", "prepare-joint-a")
-    _worker("start-browser")
+
+    def a_side_writes() -> list[dict[str, Any]]:
+        output = docker_service_exec(
+            "gitferry-a", ["cat", "/state/source-export/remote-events.jsonl"]
+        ).stdout
+        return [json.loads(line) for line in output.splitlines()]
+
+    before_issue_post = len(a_side_writes())
+    _worker("start-browser-return-fault")
     try:
         with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
             joint_browser = _run_browser(joint_archive, "return-import", base_url)
     finally:
         _worker("stop-browser")
+    operator = _git_return_worker("gitferry-a", "observe-interrupted-joint-a")
+    operator_path = WORK / "joint-return-local-operator.json"
+    operator_path.write_text(json.dumps(operator))
+    _worker("start-browser")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            joint_recovery = _run_browser(
+                joint_archive, "return-recover", base_url, operator_evidence=operator_path
+            )
+    finally:
+        _worker("stop-browser")
+    marked_issue_posts = [
+        event
+        for event in a_side_writes()[before_issue_post:]
+        if event["method"] == "POST" and event["path"] == f"/api/v1/repos/{REPOSITORY}/issues"
+    ]
+    joint_fault_writes = marked_issue_posts == [
+        {
+            "method": "POST",
+            "path": f"/api/v1/repos/{REPOSITORY}/issues",
+            "status": 201,
+            "response_dropped": True,
+        }
+    ]
     writes_before_restart = docker_service_exec(
         "gitferry-a", ["cat", "/state/source-export/remote-events.jsonl"]
     ).stdout
@@ -421,6 +460,9 @@ def run_source_export_probe() -> dict[str, Any]:
                 "joint_source": joint_source,
                 "joint_export": joint_export,
                 "joint_browser": joint_browser,
+                "joint_recovery": joint_recovery,
+                "joint_fault_issue_posts": marked_issue_posts,
+                "joint_blocked_child_count": operator["blocked_child_count"],
                 "joint_restart": joint_restart,
                 "joint_no_remote_writes_after_restart": joint_no_remote_writes_after_restart,
                 "joint_apply": joint_apply,
@@ -739,14 +781,28 @@ def run_source_export_probe() -> dict[str, Any]:
         and joint_source["source_unreachable"]
         and joint_apply["target_unreachable"]
         and joint_browser["blocked_without_bindings"]
-        and joint_browser["confirmed"]
-        and joint_apply["plan_id"] == joint_browser["plan_id"] == joint_restart["plan_id"]
+        and joint_recovery["confirmed"]
+        and joint_apply["plan_id"]
+        == joint_browser["plan_id"]
+        == joint_recovery["plan_id"]
+        == joint_restart["plan_id"]
         and joint_restart["read_only"]
         and joint_no_remote_writes_after_restart
         and all(
             browser_evidence["secure_session"] and browser_evidence["keyboard_interactions"] > 0
-            for browser_evidence in (joint_export, joint_browser, joint_restart)
+            for browser_evidence in (joint_export, joint_browser, joint_recovery, joint_restart)
         )
+    )
+    assertions["git_joint_return_desktop_unknown_resolution"] = (
+        joint_fault_writes
+        and joint_browser["outcome_unknown"]
+        and joint_browser["blocked_parent"]
+        and operator["blocked_child_count"] > 0
+        and operator["plan_id"] == joint_browser["plan_id"]
+        and joint_recovery["unknown_after_restart"]
+        and joint_recovery["wrong_candidate_rejected"]
+        and joint_recovery["target_verified_before_confirmation"]
+        and joint_recovery["confirmed"]
     )
     assertions["git_joint_return_metadata_identity_and_parent"] = (
         joint_apply["existing_issue_preserved"]
@@ -885,6 +941,15 @@ def run_source_export_probe() -> dict[str, Any]:
         "status": "passed",
         "native_payloads": target_package["native_payloads"],
         "source_browser": source_browser,
+        "desktop_return_recovery": {
+            "issue_post": marked_issue_posts[0],
+            "blocked_children": operator["blocked_child_count"],
+            "unknown_after_restart": joint_recovery["unknown_after_restart"],
+            "wrong_candidate_rejected": joint_recovery["wrong_candidate_rejected"],
+            "verified_before_confirmation": joint_recovery["target_verified_before_confirmation"],
+            "plan_confirmed": joint_recovery["confirmed"],
+            "read_only_after_restart": joint_no_remote_writes_after_restart,
+        },
         "identity_recovery": identity_recovery,
         "ad_identity_recovery": ad_identity,
         "assertions": assertions,

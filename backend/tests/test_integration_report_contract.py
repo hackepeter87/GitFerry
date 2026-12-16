@@ -286,6 +286,20 @@ def complete_probe_report() -> dict[str, object]:
             ],
         },
         "source_exports": {
+            "desktop_return_recovery": {
+                "issue_post": {
+                    "method": "POST",
+                    "path": "/api/v1/repos/source-export-lab/selected/issues",
+                    "status": 201,
+                    "response_dropped": True,
+                },
+                "blocked_children": 1,
+                "unknown_after_restart": True,
+                "wrong_candidate_rejected": True,
+                "verified_before_confirmation": True,
+                "plan_confirmed": True,
+                "read_only_after_restart": True,
+            },
             "status": "passed",
             "source_browser": {"inventory_request_version": 3, "inventory_reviewed": True},
             "native_payloads": {
@@ -381,6 +395,7 @@ def complete_probe_report() -> dict[str, object]:
                     "git_return_replay_restart_no_duplicate",
                     "git_return_control_and_network_isolation",
                     "git_joint_return_v6_file_only",
+                    "git_joint_return_desktop_unknown_resolution",
                     "git_joint_return_metadata_identity_and_parent",
                     "git_joint_return_git_ref_and_control",
                     "git_joint_return_replay_no_duplicate",
@@ -1026,6 +1041,7 @@ def test_create_recovery_requires_matching_endpoint_and_lost_response_marker(
         "git_return_replay_restart_no_duplicate",
         "git_return_control_and_network_isolation",
         "git_joint_return_v6_file_only",
+        "git_joint_return_desktop_unknown_resolution",
         "git_joint_return_metadata_identity_and_parent",
         "git_joint_return_git_ref_and_control",
         "git_joint_return_replay_no_duplicate",
@@ -1040,6 +1056,17 @@ def test_source_capture_assertion_is_required(tmp_path: Path, assertion: str) ->
     report = complete_probe_report()
     del report["source_exports"]["assertions"][assertion]
     assert not module.probe_contract_is_complete(prepare_results(tmp_path, report))
+
+
+@pytest.mark.parametrize(
+    "missing", ["issue_post", "unknown_after_restart", "wrong_candidate_rejected"]
+)
+def test_desktop_return_recovery_requires_fault_and_confirmation_evidence(
+    tmp_path: Path, missing: str
+) -> None:
+    report = complete_probe_report()
+    del report["source_exports"]["desktop_return_recovery"][missing]
+    assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
 
 
 @pytest.mark.parametrize("image_id", [None, "sha256:" + "b" * 64])

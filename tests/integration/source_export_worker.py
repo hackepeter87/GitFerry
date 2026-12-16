@@ -381,7 +381,7 @@ def replay() -> dict[str, Any]:
     }
 
 
-def serve_browser() -> None:
+def serve_browser(*, drop_return_issue_response: bool = False) -> None:
     os.environ.update(
         {
             "GITFERRY_RUNTIME_MANAGED": "1",
@@ -393,17 +393,24 @@ def serve_browser() -> None:
         }
     )
     plan_worker.ROOT, plan_worker.URL = ROOT, "http://source:3000"
-    with plan_worker.proxy(preserve_origin=True):
+    lost_create_path = (
+        "/api/v1/repos/source-export-lab/selected/issues" if drop_return_issue_response else None
+    )
+    with plan_worker.proxy(preserve_origin=True, lost_create_path=lost_create_path):
         serve(ROOT)
 
 
-def start_browser() -> dict[str, Any]:
+def start_browser(*, drop_return_issue_response: bool = False) -> dict[str, Any]:
+    mode = "serve-browser"
+    command = [sys.executable, __file__, mode]
+    if drop_return_issue_response:
+        command.append("--drop-return-issue-response")
     pid_path = ROOT / "browser-server.pid"
     if pid_path.exists():
         raise RuntimeError("source browser server already has a registered process")
     with (ROOT / "browser-server.log").open("ab") as log:
         process = subprocess.Popen(  # noqa: S603 -- fixed worker entrypoint
-            [sys.executable, __file__, "serve-browser"],
+            command,
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -449,12 +456,14 @@ def main() -> None:
         "prepare-browser": capture,
         "replay": replay,
         "start-browser": start_browser,
+        "start-browser-return-fault": lambda: start_browser(drop_return_issue_response=True),
         "stop-browser": stop_browser,
     }
     parser.add_argument("mode", choices=(*actions, "serve-browser"))
+    parser.add_argument("--drop-return-issue-response", action="store_true")
     args = parser.parse_args()
     if args.mode == "serve-browser":
-        serve_browser()
+        serve_browser(drop_return_issue_response=args.drop_return_issue_response)
         return
     try:
         print(json.dumps(actions[args.mode](), sort_keys=True))

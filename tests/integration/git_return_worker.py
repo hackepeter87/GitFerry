@@ -953,14 +953,14 @@ def _joint_transport(paths: RuntimePaths) -> PackageArtifact:
     return inspect_package(location)
 
 
-def _joint_plan(service: PlanService, digest: str) -> dict[str, Any]:
+def _joint_plan(service: PlanService, digest: str, *, status: str = "confirmed") -> dict[str, Any]:
     plans = [
         plan
         for plan in service.list()
         if plan["document"]["inventory"]["request"].get("package_digest") == digest
     ]
-    if len(plans) != 1 or plans[0]["status"] != "confirmed":
-        raise RuntimeError("joint return must have one confirmed application plan")
+    if len(plans) != 1 or plans[0]["status"] != status:
+        raise RuntimeError(f"joint return must have one {status} application plan")
     return plans[0]
 
 
@@ -1040,6 +1040,7 @@ def prepare_joint_target() -> dict[str, Any]:
         for item in before_comments
         if str(item["id"]) == existing_comment_mapping.target_global_id
     )
+    existing_issues = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues", params={"state": "all"})
     snapshot = {
         "control": before_control,
         "control_labels": before_control_labels,
@@ -1047,12 +1048,62 @@ def prepare_joint_target() -> dict[str, Any]:
         "releases": releases_before,
         "issue": before_issue,
         "comment": before_comment,
-        "issues": len(
-            _remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues", params={"state": "all"})
-        ),
+        "issues": len(existing_issues),
+        "issue_ids": [str(issue["id"]) for issue in existing_issues],
     }
     (A_ROOT / "joint-return-before.json").write_text(json.dumps(snapshot))
     return {"package_digest": artifact.digest_sha256}
+
+
+def observe_interrupted_joint_return() -> dict[str, Any]:
+    """Independently identify the new native A issue for explicit operator reconciliation."""
+    paths = _paths(A_ROOT)
+    state = StateStore(paths.state_database)
+    artifact = _joint_transport(paths)
+    plan = _joint_plan(PlanService(state), artifact.digest_sha256, status="blocked")
+    pending = [step for step in plan["operations"] if step["status"] == "outcome_unknown"]
+    if len(pending) != 1 or pending[0]["operation_type"] != "create_issue":
+        raise RuntimeError("interrupted desktop return has no single uncertain issue create")
+    operation = pending[0]
+    if operation["target_global_id"] is not None:
+        raise RuntimeError("interrupted issue unexpectedly has a confirmed native ID")
+    children = [
+        step
+        for step in plan["operations"]
+        if operation["operation_id"] in plan["document"]["dependencies"][step["operation_id"]]
+    ]
+    if not any(step["operation_type"] == "create_comment" for step in children) or not all(
+        step["status"] == "blocked_parent" and step["target_global_id"] is None for step in children
+    ):
+        raise RuntimeError("dependent writes did not stop at the uncertain parent")
+
+    snapshot = json.loads((A_ROOT / "joint-return-before.json").read_text())
+    issues = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues", params={"state": "all"})
+    added = [item for item in issues if str(item["id"]) not in snapshot["issue_ids"]]
+    if len(added) != 1 or len(issues) != snapshot["issues"] + 1:
+        raise RuntimeError("expected exactly one new native issue after the interrupted request")
+    candidate = added[0]
+    if (
+        candidate["title"] != operation["intent"]["values"]["title"]
+        or candidate["body"] != operation["intent"]["values"]["body"]
+        or candidate["user"]["login"] != "comment-author"
+    ):
+        raise RuntimeError("A's new native ID does not have the independently expected issue facts")
+    if _remote(A_URL, "GET", f"/repos/{REPOSITORY}/issues/{candidate['number']}/comments"):
+        raise RuntimeError("an unsent dependent comment unexpectedly exists in Gitea")
+    prior = snapshot["issue"]
+    return {
+        "plan_id": plan["plan_id"],
+        "operation_id": operation["operation_id"],
+        "native_id": str(candidate["id"]),
+        "issue_index": candidate["number"],
+        "native_author": candidate["user"]["login"],
+        "native_title": candidate["title"],
+        "native_body": candidate["body"],
+        "decoy_id": str(prior["id"]),
+        "decoy_index": prior["number"],
+        "blocked_child_count": len(children),
+    }
 
 
 def verify_joint_return() -> dict[str, Any]:
@@ -1396,6 +1447,7 @@ def main() -> None:
         "recover-a": recover_return,
         "prepare-joint-b": prepare_joint_return,
         "prepare-joint-a": prepare_joint_target,
+        "observe-interrupted-joint-a": observe_interrupted_joint_return,
         "verify-joint-a": verify_joint_return,
         "replay-joint-a": replay_joint_return,
     }

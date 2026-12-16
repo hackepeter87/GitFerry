@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page, type Locator } from "@playwright/test";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 
 import { inventoryPollAttempt } from "./inventory-poll";
 
@@ -510,7 +510,7 @@ test("return-export downloads the joint archive from the isolated B browser", as
   });
 });
 
-test("return-import uses local author decisions and executes the reviewed archive on A", async ({ page }) => {
+test("return-import keeps an ambiguous issue write and its dependent comment halted", async ({ page }) => {
   if (!archive) throw new Error("the B browser download is required");
   await login(page);
   await page.getByLabel("Package archive (.zip)").setInputFiles(archive);
@@ -573,11 +573,65 @@ test("return-import uses local author decisions and executes the reviewed archiv
   await activate(page, plans.getByRole("button", { name: "Request prerequisite preview" }));
   await expect(plans.locator(".preview-box dd").filter({ hasText: /^passed$/ })).toBeVisible({ timeout: 60_000 });
   await activate(page, plans.getByRole("button", { name: "Start reviewed plan" }));
-  await expect(plans.locator(".plan-detail-heading")).toContainText("Confirmed", { timeout: 60_000 });
-  await expect(plans.locator(".operation-list")).toContainText("create issue");
-  await expect(plans.locator(".operation-list")).toContainText("upload attachment");
+  await expect(plans.locator(".plan-detail-heading")).toContainText("Blocked", { timeout: 60_000 });
+  const uncertain = plans.locator(".operation-list > li").filter({ hasText: "create issue" });
+  await expect(uncertain.getByText("Reconciliation required — may already be written")).toBeVisible();
+  await expect(plans.getByText("Waiting for parent — not sent").first()).toBeVisible();
+  await expect(plans.getByRole("button", { name: "Start reviewed plan" })).toBeDisabled();
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
-  record({ blocked_without_bindings: true, confirmed: true, plan_id: prepared.plan_id });
+  record({ blocked_without_bindings: true, outcome_unknown: true, blocked_parent: true, plan_id: prepared.plan_id });
+});
+
+test("return-recover verifies a native candidate after restart before resuming the plan", async ({ page }) => {
+  const localEvidence = process.env.GITFERRY_INTEGRATION_OPERATOR_EVIDENCE;
+  if (!localEvidence) throw new Error("local A operator inspection is required");
+  const candidate = JSON.parse(readFileSync(localEvidence, "utf8")) as {
+    plan_id: string; operation_id: string; native_id: string; issue_index: number;
+    native_author: string; native_title: string; native_body: string; decoy_id: string; decoy_index: number;
+  };
+  await login(page);
+  const localPlan = await (await page.request.get(`/api/v1/plans/${candidate.plan_id}`)).json();
+  expect(localPlan.status).toBe("blocked");
+  const uncertain = localPlan.operations.find((item: { operation_id: string }) =>
+    item.operation_id === candidate.operation_id,
+  );
+  expect(uncertain).toMatchObject({ status: "outcome_unknown", target_global_id: null });
+  const plans = page.locator(".plans-panel");
+  await activate(page, plans.locator(".plan-row").filter({ hasText: localPlan.round_key }));
+  const operation = plans.locator(".operation-list > li").filter({ hasText: "create issue" });
+  await expect(operation.getByText("Reconciliation required — may already be written")).toBeVisible();
+  await activate(page, operation.getByText("Verify an existing target", { exact: true }));
+  const id = operation.getByLabel("Target global ID", { exact: true });
+  const issueIndex = operation.getByLabel("Repository issue number", { exact: true });
+  const checkTarget = operation.getByRole("button", { name: "Check target", exact: true });
+  const confirm = operation.getByRole("button", { name: "Confirm verified outcome", exact: true });
+
+  await enter(page, id, candidate.decoy_id);
+  await enter(page, issueIndex, String(candidate.decoy_index));
+  await activate(page, checkTarget);
+  await expect(operation.getByRole("alert")).toBeVisible();
+  await expect(confirm).toHaveCount(0);
+  await expect(operation.getByText("Reconciliation required — may already be written")).toBeVisible();
+
+  await enter(page, id, candidate.native_id);
+  await enter(page, issueIndex, String(candidate.issue_index));
+  await activate(page, checkTarget);
+  await expect(operation.getByRole("heading", { name: "Verified live target" })).toBeFocused();
+  await expect(operation.getByText(candidate.native_author, { exact: true })).toBeVisible();
+  await expect(operation.locator("pre", { hasText: candidate.native_title })).toBeVisible();
+  await expect(operation.getByText("Reconciliation required — may already be written")).toBeVisible();
+  await activate(page, confirm);
+  await expect(operation.getByText("Confirmed", { exact: true })).toBeVisible();
+
+  await activate(page, plans.getByRole("button", { name: "Retry prerequisite preview" }));
+  await expect(plans.locator(".preview-box dd").filter({ hasText: /^passed$/ })).toBeVisible({ timeout: 60_000 });
+  await activate(page, plans.getByRole("button", { name: "Start reviewed plan" }));
+  await expect(plans.locator(".plan-detail-heading")).toContainText("Confirmed", { timeout: 60_000 });
+  await expect(plans.getByText("Waiting for parent — not sent")).toHaveCount(0);
+  record({
+    plan_id: candidate.plan_id, unknown_after_restart: true, wrong_candidate_rejected: true,
+    target_verified_before_confirmation: true, confirmed: true,
+  });
 });
 
 test("return-restart reopens durable comparison and results on A without writing", async ({ page }) => {

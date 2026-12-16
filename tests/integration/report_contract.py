@@ -762,6 +762,33 @@ def _metadata_create_recovery_evidence(report: dict[str, Any]) -> bool:
     return True
 
 
+def _desktop_return_recovery_evidence(report: dict[str, Any]) -> bool:
+    evidence = _value(report, "source_exports.desktop_return_recovery")
+    if not isinstance(evidence, dict):
+        return False
+    return (
+        evidence.get("issue_post")
+        == {
+            "method": "POST",
+            "path": "/api/v1/repos/source-export-lab/selected/issues",
+            "status": 201,
+            "response_dropped": True,
+        }
+        and type(evidence.get("blocked_children")) is int
+        and evidence["blocked_children"] > 0
+        and all(
+            evidence.get(key) is True
+            for key in (
+                "unknown_after_restart",
+                "wrong_candidate_rejected",
+                "verified_before_confirmation",
+                "plan_confirmed",
+                "read_only_after_restart",
+            )
+        )
+    )
+
+
 def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[str, Any]]:
     """Map every requested regression to an executed assertion or focused unit test."""
 
@@ -1072,6 +1099,7 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                         "git_return_replay_restart_no_duplicate",
                         "git_return_control_and_network_isolation",
                         "git_joint_return_v6_file_only",
+                        "git_joint_return_desktop_unknown_resolution",
                         "git_joint_return_metadata_identity_and_parent",
                         "git_joint_return_git_ref_and_control",
                         "git_joint_return_replay_no_duplicate",
@@ -1082,6 +1110,7 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                     }
                 ),
             )
+            and _desktop_return_recovery_evidence(report)
             and bool(_value(report, "source_exports.image_id"))
             and _value(report, "source_exports.image_id") == _value(report, "oci_runtime.image_id"),
             "tests/integration/source_export_probe.py",
