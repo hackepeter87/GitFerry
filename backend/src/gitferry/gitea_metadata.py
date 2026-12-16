@@ -73,6 +73,10 @@ class GiteaMetadataClient(GiteaProvisioningClient):
             raise MetadataTargetConflict("Gitea issue-label response is malformed")
         return value
 
+    def get_issue(self, repository: str, issue_index: int) -> dict[str, Any]:
+        owner, name = _repository_segments(repository)
+        return self._object("GET", f"/repos/{owner}/{name}/issues/{int(issue_index)}")
+
     def list_issue_labels(self, repository: str, issue_index: int) -> list[dict[str, Any]]:
         owner, name = _repository_segments(repository)
         return self._list(f"/repos/{owner}/{name}/issues/{int(issue_index)}/labels")

@@ -43,6 +43,9 @@ class MetadataClient:
                 return dict(label)
         raise KeyError(label_id)
 
+    def get_issue(self, repository: str, issue_index: int) -> dict[str, Any]:
+        return {"id": {8: 51, 9: 52}[issue_index], "number": issue_index}
+
     def list_issue_labels(self, repository: str, issue_index: int) -> list[dict[str, Any]]:
         return list(self.issue_labels)
 
@@ -405,6 +408,55 @@ def test_existing_issue_label_assignment_preflight_accepts_planned_new_label(
         operation.operation_id,
         planned_label_scopes={label: "acme/repo"},
     )
+
+
+def test_assignment_detects_wrong_native_issue_and_confirms_same_membership_without_put(
+    tmp_path: Path,
+):
+    state, issue, label = configured(tmp_path)
+    state.add_object_mapping(label, "b", "acme/repo", "41")
+    state.create_transfer_round("label-return", "a", "b", "acme/repo")
+    facts = {"label_origin_ids": [label]}
+    state.create_baseline(
+        baseline_id="labels-original",
+        transfer_round_id="label-return",
+        origin_id=issue,
+        ruleset_name="gitea-issue-label-origins",
+        ruleset_version=1,
+        baseline=facts,
+        desired=facts,
+        observed=facts,
+        origin_created_at=None,
+        target_native_created_at=None,
+    )
+    operation = prepare_metadata_operation(
+        state,
+        origin_id=issue,
+        target_instance_key="b",
+        target_repository_scope="acme/repo",
+        operation_type="assign_issue_labels",
+        baseline_id="labels-original",
+        values=facts,
+    )
+
+    class ReplacedIssue(MetadataClient):
+        def get_issue(self, repository: str, issue_index: int) -> dict[str, Any]:
+            return {"id": 999, "number": issue_index}
+
+    replacement = ReplacedIssue()
+    replacement.issue_labels = [{"id": 41, "name": "renamed"}]
+    app = MetadataApplication(state, replacement, tmp_path, max_bytes=1024)  # type: ignore[arg-type]
+    with OperationExecutor(state, "wrong-replica") as executor:
+        with pytest.raises(OperationBlocked, match="live issue identity"):
+            app.apply(operation.operation_id, executor)
+    client = MetadataClient()
+    client.issue_labels = replacement.issue_labels
+    app = MetadataApplication(state, client, tmp_path, max_bytes=1024)  # type: ignore[arg-type]
+    with OperationExecutor(state, "verify-only") as executor:
+        result = app.apply(operation.operation_id, executor)
+
+    assert result.status == "confirmed"
+    assert client.label_puts == replacement.label_puts == 0
 
 
 def test_same_name_label_collision_is_blocked_without_mapping_or_post(tmp_path: Path) -> None:

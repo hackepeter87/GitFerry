@@ -169,6 +169,7 @@ def resolve_unknown_metadata_operation(
             or issue.target_global_id != target_global_id
         ):
             raise OperationBlocked("selected issue label target differs from the mapped issue")
+        _require_assignment_issue(client, scope, issue.target_issue_index, target_global_id)
         expected_ids = sorted(
             int(state.get_object_mapping(origin, operation.target_instance_key).target_global_id)
             for origin in intent["label_origin_ids"]
@@ -221,6 +222,14 @@ def resolve_unknown_metadata_operation(
         evidence=evidence,
         observed_state=observed_state,
     )
+
+
+def _require_assignment_issue(
+    client: GiteaMetadataClient, scope: str, index: int, native_id: str
+) -> None:
+    issue = client.get_issue(scope, index)
+    if str(issue.get("id")) != native_id or issue.get("number") != index:
+        raise OperationBlocked("live issue identity differs from the assignment target")
 
 
 def _label_assignment_observation(
@@ -583,6 +592,12 @@ class MetadataApplication:
                 if mapping.target_repository_scope != operation.target_repository_scope:
                     raise OperationBlocked("baseline label belongs to another repository")
                 expected_ids.append(int(mapping.target_global_id))
+            _require_assignment_issue(
+                self.client,
+                operation.target_repository_scope,
+                issue.target_issue_index,
+                issue.target_global_id,
+            )
             current = self.client.list_issue_labels(
                 operation.target_repository_scope, issue.target_issue_index
             )
@@ -684,9 +699,15 @@ class MetadataApplication:
                 ]
                 if issue.target_issue_index is None:
                     raise OperationBlocked("mapped issue has no repository index")
-                values = self.client.replace_issue_labels(
-                    scope, issue.target_issue_index, label_ids
-                )
+                if (
+                    operation.intent["label_origin_ids"]
+                    == operation.intent["expected"]["label_origin_ids"]
+                ):
+                    values = self.client.list_issue_labels(scope, issue.target_issue_index)
+                else:
+                    values = self.client.replace_issue_labels(
+                        scope, issue.target_issue_index, label_ids
+                    )
                 if sorted(str(item.get("id")) for item in values) != sorted(map(str, label_ids)):
                     raise OperationBlocked("target issue label assignment differs")
                 return TargetConfirmation(

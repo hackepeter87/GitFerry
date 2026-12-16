@@ -197,9 +197,11 @@ def _facts(
             admitted = _record_in_connection(
                 connection, metadata, local_instance_key=target, direction="received"
             )
+            from gitferry.label_assignment_return import admit_assignment_returns
             from gitferry.label_return import admit_return_labels
 
             labels = admit_return_labels(connection, artifact, forward)
+            admit_assignment_returns(connection, artifact, forward)
             facts["origin_ids"] = sorted(
                 set(facts["origin_ids"]) | set(admitted.origin_ids) | set(labels)
             )

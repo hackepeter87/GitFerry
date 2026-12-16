@@ -13,6 +13,7 @@ from typing import Any
 from gitferry.application_package import PackageArtifact, load_package_metadata
 from gitferry.comment_operations import resolve_author_binding
 from gitferry.git_return import compare_return_refs
+from gitferry.label_assignment_return import select_assignment_returns
 from gitferry.label_return import select_label_returns
 from gitferry.state_codec import canonical_json, origin_id
 from gitferry.state_store import OperationBlocked, StateStore
@@ -446,6 +447,7 @@ def _build_return_selection(
         )
         conflicts.extend(meta_conflicts)
         content, label_conflicts, label_blocks = select_label_returns(state, document, target)
+        content.extend(select_assignment_returns(state, document))
         conflicts.extend(label_conflicts)
         blocked_operations.extend(label_blocks)
     request = {
@@ -515,6 +517,9 @@ def _return_metadata_selection(
     }
     objects = list(manifest["objects"])
     selected_ids = {_origin(item["origin"]) for item in objects}
+    managed_labels = {
+        _origin(row["issue_origin"]) for row in document.get("return_label_assignments", [])
+    }
     planned_issue_ids: set[str] = set()
     rows: list[dict[str, Any]] = []
     conflicts: list[dict[str, str]] = []
@@ -567,6 +572,8 @@ def _return_metadata_selection(
                 conflict(identifier, "return metadata has no confirmed B import state")
                 continue
             changed = {key for key, value in current.items() if imported.get(key) != value}
+            if identifier in managed_labels:
+                changed.discard("labels")
             if not changed:
                 continue
             if kind == "issue" and "labels" in changed:
@@ -582,8 +589,10 @@ def _return_metadata_selection(
                 conflict(identifier, "A-origin metadata has no immutable forward baseline")
                 continue
             if kind == "issue" and current.get("labels"):
-                conflict(identifier, "B-born issue labels require explicit label assignments")
-                continue
+                if identifier not in managed_labels:
+                    conflict(identifier, "B-born issue labels require explicit label assignments")
+                    continue
+                current = {**current, "labels": []}
             try:
                 mapping = state.get_object_mapping(identifier, target)
             except KeyError:

@@ -197,6 +197,25 @@ def _validate_v6(document: dict[str, Any]) -> None:
             if value is not None and label_values(value) != value:
                 raise PackageError("return label fields are not normalized")
 
+    assignments: set[tuple[str, str, str]] = set()
+    for assignment in document.get("return_label_assignments", []):
+        issue = assignment["issue_origin"]
+        key = _issue_key(issue)
+        if issue["repository"] not in scopes or key in assignments:
+            raise PackageError(
+                "return label assignment is duplicated or outside the selected repositories"
+            )
+        assignments.add(key)
+        comparison = assignment["comparison"]
+        original, imported = comparison["original_baseline"], comparison["confirmed_import"]
+        if (original is None) != (imported is None):
+            raise PackageError("return label assignment needs both forward observations")
+        for labels in (original, imported, comparison["current"]):
+            if labels is not None and any(
+                label["repository"] != issue["repository"] for label in labels
+            ):
+                raise PackageError("return label assignment crosses repository boundaries")
+
     realm_keys = [realm["realm_key"] for realm in document["realms"]]
     if len(realm_keys) != len(set(realm_keys)):
         raise PackageError("duplicate package realm")
@@ -385,6 +404,16 @@ def _contents(directory: Path, document: dict[str, Any]) -> dict[str, tuple[int,
                             replica["parent_issue_index"],
                         ) not in parent_locations:
                             raise PackageError("comment replica disagrees with its parent issue")
+            for assignment in document.get("return_label_assignments", []):
+                issue_item = issues_by_origin.get(_issue_key(assignment["issue_origin"]))
+                if issue_item is None:
+                    raise PackageError("return label assignment is missing its selected issue")
+                if (issue_item["comparison"]["original_baseline"] is None) != (
+                    assignment["comparison"]["original_baseline"] is None
+                ):
+                    raise PackageError(
+                        "return label assignment changes its issue's forward identity"
+                    )
             authors = {
                 _issue_key(item["origin"]): item["author"] for item in reference["issue_authors"]
             }

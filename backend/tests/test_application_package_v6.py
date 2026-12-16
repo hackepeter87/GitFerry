@@ -212,3 +212,48 @@ def test_v6_rejects_embedded_payloads_until_supported(tmp_path: Path) -> None:
 
     with pytest.raises(PackageError, match="payloads are not supported"):
         write_v6(tmp_path, manifest=embedded)
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ("valid", None),
+        ("cross-repository", "crosses repository"),
+        ("missing-issue", "missing its selected issue"),
+        ("invented-baseline", "changes its issue's forward identity"),
+    ],
+)
+def test_v6_label_assignment_uses_selected_scoped_origins(
+    tmp_path: Path, change: str, error: str | None
+) -> None:
+    embedded = return_manifest()
+    issue = next(
+        item["origin"] for item in embedded["objects"] if item["origin"]["object_type"] == "issue"
+    )
+    origin = {key: issue[key] for key in ("instance_key", "repository", "object_type", "global_id")}
+    label = {**origin, "object_type": "label", "global_id": "71"}
+    comparison = {
+        "ruleset": "gitea-issue-label-origins",
+        "ruleset_version": 1,
+        "original_baseline": None,
+        "confirmed_import": None,
+        "current": [label],
+    }
+    package = return_package()
+    package["return_label_assignments"] = [{"issue_origin": origin, "comparison": comparison}]
+    if change == "cross-repository":
+        label["repository"] = "other/repo"
+    elif change == "missing-issue":
+        origin["global_id"] = "999"
+    elif change == "invented-baseline":
+        comparison["original_baseline"] = []
+        comparison["confirmed_import"] = []
+    if error is not None:
+        with pytest.raises(PackageError, match=error):
+            write_v6(tmp_path, manifest=embedded, package=package)
+    else:
+        write_v6(tmp_path, manifest=embedded, package=package)
+        assert (
+            inspect_package(tmp_path).document["return_label_assignments"]
+            == (package["return_label_assignments"])
+        )

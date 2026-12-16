@@ -39,14 +39,20 @@ def _forward_labels(forward: PackageArtifact) -> dict[str, dict[str, Any]]:
     }
 
 
-def _confirmed_label_values(
-    state: StateStore, forward: PackageArtifact, sender: str, scope: str, identifier: str
-) -> tuple[str, dict[str, str]]:
-    # Match the immutable operation to the admitted forward bytes, not a live B read or
-    # a confirmation from an unrelated plan. Replayed plans may share the same operation.
+def confirmed_forward_operation(
+    state: StateStore,
+    forward: PackageArtifact,
+    sender: str,
+    scope: str,
+    identifier: str,
+    operation_type: str,
+) -> sqlite3.Row:
+    # Replayed plans can share an operation, but a different package's
+    # confirmation cannot establish the import state for these bytes.
     with state.read_connection() as connection:
-        rows = connection.execute(
+        rows: list[sqlite3.Row] = connection.execute(
             "SELECT DISTINCT operation.operation_id, operation.target_global_id, "
+            "operation.target_issue_index, "
             "operation.intent_json, operation.intent_hash, event.from_status, event.reason, "
             "event.evidence_json FROM transfer_plans AS plan "
             "JOIN plan_steps AS step USING (plan_id) "
@@ -56,13 +62,19 @@ def _confirmed_label_values(
             "AND json_extract(plan.document_json, '$.inventory.request.mode')='first-import' "
             "AND json_extract(plan.document_json, '$.inventory.request.package_digest')=? "
             "AND operation.target_instance_key=? AND operation.target_repository_scope=? "
-            "AND operation.origin_id=? AND operation.operation_type='create_label' "
+            "AND operation.origin_id=? AND operation.operation_type=? "
             "AND operation.status='confirmed' AND event.to_status='confirmed'",
-            (sender, forward.digest_sha256, sender, scope, identifier),
+            (sender, forward.digest_sha256, sender, scope, identifier, operation_type),
         ).fetchall()
     if len(rows) != 1 or rows[0]["evidence_json"] is None:
-        raise PackageError("label return has no verified forward import observation")
-    row = rows[0]
+        raise PackageError("metadata return has no verified forward import observation")
+    return rows[0]
+
+
+def _confirmed_label_values(
+    state: StateStore, forward: PackageArtifact, sender: str, scope: str, identifier: str
+) -> tuple[str, dict[str, str]]:
+    row = confirmed_forward_operation(state, forward, sender, scope, identifier, "create_label")
     event = json.loads(row["evidence_json"])
     evidence = event.get("observed_state")
     if (

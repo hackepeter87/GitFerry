@@ -531,6 +531,17 @@ def prepare_transfer_plan(
                     and other.target_repository_scope == operation.target_repository_scope
                 )
     label_moves = label_name_dependencies(list(operations.values()))
+    issue_updates = {
+        operation.origin_id: operation
+        for operation in operations.values()
+        if operation.operation_type == "update_issue"
+    }
+    issue_label_reads: dict[tuple[str, str], list[str]] = {}
+    for operation in issue_updates.values():
+        for name in operation.intent["expected"]["labels"]:
+            issue_label_reads.setdefault((operation.target_repository_scope, name), []).append(
+                operation.operation_id
+            )
     for operation in operations.values():
         parents = dependencies.setdefault(operation.operation_id, [])
         if operation.operation_id in label_moves:
@@ -558,7 +569,16 @@ def prepare_transfer_plan(
             parent_repository = repositories.get(operation.target_repository_scope)
             if parent_repository:
                 parents.append(parent_repository)
+        if operation.operation_type == "update_label":
+            old_name = operation.intent["expected"]["name"]
+            if old_name != operation.intent["values"]["name"]:
+                parents.extend(
+                    issue_label_reads.get((operation.target_repository_scope, old_name), [])
+                )
         if operation.operation_type == "assign_issue_labels":
+            updated_issue = issue_updates.get(operation.origin_id)
+            if updated_issue:
+                parents.append(updated_issue.operation_id)
             issue_creator = creators.get(operation.origin_id)
             if issue_creator:
                 if (

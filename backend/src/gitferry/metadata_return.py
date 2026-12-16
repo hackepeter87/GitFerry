@@ -19,6 +19,7 @@ def build_metadata_return(
     captured: dict[str, Any],
     *,
     include_parent_facts: bool = False,
+    include_origins: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Keep A's baseline, verified B import and current B capture separate."""
     manifest_id = forward.document["manifest_id"]
@@ -123,7 +124,7 @@ def build_metadata_return(
                 "current": comparison["current"],
             }
         facts[identifier] = {**item, "comparison": comparison, "replicas": replicas}
-        if comparison["current"] != comparison["confirmed_import"]:
+        if identifier in include_origins or comparison["current"] != comparison["confirmed_import"]:
             selected_ids.add(identifier)
             if include_parent_facts and parent_id is not None:
                 # The receiver needs the sender's issue index even when only

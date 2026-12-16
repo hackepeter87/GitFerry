@@ -27,6 +27,7 @@ from gitferry.content_inventory import InventoryDocument, InventoryError, export
 from gitferry.gitea_bundles import GiteaBundleError, GiteaBundlePusher
 from gitferry.gitea_provisioning import ProvisioningTargetConflict, _repository_segments
 from gitferry.inventory_jobs import InventoryJobs
+from gitferry.label_assignment_return import build_assignment_returns, issue_origin_id
 from gitferry.label_return import build_label_return, forward_selects_labels
 from gitferry.metadata_return import build_metadata_return
 from gitferry.operations import OperationExecutor
@@ -798,8 +799,17 @@ class SourceExports:
             if captured is None:
                 raise SourceExportConflict("selected metadata capture is unavailable")
             try:
+                returned_assignments = build_assignment_returns(
+                    self.state, forward, forward_metadata, carrier, captured
+                )
                 returned = build_metadata_return(
-                    self.state, forward_metadata, captured, include_parent_facts=True
+                    self.state,
+                    forward_metadata,
+                    captured,
+                    include_parent_facts=True,
+                    include_origins=frozenset(
+                        issue_origin_id(row["issue_origin"]) for row in returned_assignments
+                    ),
                 )
                 returned_labels = build_label_return(self.state, forward, carrier)
             except (KeyError, ManifestConflict, PackageError, ValueError) as exc:
@@ -851,10 +861,12 @@ class SourceExports:
             )
             if returned_labels:
                 package["return_labels"] = returned_labels
+            if returned_assignments:
+                package["return_label_assignments"] = returned_assignments
             package["limitations"].append(
-                "Joint return captures issues, normal comments and selected label definitions; "
-                "historical native times, label assignments, attachments, releases and assets "
-                "are outside this package."
+                "Joint return covers issues, normal comments and selected repository labels and "
+                "assignments. Original creation times remain separate from native target times. "
+                "Attachments, releases and release assets are outside this package."
             )
         return write_package(directory, package)
 
