@@ -889,9 +889,18 @@ def browser_result() -> dict[str, Any]:
             ).stdout.splitlines()
             if line.split(maxsplit=1)[1].startswith("refs/")
         }
-        if heads != {"refs/heads/main": branch["commit"]["id"]}:
+        actual_refs = {
+            entry["ref"]: entry["object"]["sha"]
+            for entry in remote("GET", f"/repos/{selected['repository']}/git/refs")
+            if entry["ref"].startswith(("refs/heads/", "refs/tags/"))
+        }
+        if actual_refs != heads or actual_refs.get("refs/heads/main") != branch["commit"]["id"]:
             raise RuntimeError("selected repository refs differ from the received bundle")
-        transferred[selected["repository"]] = {"target_id": str(target["id"]), "refs": heads}
+        transferred[selected["repository"]] = {
+            "target_id": str(target["id"]),
+            "refs": actual_refs,
+            "bundle_refs": heads,
+        }
     try:
         remote("GET", "/repos/source-export-lab/not-selected")
     except httpx.HTTPStatusError as error:
@@ -905,7 +914,7 @@ def browser_result() -> dict[str, Any]:
         (ROOT / "secrets" / "gitferry-admin").read_text().strip(),
         service.artifact(PACKAGE_REF).document,
     )
-    bundle_refs = transferred["source-export-lab/selected"]["refs"]
+    bundle_refs = transferred["source-export-lab/selected"]["bundle_refs"]
     events = (ROOT / "remote-events.jsonl").read_text(encoding="utf-8").splitlines()
     with service.state.read_connection() as connection:
         source_exports_rows = connection.execute("SELECT count(*) FROM source_exports").fetchone()[
@@ -941,7 +950,7 @@ def browser_result() -> dict[str, Any]:
         "issue_html_url": issue["html_url"],
         "git_ref": refs_remote["commit"]["id"],
         "bundle_refs": bundle_refs,
-        "target_refs": {"refs/heads/main": refs_remote["commit"]["id"]},
+        "target_refs": transferred["source-export-lab/selected"]["refs"],
         "git_visibility": git_visibility,
         "post_count": len(events),
         "objects": _counts(service),
