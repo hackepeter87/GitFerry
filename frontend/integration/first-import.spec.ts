@@ -549,6 +549,7 @@ test("return-import uses local author decisions and executes the reviewed archiv
   await activate(page, review);
   await expect(panel.getByRole("heading", { name: "Plan review", exact: true })).toBeVisible();
   await expect(prepare).toBeDisabled();
+  await expect(panel.getByText("Missing bindings", { exact: true }).locator("..")).not.toHaveText("Missing bindingsNone");
 
   for (const [login, actor] of [["ldap-reader", "issue-author"], ["ldap-writer", "comment-author"]]) {
     const identity = panel.locator(".identity-row").filter({ has: page.getByText(login, { exact: true }) });

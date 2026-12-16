@@ -394,12 +394,19 @@ def run_source_export_probe() -> dict[str, Any]:
             joint_browser = _run_browser(joint_archive, "return-import", base_url)
     finally:
         _worker("stop-browser")
+    writes_before_restart = docker_service_exec(
+        "gitferry-a", ["cat", "/state/source-export/remote-events.jsonl"]
+    ).stdout
     _worker("start-browser")
     try:
         with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
             joint_restart = _run_browser(joint_archive, "return-restart", base_url)
     finally:
         _worker("stop-browser")
+    writes_after_restart = docker_service_exec(
+        "gitferry-a", ["cat", "/state/source-export/remote-events.jsonl"]
+    ).stdout
+    joint_no_remote_writes_after_restart = writes_before_restart == writes_after_restart
     joint_apply = _git_return_worker("gitferry-a", "verify-joint-a")
     joint_replay = _git_return_worker("gitferry-a", "replay-joint-a")
     (WORK / "git-return-evidence.json").write_text(
@@ -415,6 +422,7 @@ def run_source_export_probe() -> dict[str, Any]:
                 "joint_export": joint_export,
                 "joint_browser": joint_browser,
                 "joint_restart": joint_restart,
+                "joint_no_remote_writes_after_restart": joint_no_remote_writes_after_restart,
                 "joint_apply": joint_apply,
                 "joint_replay": joint_replay,
             },
@@ -734,6 +742,7 @@ def run_source_export_probe() -> dict[str, Any]:
         and joint_browser["confirmed"]
         and joint_apply["plan_id"] == joint_browser["plan_id"] == joint_restart["plan_id"]
         and joint_restart["read_only"]
+        and joint_no_remote_writes_after_restart
         and all(
             browser_evidence["secure_session"] and browser_evidence["keyboard_interactions"] > 0
             for browser_evidence in (joint_export, joint_browser, joint_restart)
@@ -746,6 +755,8 @@ def run_source_export_probe() -> dict[str, Any]:
         and joint_apply["existing_comment_preserved"]
         and joint_apply["new_issue_child_verified"]
         and joint_apply["new_issue_id"] == joint_source["new_issue_id"]
+        and joint_apply["new_issue_title"] == joint_source["new_issue_title"]
+        and joint_apply["new_issue_body"] == joint_source["new_issue_body"]
         and joint_apply["new_child_id"] == joint_source["new_child_id"]
         and joint_apply["new_issue_origin_created_at"]
         == joint_source["new_issue_origin_created_at"]

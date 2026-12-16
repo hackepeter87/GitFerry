@@ -222,8 +222,8 @@ function formatSize(size: number | null): string {
     <p class="supporting">Current selection: {{ selectedCount }} repositories. Source profile revision {{ sourceProfile?.revision ?? "—" }} is captured in the immutable request.</p>
     <fieldset class="export-mode">
       <legend>Transfer direction</legend>
-      <label><input v-model="mode" type="radio" value="first-import" :disabled="saving"> Create a first-import package</label>
-      <label><input v-model="mode" type="radio" value="return" :disabled="saving"> Return selected Git changes from an admitted package</label>
+      <label><input v-model="mode" type="radio" name="transfer-direction" value="first-import" :disabled="saving"> Create a first-import package</label>
+      <label><input v-model="mode" type="radio" name="transfer-direction" value="return" :disabled="saving"> Return selected Git changes from an admitted package</label>
     </fieldset>
     <label for="export-recipient">Recipient registration</label>
     <select id="export-recipient" v-model="recipientKey" :disabled="loading || saving || !availableRecipients.length">
