@@ -364,6 +364,21 @@ class PlanService:
         with self.store.read_connection() as c:
             return self._read(c, plan_id)
 
+    def reconciliation_plan(
+        self, connection: sqlite3.Connection, plan_id: str, digest: str, operation_id: str
+    ) -> dict[str, Any]:
+        row = self._get_row(connection, plan_id)
+        if row["digest"] != digest or row["status"] not in ("blocked", "failed", "cancelled"):
+            raise PlanConflict("plan has changed or is still running")
+        self._validate(connection, row)
+        plan = self._read(connection, plan_id)
+        if not any(
+            step["operation_id"] == operation_id and step["status"] == "outcome_unknown"
+            for step in plan["operations"]
+        ):
+            raise PlanConflict("operation is not awaiting reconciliation in this plan")
+        return plan
+
     def list(self) -> list[dict[str, Any]]:
         with self.store.read_connection() as c:
             return [

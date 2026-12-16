@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Depends, Request
+from starlette.concurrency import run_in_threadpool
 
 from gitferry.auth_api import (
     AuthBoundaryError,
@@ -13,8 +16,19 @@ from gitferry.auth_api import (
     admin_csrf_dependency,
     require_authenticated,
 )
+from gitferry.connection_probe import ConnectionUnavailable
+from gitferry.connection_profiles import ProfileConflict
+from gitferry.gitea_bundles import GiteaBundleError
+from gitferry.gitea_comments import CommentTargetConflict
+from gitferry.gitea_metadata import MetadataTargetConflict
 from gitferry.gitea_provisioning import ProvisioningTargetConflict
+from gitferry.operations import ExecutorBusy
 from gitferry.plan_application import prepare_transfer_plan
+from gitferry.plan_reconciliation import (
+    ISSUE_WRITES,
+    RECONCILABLE_TYPES,
+    reconcile_plan_operation,
+)
 from gitferry.profile_api import MAX_CONFIGURATION_BYTES, parse_configuration
 from gitferry.state_store import OperationBlocked, StateStoreError
 from gitferry.transfer_plans import PlanConflict, PlanService
@@ -37,6 +51,19 @@ async def _json_body(request: Request) -> dict[str, Any]:
             raise AuthBoundaryError(413, "request_too_large", "Plan request is too large")
         body.extend(chunk)
     return parse_configuration(bytes(body))
+
+
+def _reconciliation_actions(plan: dict[str, Any]) -> dict[str, Any]:
+    for operation in plan["operations"]:
+        kind = operation["operation_type"]
+        operation["reconciliation"] = (
+            {"requires_issue_index": kind in ISSUE_WRITES}
+            if plan["status"] in ("blocked", "failed", "cancelled")
+            and operation["status"] == "outcome_unknown"
+            and kind in RECONCILABLE_TYPES
+            else None
+        )
+    return plan
 
 
 def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
@@ -70,7 +97,7 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
     @router.get("/{plan_id}")
     def get_plan(plan_id: str, request: Request) -> dict[str, Any]:
         try:
-            return service(request).get(plan_id)
+            return _reconciliation_actions(service(request).get(plan_id))
         except PlanConflict:
             raise AuthBoundaryError(404, "plan_not_found", "Transfer plan not found") from None
         except StateStoreError:
@@ -139,6 +166,77 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
         except StateStoreError:
             raise AuthBoundaryError(
                 503, "state_unavailable", "Local state is unavailable"
+            ) from None
+
+    @router.post(
+        "/{plan_id}/operations/{operation_id}/reconciliation/{action}",
+        dependencies=write,
+    )
+    async def reconcile(
+        plan_id: str, operation_id: str, action: str, request: Request
+    ) -> dict[str, Any]:
+        if action not in ("preview", "confirm"):
+            raise AuthBoundaryError(404, "unknown_action", "Unknown reconciliation action")
+        value = await _json_body(request)
+        needed = {"digest", "target_global_id"}
+        if action == "confirm":
+            needed.add("proof_digest")
+        issue_index = value.get("target_issue_index")
+        if (
+            set(value) - needed - {"target_issue_index"}
+            or needed - set(value)
+            or not isinstance(value["digest"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", value["digest"])
+            or not isinstance(value["target_global_id"], str)
+            or not re.fullmatch(r"[1-9][0-9]{0,18}", value["target_global_id"])
+            or (
+                "target_issue_index" in value
+                and (type(issue_index) is not int or not 1 <= issue_index <= 2**53 - 1)
+            )
+            or (
+                action == "confirm"
+                and (
+                    not isinstance(value["proof_digest"], str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", value["proof_digest"])
+                )
+            )
+        ):
+            raise AuthBoundaryError(422, "invalid_candidate", "Enter valid native object IDs")
+        try:
+            runtime = getattr(request.app.state, "runtime", None)
+            result = await run_in_threadpool(
+                reconcile_plan_operation,
+                service(request),
+                plan_id,
+                operation_id,
+                value["digest"],
+                value["target_global_id"],
+                issue_index,
+                actor_id=require_authenticated(request, settings).account_id,
+                expected_proof=value.get("proof_digest"),
+                paths=runtime.paths if runtime is not None else None,
+            )
+            return _reconciliation_actions(result) if action == "confirm" else result
+        except (
+            PlanConflict,
+            StateStoreError,
+            CommentTargetConflict,
+            GiteaBundleError,
+            MetadataTargetConflict,
+            ProvisioningTargetConflict,
+            ConnectionUnavailable,
+            ProfileConflict,
+            ExecutorBusy,
+            httpx.HTTPError,
+            KeyError,
+            ValueError,
+            OSError,
+        ):
+            raise AuthBoundaryError(
+                409,
+                "reconciliation_unverified",
+                "The target could not be verified against this plan. Refresh and check the IDs, "
+                "connection approval and target state before reviewing again.",
             ) from None
 
     @router.post("/{plan_id}/cancel", dependencies=write)

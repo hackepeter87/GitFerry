@@ -148,3 +148,69 @@ def test_managed_worker_survives_http_client_disconnect(tmp_path: Path, monkeypa
         assert calls == ["write"]
         assert server.get("/readyz").status_code == 200
     assert not app.state.plan_worker.thread.is_alive()
+
+
+def test_reconciliation_previews_then_rechecks_and_commits_only_current_proof(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from gitferry import plan_reconciliation
+    from gitferry.plan_application import prepare_transfer_plan
+    from gitferry.state_store import TargetConfirmation
+
+    state, selection = configured_plan(tmp_path)
+    plan = prepare_transfer_plan(state, selection)
+    issue = plan["operations"][0]
+    operation_id = issue["operation_id"]
+    with state.transaction() as connection:
+        connection.execute("UPDATE transfer_plans SET status='blocked'")
+        connection.execute(
+            "UPDATE operations SET status='outcome_unknown' WHERE operation_id=?", (operation_id,)
+        )
+
+    timestamp = "2026-01-02T00:00:00Z"
+    checks = []
+
+    def live_proof(store, reviewed, operation, native_id, issue_index, _references, _paths):
+        assert store is state
+        assert reviewed["digest"] == plan["digest"]
+        assert operation.operation_id == operation_id
+        assert (native_id, issue_index) == ("123", 8)
+        checks.append((native_id, issue_index))
+        return TargetConfirmation(native_id, issue_index, timestamp), "issue-author"
+
+    monkeypatch.setattr(plan_reconciliation, "_live_proof", live_proof)
+    client, csrf = _client(state)
+    root = f"/api/v1/plans/{plan['plan_id']}"
+    url = f"{root}/operations/{operation_id}/reconciliation"
+    candidate = {"digest": plan["digest"], "target_global_id": "123", "target_issue_index": 8}
+    headers = {"x-gitferry-csrf": csrf}
+    with client:
+        operations = client.get(root).json()["operations"]
+        assert operations[0]["reconciliation"] == {"requires_issue_index": True}
+        assert operations[1]["reconciliation"] is None
+        assert client.post(f"{url}/preview", json=candidate).status_code == 403
+        assert client.post(f"{url}/confirm", json=candidate, headers=headers).status_code == 422
+        assert not checks
+        response = client.post(f"{url}/preview", json=candidate, headers=headers)
+        assert response.status_code == 200
+        proof = response.json()
+        assert proof["facts"]["title"] == "Example" and proof["author_login"] == "issue-author"
+        assert state.get_operation(operation_id).status == "outcome_unknown"
+
+        confirmation = {**candidate, "proof_digest": proof["proof_digest"]}
+        timestamp = "2026-01-03T00:00:00Z"
+        response = client.post(f"{url}/confirm", json=confirmation, headers=headers)
+        assert response.status_code == 409
+        assert state.get_operation(operation_id).status == "outcome_unknown"
+        timestamp = "2026-01-02T00:00:00Z"
+        confirmed = client.post(f"{url}/confirm", json=confirmation, headers=headers)
+        assert confirmed.status_code == 200
+        step = confirmed.json()["operations"][0]
+        assert step["status"] == "confirmed" and step["reconciliation"] is None
+        assert state.get_object_mapping(issue["origin_id"], "target").target_global_id == "123"
+        assert client.post(f"{url}/confirm", json=confirmation, headers=headers).status_code == 409
+        assert checks == [("123", 8)] * 3
+
+    event = StateStore(state.path).operation_evidence(operation_id)["events"][-1]
+    assert event["reason"] == "explicit reconciliation"
+    assert proof["proof_digest"] in event["evidence"]["evidence"]

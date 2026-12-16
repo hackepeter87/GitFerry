@@ -120,15 +120,14 @@ def verify_release_target(
         raise MetadataTargetConflict("release Git tag points at another target")
 
 
-def resolve_unknown_metadata_operation(
+def verify_unknown_metadata_operation(
     state: StateStore,
     client: GiteaMetadataClient,
     operation_id: str,
     *,
     target_global_id: str,
-    evidence: str,
-) -> OperationRecord:
-    """Confirm an uncertain metadata write only after live target verification."""
+) -> TargetConfirmation:
+    """Read an operator-selected target without changing the journal."""
 
     operation = state.get_operation(operation_id)
     if operation.operation_type not in METADATA_OPERATION_TYPES:
@@ -228,14 +227,31 @@ def resolve_unknown_metadata_operation(
         if isinstance(timestamp, str):
             native_created_at = timestamp
 
+    return TargetConfirmation(
+        target_global_id, target_issue_index, native_created_at, observed_state
+    )
+
+
+def resolve_unknown_metadata_operation(
+    state: StateStore,
+    client: GiteaMetadataClient,
+    operation_id: str,
+    *,
+    target_global_id: str,
+    evidence: str,
+) -> OperationRecord:
+    operation = state.get_operation(operation_id)
+    proof = verify_unknown_metadata_operation(
+        state, client, operation_id, target_global_id=target_global_id
+    )
     return state.resolve_unknown_operation(
         operation_id,
-        target_global_id=target_global_id,
-        target_issue_index=target_issue_index,
-        observed_intent=intent,
+        target_global_id=proof.target_global_id,
+        target_issue_index=proof.target_issue_index,
+        observed_intent=operation.intent,
         evidence=evidence,
-        observed_state=observed_state,
-        target_native_created_at=native_created_at,
+        observed_state=proof.observed_state,
+        target_native_created_at=proof.target_native_created_at,
     )
 
 

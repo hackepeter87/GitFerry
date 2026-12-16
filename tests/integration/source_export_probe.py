@@ -678,6 +678,9 @@ def run_source_export_probe() -> dict[str, Any]:
         return_crash["status"] == "expected_crash"
         and return_crash["returncode"] == 42
         and return_recovery["restart_status"] == "outcome_unknown"
+        and return_recovery["preview_kept_unknown"]
+        and return_recovery["stale_proof_rejected"]
+        and return_recovery["preview_ref_and_object"]
         and return_recovery["status"] == "confirmed"
         and return_recovery["wrong_target_rejected"]
     )

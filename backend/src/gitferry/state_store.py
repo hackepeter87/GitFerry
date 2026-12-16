@@ -6,7 +6,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -1335,6 +1335,7 @@ class StateStore:
         evidence: str,
         observed_state: dict[str, Any] | None = None,
         target_native_created_at: str | None = None,
+        validate_plan: Callable[[sqlite3.Connection], None] | None = None,
     ) -> OperationRecord:
         if not target_global_id:
             raise ValueError("a stable target global id is required for reconciliation")
@@ -1345,6 +1346,8 @@ class StateStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            if validate_plan is not None:
+                validate_plan(connection)
             operation = connection.execute(
                 "SELECT * FROM operations WHERE operation_id = ?", (operation_id,)
             ).fetchone()

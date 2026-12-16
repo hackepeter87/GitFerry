@@ -88,14 +88,23 @@ Its recovery link opens this guide; observation and reload never repeat a write.
 | Missing author credential or identity | Supply the token of the explicitly bound non-admin account and check its native identity. Never substitute the technical administrator. |
 | Insufficient storage | Compare the displayed saved-plan estimate with free space on both package and work filesystems. Free capacity, then request a new preview. |
 | Structure collision, metadata drift or changed Git refs | Inspect the existing target and durable binding/baseline. Do not overwrite it, rename an origin, or repackage to bypass the conflict. |
-| Reconciliation required (`outcome_unknown`) | Stop retries. Use the local operator reconciliation command with independently verified target evidence; a new package or plan does not clear the halt. |
+| Reconciliation required (`outcome_unknown`) | Independently identify the existing target, then use **Verify an existing target** on supported operations. The operator CLI remains available for operations without a desktop action. A new package or plan does not clear the halt. |
 | Waiting for parent (`blocked_parent`) | The child was not sent. Resolve the parent first; do not treat the child as an uncertain completed write. |
 | Invalid offline package | Correct the transport files at their source or select the intended package. Never edit recorded digests or admitted facts to force acceptance. |
 | Connection loss or stale review | Refresh the saved plan first. Recheck its digest and preview generation; do not infer that a lost response means the operation failed. |
 
-Explicit unknown-outcome reconciliation remains a local operator CLI procedure in this bounded
-release; a complete UI reconciliation workflow belongs to the return-transfer milestone. See
-[the durable-state commands](verification-durable-state-restart.md) for the required evidence and command forms.
+For a supported operation on a stopped plan, expand **Verify an existing target** and enter its
+Gitea global ID. For issues, also enter the issue number within the repository. For a returned Git
+ref, enter the native ID of the mapped repository. **Check target** reads the live target using the
+locally approved connection and displays the checked identity and values. Confirm only an
+independently identified object. **Confirm verified outcome** checks the live evidence again and
+records the result atomically in the local journal. The action sends no Gitea write. Resume the
+plan separately after reviewing its prerequisites. A changed target or local approval requires
+another review. A foreign writer can still change Gitea between the read and local commit.
+
+The desktop action covers authored issues and comments, portable labels, releases and assets,
+and ordinary returned Git refs. CLI recovery remains available for LFS, wiki and other existing
+operator commands. [Durable-state commands](verification-durable-state-restart.md)
 
 
 A confirmed plan is a no-op on replay. A new plan ID cannot bypass unknown or conflicting

@@ -23,13 +23,13 @@ import httpx
 import plan_worker
 from gitferry.connection_probe import LocalReferences
 from gitferry.git_return_operations import reconcile_git_ref_operation
-from gitferry.git_return_reconciliation import resolve_git_ref_operation
 from gitferry.gitea_plan_adapter import GiteaPlanAdapter
 from gitferry.label_return import label_origin_id
 from gitferry.operations import OperationBlocked, OperationExecutor
 from gitferry.package_admission import PackageAdmissions
 from gitferry.package_archive import receive_package_archive
 from gitferry.plan_diagnostics import PreflightBlocked, PreflightCheck
+from gitferry.plan_reconciliation import reconcile_plan_operation
 from gitferry.plan_runner import PlanRunner
 from gitferry.runtime import RuntimePaths
 from gitferry.source_export_jobs import SourceExportJobs
@@ -620,21 +620,35 @@ def recover_return() -> dict[str, Any]:
             rejected[name] = True
     plan_worker.ROOT = A_ROOT
     plan_worker.URL = A_URL
-    with plan_worker.proxy(preserve_origin=True):
-        resolve_git_ref_operation(
-            state,
-            paths,
-            operation.operation_id,
-            evidence="live exact Git ref through approved target profile",
-            references=LocalReferences(A_ROOT / "secrets", A_ROOT / "ca"),
-        )
     with state.read_connection() as connection:
         plan_id = connection.execute(
             "SELECT plan_id FROM plan_steps WHERE operation_id=?", (operation.operation_id,)
         ).fetchone()[0]
     service = PlanService(state)
+
+    def require_local_halt(_: dict[str, Any]) -> DiagnosticReturnAdapter:
+        raise AssertionError("an unresolved Git operation must halt before target preflight")
+
+    blocked = PlanRunner(service, require_local_halt).run(plan_id)
+    if blocked["status"] != "blocked":
+        raise RuntimeError("interrupted Git plan did not halt before reconciliation")
     plan = service.get(plan_id)
-    service.finish(plan_id, "blocked", "reconciled unknown; resuming plan")
+    arguments = dict(
+        actor_id="synthetic-local-operator",
+        references=LocalReferences(A_ROOT / "secrets", A_ROOT / "ca"),
+        paths=paths,
+    )
+    candidate = (service, plan_id, operation_id, plan["digest"], str(repository["id"]), None)
+    with plan_worker.proxy(preserve_origin=True):
+        preview = reconcile_plan_operation(*candidate, **arguments)
+        preview_kept_unknown = state.get_operation(operation_id).status == "outcome_unknown"
+        try:
+            reconcile_plan_operation(*candidate, expected_proof="0" * 64, **arguments)
+        except OperationBlocked:
+            stale_proof_rejected = state.get_operation(operation_id).status == "outcome_unknown"
+        else:
+            stale_proof_rejected = False
+        reconcile_plan_operation(*candidate, expected_proof=preview["proof_digest"], **arguments)
     service.queue(plan_id, plan["digest"])
 
     def adapter(_: dict[str, Any]) -> DiagnosticReturnAdapter:
@@ -665,6 +679,10 @@ def recover_return() -> dict[str, Any]:
     return {
         "status": resumed["status"],
         "restart_status": operation.status,
+        "preview_kept_unknown": preview_kept_unknown,
+        "stale_proof_rejected": stale_proof_rejected,
+        "preview_ref_and_object": preview["facts"]
+        == {"ref": operation.intent["ref"], "object_id": operation.intent["new_oid"]},
         "wrong_target_rejected": all(rejected.values()),
         "rejected": rejected,
         "remote_ref": operation.intent["ref"],

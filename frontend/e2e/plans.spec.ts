@@ -197,3 +197,64 @@ test("reloads plans with GET only and does not request a preview", async ({ page
   await page.reload();
   expect(writes).toEqual([]);
 });
+
+test("desktop reconciliation previews live evidence before explicit confirmation", async ({ page }) => {
+  const operation = {
+    ...plan.operations[0],
+    operation_type: "create_comment", status: "outcome_unknown",
+    reconciliation: { requires_issue_index: false },
+  };
+  let saved = { ...plan, status: "blocked", operations: [operation] };
+  let confirmations = 0;
+  let previews = 0;
+  const proofDigest = "d".repeat(64);
+  await page.route("**/api/v1/plans", (route) => route.fulfill({ json: [saved] }));
+  await page.route(/\/api\/v1\/plans\/a[^?]*$/, async (route) => {
+    const url = route.request().url();
+    if (url.endsWith("/reconciliation/preview")) {
+      previews++;
+      expect(route.request().postDataJSON()).toEqual({ digest: plan.digest, target_global_id: "72" });
+      await route.fulfill({ json: {
+        proof_digest: proofDigest, target_instance_key: "target.synthetic",
+        target_repository_scope: "synthetic-org/synthetic-repo", target_global_id: "72",
+        target_issue_index: 8, operation_type: "create_comment", origin_id: "origin-test",
+        author_login: "synthetic-author", parent_global_id: "15",
+        facts: { body: "Offline comment" }, native_created_at: null,
+      } });
+      return;
+    }
+    if (url.endsWith("/reconciliation/confirm")) {
+      confirmations++;
+      expect(route.request().postDataJSON()).toEqual({
+        digest: plan.digest, target_global_id: "72", proof_digest: proofDigest,
+      });
+      saved = {
+        ...saved,
+        operations: [{ ...operation, status: "confirmed", target_global_id: "72" }],
+      };
+    }
+    await route.fulfill({ json: saved });
+  });
+
+  await signIn(page);
+  await page.getByText("Verify an existing target", { exact: true }).click();
+  const id = page.getByRole("textbox", { name: "Target global ID" });
+  await id.fill("72");
+  await id.press("Enter");
+  await expect(page.getByRole("heading", { name: "Verified live target" })).toBeFocused();
+  await expect(page.getByText("synthetic-author", { exact: true })).toBeVisible();
+  await expect(page.getByText(/Offline comment/)).toBeVisible();
+  expect(confirmations).toBe(0);
+  await id.fill("73");
+  await expect(page.getByRole("button", { name: "Confirm verified outcome" })).toHaveCount(0);
+  await id.fill("72");
+  await page.getByRole("button", { name: "Check target" }).click();
+  const confirm = page.getByRole("button", { name: "Confirm verified outcome" });
+  await expect(confirm).toBeVisible();
+  await confirm.press("Enter");
+  await expect(page.getByText(/Target verified and the operation confirmed/)).toBeVisible();
+  await page.reload();
+  await expect(page.locator(".operation-status")).toHaveText("Confirmed");
+  expect(previews).toBe(2);
+  expect(confirmations).toBe(1);
+});

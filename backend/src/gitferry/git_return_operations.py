@@ -122,19 +122,12 @@ def execute_git_ref_operation(
         return executor.execute(operation_id, remote_write)
 
 
-def reconcile_git_ref_operation(
-    state: StateStore,
-    operation_id: str,
-    live_read: Callable[[], Mapping[str, Any]],
-    *,
-    evidence: str,
-) -> OperationRecord:
-    """Confirm an unknown push only from exact local target identity and ref evidence."""
-
-    operation = state.get_operation(operation_id)
-    if operation.status != "outcome_unknown":
+def verify_unknown_git_ref(
+    operation: OperationRecord, live: Mapping[str, Any]
+) -> TargetConfirmation:
+    """Verify an uncertain push against a fresh read of the mapped repository."""
+    if operation.status != "outcome_unknown" or operation.operation_type != "push_git_ref":
         raise OperationBlocked("Git ref operation is not awaiting reconciliation")
-    live = dict(live_read())
     intent = operation.intent
     if live.get("target_instance_key") != operation.target_instance_key:
         raise OperationBlocked("reconciliation target instance does not match operation")
@@ -151,13 +144,28 @@ def reconcile_git_ref_operation(
         "refs": observed_refs,
         "refs_confirmation": ref_confirmation(observed_refs),
     }
+    return TargetConfirmation(str(intent["repository_id"]), None, observed_state=observed)
+
+
+def reconcile_git_ref_operation(
+    state: StateStore,
+    operation_id: str,
+    live_read: Callable[[], Mapping[str, Any]],
+    *,
+    evidence: str,
+) -> OperationRecord:
+    """Confirm an unknown push only from exact local target identity and ref evidence."""
+    operation = state.get_operation(operation_id)
+    if operation.status != "outcome_unknown":
+        raise OperationBlocked("Git ref operation is not awaiting reconciliation")
+    proof = verify_unknown_git_ref(operation, live_read())
     return state.resolve_unknown_operation(
         operation_id,
-        target_global_id=str(intent["repository_id"]),
-        target_issue_index=None,
-        observed_intent=intent,
+        target_global_id=proof.target_global_id,
+        target_issue_index=proof.target_issue_index,
+        observed_intent=operation.intent,
         evidence=evidence,
-        observed_state=observed,
+        observed_state=proof.observed_state,
     )
 
 
