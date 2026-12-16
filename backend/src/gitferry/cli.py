@@ -386,12 +386,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 issue_operation = state.get_operation(args.operation_id)
                 instance = state.get_instance(issue_operation.target_instance_key)
                 issue_verify: bool | str = str(args.ca_file) if args.ca_file else True
-                with GiteaIssueClient(
+                issues = GiteaIssueClient(
                     instance.base_url,
                     username=args.username,
                     password=password,
                     verify=issue_verify,
-                ) as issues:
+                )
+                with issues:
                     resolved = resolve_unknown_issue_operation(
                         state,
                         issues,
