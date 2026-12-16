@@ -1029,3 +1029,18 @@ This evidence qualifies only ordinary branch/tag ref return. It does not qualify
 deletion, force updates, LFS/wiki return, protected-branch rule migration, general exactly-once, or
 the metadata return workflow. Exact commit, CI run, review and artifact identifiers belong to issue
 #22, PR #73 and their Actions artifacts rather than this product document.
+
+
+## Bounded joint metadata return
+
+The source-export probe also carries Git refs and selected metadata in one v6 archive between
+the isolated Gitea 28.4.0 instances. The target readback checks an existing issue and comment
+on A, a new B comment on its mapped A parent, a renamed label and a new label using the old
+name with their intended assignments, and an updated A release plus a new B release with a
+returned tag. It verifies a new issue attachment and release asset by mapped parent, native
+asset ID and byte digest. A replay uses the same durable plan, preserves remote counts and
+does not create new local mappings. The probe checks the control repository and its labels.
+
+Comment-attachment return still needs a live roundtrip. Deletion, asset replacement and
+native historical creation-time restoration for newly created replicas remain outside this
+proof. The tested issue attachment is a PNG accepted by the Gitea attachment policy.
