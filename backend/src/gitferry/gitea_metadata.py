@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -205,9 +206,9 @@ class GiteaMetadataClient(GiteaProvisioningClient):
         return value
 
     def download_asset(
-        self, value: Mapping[str, Any], destination: Path, *, max_bytes: int
+        self, value: Mapping[str, Any], destination: Path | None, *, max_bytes: int
     ) -> tuple[int, str, str]:
-        """Download only the Gitea-native attachment UUID route on this connection."""
+        """Hash the native asset stream, optionally staging the bytes to a new file."""
         url = value.get("browser_download_url")
         uuid = value.get("uuid")
         size = value.get("size")
@@ -242,13 +243,15 @@ class GiteaMetadataClient(GiteaProvisioningClient):
                 raise MetadataTargetConflict("compressed asset responses are not accepted")
             digest = hashlib.sha256()
             written = 0
-            with destination.open("xb") as stream:
+            output = destination.open("xb") if destination is not None else nullcontext()
+            with output as stream:
                 for chunk in response.iter_bytes():
                     written += len(chunk)
                     if written > max_bytes or written > size:
                         raise MetadataTargetConflict("asset body exceeds its reviewed size")
                     digest.update(chunk)
-                    stream.write(chunk)
+                    if stream is not None:
+                        stream.write(chunk)
             if written != size:
                 raise MetadataTargetConflict("asset body differs from its reviewed size")
             return (

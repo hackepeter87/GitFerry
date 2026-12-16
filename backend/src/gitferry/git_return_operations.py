@@ -138,11 +138,10 @@ def verify_unknown_git_ref(
     refs = live.get("refs")
     if not isinstance(refs, Mapping) or refs.get(intent["ref"]) != intent["new_oid"]:
         raise OperationBlocked("reconciliation ref does not match intended Git object")
-    observed_refs = dict(refs)
     observed = {
         "ref": intent["ref"],
-        "refs": observed_refs,
-        "refs_confirmation": ref_confirmation(observed_refs),
+        "object_id": intent["new_oid"],
+        "refs_confirmation": ref_confirmation(dict(refs)),
     }
     return TargetConfirmation(str(intent["repository_id"]), None, observed_state=observed)
 

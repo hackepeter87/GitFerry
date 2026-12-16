@@ -59,6 +59,7 @@ ASSERTIONS = frozenset(
         "asset_lost_restart_outcome_unknown",
         "asset_lost_no_second_post",
         "asset_lost_repackage_still_blocked",
+        "asset_explicit_resolution_verifies_parent_and_bytes_without_post",
         "new_packaging_cannot_bypass_unknown",
         "explicit_resolution_rejects_wrong_parent_author_and_content",
         "explicit_resolution_then_restart_confirms_without_post",
@@ -269,11 +270,11 @@ def _portable_content() -> list[dict[str, Any]]:
 
 
 def worker(
-    mode: str, case: str = "initial", expected: int = 0, *, target_comment_id: str | None = None
+    mode: str, case: str = "initial", expected: int = 0, *, target_object_id: str | None = None
 ) -> dict[str, Any]:
     command = ["python", "/probe/plan_worker.py", mode, "--case", case]
-    if target_comment_id is not None:
-        command.extend(["--target-comment-id", target_comment_id])
+    if target_object_id is not None:
+        command.extend(["--target-object-id", target_object_id])
     result = docker_service_exec(
         "gitferry-b",
         command,
@@ -717,6 +718,19 @@ def run_application_plan_probe() -> dict[str, Any]:
         if unknown_assets
         else None,
     }
+    accepted_upload = next(
+        asset for asset in live_assets if asset["name"] == "lost-response-proof.txt"
+    )
+    resolved_asset = worker("resolve", "asset-lost", target_object_id=str(accepted_upload["id"]))
+    restarted_asset = worker("resume", "asset-lost")
+    assertions["asset_explicit_resolution_verifies_parent_and_bytes_without_post"] = (
+        resolved_asset["plan"]["status"] == restarted_asset["plan"]["status"] == "confirmed"
+        and restarted_asset["plan"]["operations"][0]["target_global_id"]
+        == str(accepted_upload["id"])
+        and events() == after_asset
+        and len(api(TARGET_URL, "GET", f"/repos/{REPOSITORY}/issues/1/assets"))
+        == issue_asset_count + 1
+    )
     # Only after restart/repackaging has proved the unresolved halt, simulate an
     # explicit operator selection. IDs are never fed into automatic recovery.
     other_issue = api(
@@ -738,7 +752,7 @@ def run_application_plan_probe() -> dict[str, Any]:
             auth=(username, USER_PASSWORD),
             json_body={"body": body},
         )
-        result = worker("resolve", "crash", target_comment_id=str(decoy["id"]))
+        result = worker("resolve", "crash", target_object_id=str(decoy["id"]))
         rejected.append(
             result.get("rejected") is True
             and sum(step["status"] == "outcome_unknown" for step in result["plan"]["operations"])
@@ -752,7 +766,7 @@ def run_application_plan_probe() -> dict[str, Any]:
     )
     before_resolution = events()
     comment_count = len(comments())
-    resolved = worker("resolve", "crash", target_comment_id=str(accepted_comment["id"]))
+    resolved = worker("resolve", "crash", target_object_id=str(accepted_comment["id"]))
     restarted = worker("resume", "crash")
     resolved_comment = next(
         step

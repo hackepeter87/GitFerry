@@ -1325,6 +1325,48 @@ class StateStore:
             connection.close()
         return self.get_operation(operation_id)
 
+    @staticmethod
+    def _check_reconciliation_mapping(
+        connection: sqlite3.Connection,
+        operation: sqlite3.Row,
+        target_global_id: str,
+        target_issue_index: int | None,
+    ) -> None:
+        origin_id = operation["origin_id"]
+        target = operation["target_instance_key"]
+        scope = operation["target_repository_scope"]
+        existing = connection.execute(
+            "SELECT target_repository_scope, target_global_id, target_issue_index "
+            "FROM object_mappings WHERE origin_id=? AND target_instance_key=?",
+            (origin_id, target),
+        ).fetchone()
+        if operation["operation_type"] in _MAPPING_PRESERVING_OPERATION_TYPES:
+            if existing is None or tuple(existing) != (scope, target_global_id, target_issue_index):
+                raise MappingConflict("reconciliation does not match the immutable target mapping")
+            return
+        assigned = connection.execute(
+            "SELECT 1 FROM object_mappings AS m JOIN object_origins AS o "
+            "ON o.object_type=m.target_object_type WHERE o.origin_id=? "
+            "AND m.target_instance_key=? AND m.target_repository_scope=? "
+            "AND m.target_global_id=?",
+            (origin_id, target, scope, target_global_id),
+        ).fetchone()
+        if existing is not None or assigned is not None:
+            raise MappingConflict("reconciliation target already has an object mapping")
+
+    def check_reconciliation_target(
+        self, operation_id: str, target_global_id: str, target_issue_index: int | None
+    ) -> None:
+        with self.read_connection() as connection:
+            operation = connection.execute(
+                "SELECT * FROM operations WHERE operation_id=?", (operation_id,)
+            ).fetchone()
+            if operation is None or operation["status"] != "outcome_unknown":
+                raise OperationBlocked("operation is not awaiting reconciliation")
+            self._check_reconciliation_mapping(
+                connection, operation, target_global_id, target_issue_index
+            )
+
     def resolve_unknown_operation(
         self,
         operation_id: str,
@@ -1360,20 +1402,10 @@ class StateStore:
                     "observed target content does not exactly match the persisted intent"
                 )
             now = _now()
-            if operation["operation_type"] in _MAPPING_PRESERVING_OPERATION_TYPES:
-                mapping = connection.execute(
-                    "SELECT * FROM object_mappings WHERE origin_id = ? AND target_instance_key = ?",
-                    (operation["origin_id"], operation["target_instance_key"]),
-                ).fetchone()
-                if mapping is None or (
-                    mapping["target_repository_scope"] != operation["target_repository_scope"]
-                    or mapping["target_global_id"] != target_global_id
-                    or mapping["target_issue_index"] != target_issue_index
-                ):
-                    raise MappingConflict(
-                        "reconciliation does not match the immutable target mapping"
-                    )
-            else:
+            self._check_reconciliation_mapping(
+                connection, operation, target_global_id, target_issue_index
+            )
+            if operation["operation_type"] not in _MAPPING_PRESERVING_OPERATION_TYPES:
                 origin = connection.execute(
                     "SELECT object_type FROM object_origins WHERE origin_id = ?",
                     (operation["origin_id"],),

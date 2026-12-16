@@ -99,12 +99,13 @@ ref, enter the native ID of the mapped repository. **Check target** reads the li
 locally approved connection and displays the checked identity and values. Confirm only an
 independently identified object. **Confirm verified outcome** checks the live evidence again and
 records the result atomically in the local journal. The action sends no Gitea write. Resume the
-plan separately after reviewing its prerequisites. A changed target or local approval requires
-another review. A foreign writer can still change Gitea between the read and local commit.
+plan separately after reviewing its prerequisites. The proof expires after five minutes, and
+a different session, application restart, changed target or changed local approval needs a fresh review. A foreign writer can still change Gitea between the read and local commit.
 
-The desktop action covers authored issues and comments, portable labels, releases and assets,
-and ordinary returned Git refs. CLI recovery remains available for LFS, wiki and other existing
-operator commands. [Durable-state commands](verification-durable-state-restart.md)
+The desktop action uses the saved repository mapping and the operation's bounded verifier.
+The integration suite exercises normal comments, issue attachments and ordinary returned Git refs.
+Additional issue, label and release reconciliation branches still need live qualification.
+CLI recovery remains available for LFS, wiki and other existing operator commands. [Durable-state commands](verification-durable-state-restart.md)
 
 
 A confirmed plan is a no-op on replay. A new plan ID cannot bypass unknown or conflicting

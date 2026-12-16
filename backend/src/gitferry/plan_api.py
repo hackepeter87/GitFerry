@@ -26,11 +26,11 @@ from gitferry.operations import ExecutorBusy
 from gitferry.plan_application import prepare_transfer_plan
 from gitferry.plan_reconciliation import (
     ISSUE_WRITES,
-    RECONCILABLE_TYPES,
     reconcile_plan_operation,
+    reconciliation_available,
 )
 from gitferry.profile_api import MAX_CONFIGURATION_BYTES, parse_configuration
-from gitferry.state_store import OperationBlocked, StateStoreError
+from gitferry.state_store import OperationBlocked, StateStore, StateStoreError
 from gitferry.transfer_plans import PlanConflict, PlanService
 
 
@@ -53,14 +53,12 @@ async def _json_body(request: Request) -> dict[str, Any]:
     return parse_configuration(bytes(body))
 
 
-def _reconciliation_actions(plan: dict[str, Any]) -> dict[str, Any]:
+def _reconciliation_actions(state: StateStore, plan: dict[str, Any]) -> dict[str, Any]:
     for operation in plan["operations"]:
         kind = operation["operation_type"]
         operation["reconciliation"] = (
             {"requires_issue_index": kind in ISSUE_WRITES}
-            if plan["status"] in ("blocked", "failed", "cancelled")
-            and operation["status"] == "outcome_unknown"
-            and kind in RECONCILABLE_TYPES
+            if reconciliation_available(state, plan, operation)
             else None
         )
     return plan
@@ -88,7 +86,8 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
     @router.get("")
     def plans(request: Request) -> list[dict[str, Any]]:
         try:
-            return service(request).list()
+            plans = service(request)
+            return [_reconciliation_actions(plans.store, plan) for plan in plans.list()]
         except (PlanConflict, StateStoreError):
             raise AuthBoundaryError(
                 503, "state_unavailable", "Local state is unavailable"
@@ -97,7 +96,8 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
     @router.get("/{plan_id}")
     def get_plan(plan_id: str, request: Request) -> dict[str, Any]:
         try:
-            return _reconciliation_actions(service(request).get(plan_id))
+            plans = service(request)
+            return _reconciliation_actions(plans.store, plans.get(plan_id))
         except PlanConflict:
             raise AuthBoundaryError(404, "plan_not_found", "Transfer plan not found") from None
         except StateStoreError:
@@ -108,7 +108,8 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
     @router.post("/prepare", dependencies=write)
     async def prepare(request: Request) -> dict[str, Any]:
         try:
-            return prepare_transfer_plan(service(request).store, await _json_body(request))
+            plan = prepare_transfer_plan(service(request).store, await _json_body(request))
+            return _reconciliation_actions(service(request).store, plan)
         except (ValueError, KeyError, OperationBlocked, ProvisioningTargetConflict):
             raise AuthBoundaryError(
                 422, "invalid_plan", "Transfer plan selection is invalid or unavailable"
@@ -135,7 +136,7 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
                 plan_id, value["digest"], preview_generation=value.get("preview_generation")
             )
             request.app.state.plan_worker.wake.set()
-            return result
+            return _reconciliation_actions(service(request).store, result)
         except PlanConflict:
             raise AuthBoundaryError(
                 409,
@@ -156,7 +157,7 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
                 raise PlanConflict("Invalid prerequisite review request")
             result = service(request).request_preview(plan_id, value["digest"])
             request.app.state.plan_worker.wake.set()
-            return result
+            return _reconciliation_actions(service(request).store, result)
         except PlanConflict:
             raise AuthBoundaryError(
                 409,
@@ -197,13 +198,14 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
                 action == "confirm"
                 and (
                     not isinstance(value["proof_digest"], str)
-                    or not re.fullmatch(r"[a-f0-9]{64}", value["proof_digest"])
+                    or not re.fullmatch(r"[0-9]{1,14}\.[a-f0-9]{64}", value["proof_digest"])
                 )
             )
         ):
             raise AuthBoundaryError(422, "invalid_candidate", "Enter valid native object IDs")
         try:
             runtime = getattr(request.app.state, "runtime", None)
+            principal = require_authenticated(request, settings)
             result = await run_in_threadpool(
                 reconcile_plan_operation,
                 service(request),
@@ -212,11 +214,16 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
                 value["digest"],
                 value["target_global_id"],
                 issue_index,
-                actor_id=require_authenticated(request, settings).account_id,
+                actor_id=principal.account_id,
+                review_session=principal.session_id,
                 expected_proof=value.get("proof_digest"),
                 paths=runtime.paths if runtime is not None else None,
             )
-            return _reconciliation_actions(result) if action == "confirm" else result
+            return (
+                _reconciliation_actions(service(request).store, result)
+                if action == "confirm"
+                else result
+            )
         except (
             PlanConflict,
             StateStoreError,
@@ -242,7 +249,8 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
     @router.post("/{plan_id}/cancel", dependencies=write)
     def cancel(plan_id: str, request: Request) -> dict[str, Any]:
         try:
-            return service(request).cancel(plan_id)
+            plans = service(request)
+            return _reconciliation_actions(plans.store, plans.cancel(plan_id))
         except PlanConflict:
             raise AuthBoundaryError(404, "plan_not_found", "Transfer plan not found") from None
         except StateStoreError:

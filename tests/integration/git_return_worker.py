@@ -635,6 +635,7 @@ def recover_return() -> dict[str, Any]:
     plan = service.get(plan_id)
     arguments = dict(
         actor_id="synthetic-local-operator",
+        review_session="synthetic-operator-session",
         references=LocalReferences(A_ROOT / "secrets", A_ROOT / "ca"),
         paths=paths,
     )
@@ -643,7 +644,11 @@ def recover_return() -> dict[str, Any]:
         preview = reconcile_plan_operation(*candidate, **arguments)
         preview_kept_unknown = state.get_operation(operation_id).status == "outcome_unknown"
         try:
-            reconcile_plan_operation(*candidate, expected_proof="0" * 64, **arguments)
+            reconcile_plan_operation(
+                *candidate,
+                expected_proof=preview["proof_digest"].split(".", 1)[0] + "." + "0" * 64,
+                **arguments,
+            )
         except OperationBlocked:
             stale_proof_rejected = state.get_operation(operation_id).status == "outcome_unknown"
         else:

@@ -96,9 +96,10 @@ class MetadataClient:
         return value
 
     def download_asset(
-        self, value: dict[str, Any], destination: Path, *, max_bytes: int
+        self, value: dict[str, Any], destination: Path | None, *, max_bytes: int
     ) -> tuple[int, str, str]:
-        destination.write_bytes(self.payload)
+        if destination is not None:
+            destination.write_bytes(self.payload)
         return len(self.payload), hashlib.sha256(self.payload).hexdigest(), "text/plain"
 
 

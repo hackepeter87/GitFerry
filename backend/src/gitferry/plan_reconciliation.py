@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import secrets
 import sqlite3
 import ssl
 import tempfile
+import time
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,7 @@ from .identity_observations import require_current_account
 from .issue_operations import verify_unknown_issue_operation
 from .metadata_operations import METADATA_OPERATION_TYPES, verify_unknown_metadata_operation
 from .operations import OperationExecutor
-from .plan_application import parse_plan_request
+from .plan_application import PlanRequest, parse_plan_request
 from .runtime import RuntimePaths
 from .state_codec import canonical_json
 from .state_store import OperationBlocked, OperationRecord, StateStore, TargetConfirmation
@@ -33,6 +35,52 @@ from .transfer_plans import PlanService
 ISSUE_WRITES = frozenset({"create_issue", "update_issue"})
 COMMENT_WRITES = frozenset({"create_comment", "update_comment"})
 RECONCILABLE_TYPES = ISSUE_WRITES | COMMENT_WRITES | METADATA_OPERATION_TYPES | {"push_git_ref"}
+_PROOF_KEY = secrets.token_bytes(32)
+_PROOF_LIFETIME = 300
+
+
+def _repository_id(state: StateStore, request: PlanRequest, operation: OperationRecord) -> str:
+    target, scope = operation.target_instance_key, operation.target_repository_scope
+    matching = [repo for repo in request.repositories if repo.repository == scope]
+    if len(matching) == 1:
+        repo = matching[0]
+        if state.get_origin(repo.repository_origin_id).key.object_type != "repository":
+            raise OperationBlocked("selected repository has an invalid origin")
+        mapping = state.get_object_mapping(repo.repository_origin_id, target)
+        if mapping.target_repository_scope == scope and (
+            request.mode == "first-import"
+            or mapping.target_global_id == (repo.return_repository_id or repo.target_repository_id)
+        ):
+            return mapping.target_global_id
+    elif not matching and request.mode == "first-import":
+        origin = state.get_origin(operation.origin_id).key
+        with state.read_connection() as connection:
+            replicas = connection.execute(
+                "SELECT m.target_global_id FROM object_mappings AS m "
+                "JOIN object_origins AS o USING(origin_id) "
+                "WHERE o.object_type='repository' AND o.origin_instance_key=? "
+                "AND o.origin_repository_scope=? AND m.target_instance_key=? "
+                "AND m.target_repository_scope=?",
+                (origin.origin_instance_key, origin.origin_repository_scope, target, scope),
+            ).fetchall()
+        if len(replicas) == 1:
+            return str(replicas[0]["target_global_id"])
+    raise OperationBlocked("repository has no unique confirmed native identity")
+
+
+def reconciliation_available(state: StateStore, plan: dict[str, Any], step: dict[str, Any]) -> bool:
+    if (
+        plan["status"] not in ("blocked", "failed", "cancelled")
+        or step["status"] != "outcome_unknown"
+        or step["operation_type"] not in RECONCILABLE_TYPES
+    ):
+        return False
+    try:
+        request = parse_plan_request(plan["document"]["inventory"]["request"])
+        operation = state.get_operation(step["operation_id"])
+        return bool(_repository_id(state, request, operation))
+    except (KeyError, OperationBlocked, ValueError):
+        return False
 
 
 def _live_proof(
@@ -49,17 +97,7 @@ def _live_proof(
     if target != request.target_instance_key or target != plan["target_instance_key"]:
         raise OperationBlocked("operation target differs from the reviewed selection")
     scope = operation.target_repository_scope
-    matching = [repo for repo in request.repositories if repo.repository == scope]
-    if len(matching) != 1:
-        raise OperationBlocked("operation repository is absent from the reviewed selection")
-    repo = matching[0]
-    repository_id = repo.return_repository_id or repo.target_repository_id
-    if repository_id is None and request.mode == "first-import":
-        mapping = state.get_object_mapping(repo.repository_origin_id, target)
-        if mapping.target_repository_scope == scope:
-            repository_id = mapping.target_global_id
-    if not repository_id:
-        raise OperationBlocked("repository has no confirmed native identity")
+    repository_id = _repository_id(state, request, operation)
 
     profiles = ProfileService(state)
     evidence = probe_connection(
@@ -181,6 +219,7 @@ def reconcile_plan_operation(
     target_issue_index: int | None,
     *,
     actor_id: str,
+    review_session: str,
     expected_proof: str | None = None,
     references: LocalReferences | None = None,
     paths: RuntimePaths | None = None,
@@ -210,6 +249,9 @@ def reconcile_plan_operation(
             references or LocalReferences(),
             paths,
         )
+        state.check_reconciliation_target(
+            operation_id, proof.target_global_id, proof.target_issue_index
+        )
         parent = None
         if parent_origin := operation.intent.get("parent_origin_id"):
             parent = state.get_object_mapping(
@@ -234,15 +276,37 @@ def reconcile_plan_operation(
             "facts": facts or {},
             "native_created_at": proof.target_native_created_at,
         }
-        proof_digest = hashlib.sha256(
+        issued = str(int(time.monotonic()))
+        if expected_proof is not None:
+            issued, separator, _signature = expected_proof.partition(".")
+            if (
+                not separator
+                or not issued.isascii()
+                or not issued.isdecimal()
+                or len(issued) > 14
+                or not 0 <= time.monotonic() - int(issued) < _PROOF_LIFETIME
+            ):
+                raise OperationBlocked("target evidence has expired; review again")
+        signature = hmac.new(
+            _PROOF_KEY,
             canonical_json(
-                {"plan": digest, "operation": operation_id, "operator": actor_id, "target": review}
-            ).encode()
+                {
+                    "issued": issued,
+                    "session": review_session,
+                    "plan": digest,
+                    "operation": operation_id,
+                    "operator": actor_id,
+                    "target": review,
+                }
+            ).encode(),
+            hashlib.sha256,
         ).hexdigest()
+        proof_token = f"{issued}.{signature}"
         if expected_proof is None:
-            return dict(review, proof_digest=proof_digest)
-        if not hmac.compare_digest(expected_proof, proof_digest):
+            return dict(review, proof_digest=proof_token)
+        if not hmac.compare_digest(expected_proof, proof_token):
             raise OperationBlocked("target evidence changed after review")
+        audit_digest = hashlib.sha256(proof_token.encode()).hexdigest()
         state.resolve_unknown_operation(
             operation_id,
             target_global_id=proof.target_global_id,
@@ -250,7 +314,7 @@ def reconcile_plan_operation(
             target_native_created_at=proof.target_native_created_at,
             observed_intent=operation.intent,
             observed_state=proof.observed_state,
-            evidence=f"operator {actor_id} confirmed live plan evidence {proof_digest}",
+            evidence=f"operator {actor_id} confirmed live plan evidence {audit_digest}",
             validate_plan=validate,
         )
         return service.get(plan_id)

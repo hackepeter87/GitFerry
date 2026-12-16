@@ -14,11 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from fastapi.testclient import TestClient
+from gitferry.api import create_app
 from gitferry.application_package import inspect_package
-from gitferry.comment_operations import resolve_unknown_comment_operation
+from gitferry.auth import AuthService
 from gitferry.connection_probe import LocalReferences, approve_connection, probe_connection
 from gitferry.connection_profiles import ConnectionProfile, ProfileService
-from gitferry.gitea_comments import CommentTargetConflict, GiteaCommentClient
 from gitferry.gitea_plan_adapter import GiteaPlanAdapter
 from gitferry.package_archive import receive_package_archive
 from gitferry.plan_application import prepare_transfer_plan
@@ -403,7 +404,7 @@ def main() -> None:
         ),
     )
     parser.add_argument("--case", default="initial")
-    parser.add_argument("--target-comment-id")
+    parser.add_argument("--target-object-id")
     args = parser.parse_args()
     state = StateStore(DATABASE)
     with proxy(
@@ -621,30 +622,55 @@ def main() -> None:
         else:
             plan = PlanService(state).get((ROOT / (args.case + "-plan-id")).read_text())
         if args.mode == "resolve":
-            if not args.target_comment_id:
-                raise ValueError("explicit operator-selected target comment ID required")
-            references = LocalReferences(ROOT / "secrets", ROOT)
-            context, _ = references.tls("trusted.pem")
-            with GiteaCommentClient(
-                HTTPS,
-                username="comment-author",
-                token=references.token("comment-author"),
-                verify=context,
-            ) as client:
-                try:
-                    resolve_unknown_comment_operation(
-                        state,
-                        client,
-                        plan["operations"][0]["operation_id"],
-                        target_comment_id=args.target_comment_id,
-                    )
-                except (OperationBlocked, CommentTargetConflict):
+            if not args.target_object_id:
+                raise ValueError("explicit operator-selected target object ID required")
+            endpoint = (
+                f"/api/v1/plans/{plan['plan_id']}/operations/"
+                f"{plan['operations'][0]['operation_id']}/reconciliation"
+            )
+            auth = AuthService(state)
+            password = os.environ["GITFERRY_IT_USER_PASSWORD"]
+            if not auth.bootstrap_completed():
+                auth.bootstrap_admin("synthetic.operator", password)
+            os.environ["GITFERRY_RUNTIME_MANAGED"] = "0"
+            os.environ["GITFERRY_SECRET_DIR"] = str(ROOT / "secrets")
+            os.environ["GITFERRY_CA_DIR"] = str(ROOT)
+            with TestClient(create_app(auth_service=auth), base_url="https://testserver") as api:
+                login = api.post(
+                    "/api/v1/auth/login",
+                    json={"username": "synthetic.operator", "password": password},
+                )
+                login.raise_for_status()
+                headers = {"x-gitferry-csrf": api.cookies["gitferry_csrf"]}
+                candidate = {"digest": plan["digest"], "target_global_id": args.target_object_id}
+                result = api.post(f"{endpoint}/preview", json=candidate, headers=headers)
+                if result.status_code == 409:
                     print(
                         json.dumps(
                             {"rejected": True, "plan": PlanService(state).get(plan["plan_id"])}
                         )
                     )
                     return
+                result.raise_for_status()
+                preview = result.json()
+                checked = api.get(f"/api/v1/plans/{plan['plan_id']}").json()
+                if checked["operations"][0]["status"] != "outcome_unknown":
+                    raise RuntimeError("preview changed the operation status")
+                if not preview["parent_global_id"]:
+                    raise RuntimeError("proof lacks the verified native parent")
+                if args.case == "asset-lost":
+                    if len(preview["facts"].get("sha256", "")) != 64:
+                        raise RuntimeError("asset proof lacks a verified byte digest")
+                elif preview["author_login"] != "comment-author":
+                    raise RuntimeError("proof lacks the verified native author")
+                applied = api.post(
+                    f"{endpoint}/confirm",
+                    json={**candidate, "proof_digest": preview["proof_digest"]},
+                    headers=headers,
+                )
+                applied.raise_for_status()
+                if applied.json()["operations"][0]["status"] != "confirmed":
+                    raise RuntimeError("target proof did not confirm the operation")
             plan = PlanService(state).get(plan["plan_id"])
         (ROOT / (args.case + "-plan-id")).write_text(plan["plan_id"])
         service = PlanService(state)

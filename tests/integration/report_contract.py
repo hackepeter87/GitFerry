@@ -1067,6 +1067,7 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                         "asset_lost_restart_outcome_unknown",
                         "asset_lost_no_second_post",
                         "asset_lost_repackage_still_blocked",
+                        "asset_explicit_resolution_verifies_parent_and_bytes_without_post",
                         "control_repository_unchanged",
                         "credentials_absent_from_state_and_report",
                     }

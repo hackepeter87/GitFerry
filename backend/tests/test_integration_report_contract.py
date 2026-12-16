@@ -418,6 +418,7 @@ def complete_probe_report() -> dict[str, object]:
                     "asset_lost_restart_outcome_unknown",
                     "asset_lost_no_second_post",
                     "asset_lost_repackage_still_blocked",
+                    "asset_explicit_resolution_verifies_parent_and_bytes_without_post",
                     "parent_mapping_confirmed",
                     "structure_bundle_and_metadata_confirmed",
                     "target_only_context",

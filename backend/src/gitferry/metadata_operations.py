@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
@@ -111,13 +110,12 @@ def verify_release_target(
     *,
     allow_missing_tag: bool = False,
     tag_oid: str | None = None,
-) -> None:
+) -> str:
     desired = tag_oid or client.resolve_git_target(repository, str(expected["target_commitish"]))
     actual = client.tag_target(repository, str(expected["tag_name"]))
-    if actual is None and allow_missing_tag:
-        return
-    if actual != desired:
+    if not (actual is None and allow_missing_tag) and actual != desired:
         raise MetadataTargetConflict("release Git tag points at another target")
+    return desired
 
 
 def verify_unknown_metadata_operation(
@@ -178,8 +176,10 @@ def verify_unknown_metadata_operation(
             and timestamp != mapped.target_native_created_at
         ):
             raise OperationBlocked("release ID or creation time differs from the verified target")
-        verify_release_target(client, scope, intent["values"], tag_oid=intent.get("tag_oid"))
-        observed_state = dict(intent["values"])
+        verified_tag = verify_release_target(
+            client, scope, intent["values"], tag_oid=intent.get("tag_oid")
+        )
+        observed_state = dict(intent["values"], tag_oid=verified_tag)
         if isinstance(timestamp, str):
             native_created_at = timestamp
     elif kind == "assign_issue_labels":
@@ -215,11 +215,9 @@ def verify_unknown_metadata_operation(
         if len(matches) != 1:
             raise OperationBlocked("selected target asset is missing from the expected parent")
         verify_asset(matches[0], name=intent["name"], size=intent["size"])
-        with tempfile.TemporaryDirectory() as temporary:
-            observed = Path(temporary) / "asset"
-            size, digest, _media_type = client.download_asset(
-                matches[0], observed, max_bytes=intent["size"]
-            )
+        size, digest, _media_type = client.download_asset(
+            matches[0], None, max_bytes=intent["size"]
+        )
         if (size, digest) != (intent["size"], intent["sha256"]):
             raise OperationBlocked("selected target asset bytes differ from the uncertain write")
         observed_state = {"name": intent["name"], "size": size, "sha256": digest}
@@ -767,11 +765,9 @@ class MetadataApplication:
                     f"mapped target {operation.operation_type} metadata differs"
                 ) from exc
             try:
-                with tempfile.TemporaryDirectory() as temporary:
-                    observed = Path(temporary) / "asset"
-                    size, digest, _media_type = self.client.download_asset(
-                        matches[0], observed, max_bytes=self.max_bytes
-                    )
+                size, digest, _media_type = self.client.download_asset(
+                    matches[0], None, max_bytes=intent["size"]
+                )
                 if (size, digest) != (intent["size"], intent["sha256"]):
                     raise MetadataTargetConflict(
                         "mapped target asset bytes differ from the reviewed payload"
@@ -897,11 +893,9 @@ class MetadataApplication:
                 intent["media_type"],
             )
             identifier = verify_asset(value, name=intent["name"], size=intent["size"])
-            with tempfile.TemporaryDirectory(dir=self.package_root.parent) as temporary:
-                observed = Path(temporary) / "asset"
-                size, digest, _media_type = self.client.download_asset(
-                    value, observed, max_bytes=self.max_bytes
-                )
+            size, digest, _media_type = self.client.download_asset(
+                value, None, max_bytes=intent["size"]
+            )
             if (size, digest) != (intent["size"], intent["sha256"]):
                 raise MetadataTargetConflict(
                     "uploaded asset bytes differ from the reviewed payload"

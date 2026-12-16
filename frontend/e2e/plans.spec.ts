@@ -207,7 +207,7 @@ test("desktop reconciliation previews live evidence before explicit confirmation
   let saved = { ...plan, status: "blocked", operations: [operation] };
   let confirmations = 0;
   let previews = 0;
-  const proofDigest = "d".repeat(64);
+  const proofDigest = `1000.${"d".repeat(64)}`;
   await page.route("**/api/v1/plans", (route) => route.fulfill({ json: [saved] }));
   await page.route(/\/api\/v1\/plans\/a[^?]*$/, async (route) => {
     const url = route.request().url();
