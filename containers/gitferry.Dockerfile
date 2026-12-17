@@ -1,4 +1,4 @@
-FROM node:24.14.0-bookworm-slim@sha256:d8e448a56fc63242f70026718378bd4b00f8c82e78d20eefb199224a4d8e33d8 AS frontend-build
+FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS frontend-build
 
 WORKDIR /build/frontend
 COPY frontend/package.json frontend/package-lock.json ./
@@ -6,7 +6,7 @@ RUN npm ci --ignore-scripts
 COPY frontend ./
 RUN npm run build
 
-FROM python:3.13.9-slim@sha256:326df678c20c78d465db501563f3492d17c42a4afe33a1f2bf5406a1d56b0e86
+FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 ARG GITFERRY_VERSION=0.5.0rc1
 ARG GITFERRY_SOURCE_REVISION=unknown
@@ -26,8 +26,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     GITFERRY_WORK_DIR=/var/lib/gitferry/work \
     GITFERRY_FRONTEND_DIR=/app/frontend-dist
 
-RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates git \
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=0 update \
+    && apt-get -o Acquire::Retries=0 upgrade --yes \
+    && apt-get -o Acquire::Retries=0 install --yes --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 gitferry \
     && install -d -o gitferry -g gitferry -m 0700 \
@@ -38,7 +40,7 @@ COPY pyproject.toml README.md ./
 COPY backend ./backend
 COPY schemas ./schemas
 COPY --from=frontend-build /build/frontend/dist ./frontend-dist
-RUN python -m pip install --no-cache-dir --upgrade pip==26.3 \
+RUN python -m pip install --no-cache-dir --upgrade pip==26.3 setuptools==84.1.0 \
     && python -m pip install --no-cache-dir .
 
 USER 10001:10001
