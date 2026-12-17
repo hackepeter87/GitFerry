@@ -1446,6 +1446,9 @@ def admission_snapshot(root: Path) -> dict[str, str]:
             )
             for table in (
                 "package_receipts",
+                "transport_manifests",
+                "instances",
+                "realms",
                 "object_origins",
                 "object_mappings",
                 "identity_bindings",

@@ -294,16 +294,32 @@ def complete_probe_report() -> dict[str, object]:
                     "code": code,
                     "status": "passed",
                     "keyboard_interactions": 1,
-                    "archive_sha256": "f" * 64,
+                    "archive_sha256": digest * 64,
+                    "received_sha256": digest * 64,
                     "secure_session": True,
                     "no_draft_action": True,
                     "facts_unchanged": True,
                     "no_remote_writes": True,
                 }
-                for case, side, stage, status, code in (
-                    ("corrupt", "a", "upload", 422, "invalid_package"),
-                    ("stale", "a", "review", 409, "return_baseline_mismatch"),
-                    ("wrong-recipient", "b", "prerequisites", 409, "package_recipient_mismatch"),
+                for case, side, stage, status, code, digest in (
+                    ("corrupt", "a", "upload", 422, "invalid_package", "a"),
+                    ("stale", "a", "review", 409, "return_baseline_mismatch", "b"),
+                    (
+                        "wrong-recipient",
+                        "b",
+                        "prerequisites",
+                        409,
+                        "package_recipient_mismatch",
+                        "c",
+                    ),
+                    (
+                        "wrong-installation",
+                        "a",
+                        "prerequisites",
+                        409,
+                        "package_recipient_mismatch",
+                        "d",
+                    ),
                 )
             },
             "desktop_return_recovery": {
@@ -1101,7 +1117,12 @@ def test_desktop_return_recovery_requires_fault_and_confirmation_evidence(
 
 @pytest.mark.parametrize(
     ("case", "missing"),
-    [("corrupt", "http_status"), ("stale", "facts_unchanged"), ("wrong-recipient", None)],
+    [
+        ("corrupt", "http_status"),
+        ("stale", "facts_unchanged"),
+        ("wrong-recipient", None),
+        ("wrong-installation", "received_sha256"),
+    ],
 )
 def test_desktop_return_rejections_require_all_cases_and_evidence(
     tmp_path: Path, case: str, missing: str | None

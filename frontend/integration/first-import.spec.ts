@@ -514,6 +514,7 @@ for (const scenario of [
   { name: "corrupt", step: "upload", endpoint: "/api/v1/package-uploads/", method: "PUT", status: 422, code: "invalid_package", message: "not a supported, intact GitFerry package" },
   { name: "stale", step: "review", endpoint: "/review", method: "POST", status: 409, code: "return_baseline_mismatch", message: "baseline differs from the original local export" },
   { name: "wrong-recipient", step: "prerequisites", endpoint: "/prerequisites", method: "POST", status: 409, code: "package_recipient_mismatch", message: "addressed to a different Gitea installation" },
+  { name: "wrong-installation", step: "prerequisites", endpoint: "/prerequisites", method: "POST", status: 409, code: "package_recipient_mismatch", message: "addressed to a different Gitea installation" },
 ] as const) {
   test(`return-reject-${scenario.name} reports the failure and offers no executable plan`, async ({ page }) => {
     if (!archive) throw new Error("return archive fixture is required");
@@ -545,7 +546,7 @@ for (const scenario of [
       if (scenario.step === "prerequisites") {
         await expect(uploads.locator(".package-summary")).toContainText("Recipient: source");
       }
-      await choose(page, panel.getByLabel("Locally approved target"), scenario.step === "prerequisites" ? "target" : "source");
+      await choose(page, panel.getByLabel("Locally approved target"), scenario.name === "wrong-recipient" ? "target" : "source");
       const rejection = page.waitForResponse((response) =>
         response.request().method() === scenario.method &&
         new URL(response.url()).pathname === `/api/v1/packages/${packageRef}${scenario.endpoint}`,
@@ -554,18 +555,27 @@ for (const scenario of [
       if (scenario.step === "review") {
         await expect(panel.getByRole("heading", { name: "Sender proposal" })).toBeVisible();
         await activate(page, panel.getByRole("button", { name: "Admit package locally" }));
+      }
+      rejected = await rejection;
+      await expect(panel.getByRole("alert")).toContainText(scenario.message);
+      if (scenario.step === "review") {
         await expect(panel.getByRole("button", { name: "Review plan selection" })).toBeDisabled();
       } else {
         await expect(panel.getByRole("button", { name: "Admit package locally" })).toHaveCount(0);
       }
-      rejected = await rejection;
-      await expect(panel.getByRole("alert")).toContainText(scenario.message);
       await expect(panel.getByRole("button", { name: "Prepare draft for Transfer plans" })).toHaveCount(0);
     }
     expect(rejected.status()).toBe(scenario.status);
     expect(await rejected.json()).toMatchObject({ error: { code: scenario.code } });
+    const receiptResponse = await page.request.get(`/api/v1/package-uploads/${uploadId}`);
+    expect(receiptResponse.ok()).toBe(true);
+    const receipt = await receiptResponse.json();
+    expect(receipt).toMatchObject({
+      upload_id: uploadId, status: scenario.step === "upload" ? "failed" : "ready",
+    });
+    expect(receipt.archive_sha256).toMatch(/^[a-f0-9]{64}$/);
     expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
-    record({ http_status: rejected.status(), code: scenario.code, stage: scenario.step, no_draft_action: true });
+    record({ http_status: rejected.status(), code: scenario.code, stage: scenario.step, no_draft_action: true, received_sha256: receipt.archive_sha256 });
   });
 }
 

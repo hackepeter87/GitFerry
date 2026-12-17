@@ -253,7 +253,15 @@ def _run_browser(
 
 
 def _return_archive_variants(archive: Path) -> dict[str, Path]:
-    variants = {name: PACKAGE / f"joint-return-{name}.zip" for name in ("corrupt", "stale")}
+    variants = {
+        name: PACKAGE / f"joint-return-{name}.zip"
+        for name in ("corrupt", "stale", "wrong-installation")
+    }
+
+    def descriptor(document: dict[str, Any], name: str, sidecar: str) -> dict[str, bytes]:
+        data = (json.dumps(document, sort_keys=True) + "\n").encode()
+        return {name: data, sidecar: (hashlib.sha256(data).hexdigest() + "\n").encode()}
+
     with ZipFile(archive) as original:
         document = json.loads(original.read("package.json"))
         repository = document["repositories"][0]
@@ -266,13 +274,25 @@ def _return_archive_variants(archive: Path) -> dict[str, Path]:
         # A structurally intact archive claims a later commit as the original baseline.
         refs["original_baseline"]["refs/heads/main"] = desired_main
         document["package_id"] += "-stale"
-        package_bytes = (json.dumps(document, sort_keys=True) + "\n").encode()
+        stale = descriptor(document, "package.json", "package.sha256")
+
+        # The same registration key can designate a replacement installation.
+        document = json.loads(original.read("package.json"))
+        manifest_path = "metadata/manifest.json"
+        manifest = json.loads(original.read(manifest_path))
+        for data in (document, manifest):
+            data["recipient"]["installation_marker"] += "-replaced"
+        document["package_id"] += "-replacement"
+        metadata = descriptor(manifest, manifest_path, manifest_path + ".sha256")
+        document["metadata"]["digest_sha256"] = hashlib.sha256(metadata[manifest_path]).hexdigest()
+
         bundle_bytes = original.read(bundle)
         replacements = {
             "corrupt": {bundle: bytes([bundle_bytes[0] ^ 1]) + bundle_bytes[1:]},
-            "stale": {
-                "package.json": package_bytes,
-                "package.sha256": (hashlib.sha256(package_bytes).hexdigest() + "\n").encode(),
+            "stale": stale,
+            "wrong-installation": {
+                **metadata,
+                **descriptor(document, "package.json", "package.sha256"),
             },
         }
         for case, path in variants.items():
@@ -892,6 +912,7 @@ def run_source_export_probe() -> dict[str, Any]:
         entry["secure_session"]
         and entry["keyboard_interactions"] > 0
         and entry["no_draft_action"]
+        and entry["received_sha256"] == entry["archive_sha256"]
         and entry["facts_unchanged"]
         and entry["no_remote_writes"]
         for entry in package_rejections.values()

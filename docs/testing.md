@@ -1054,17 +1054,21 @@ live author and content proof before confirmation. The proxy log stays unchanged
 confirmation. A separate resume step writes the dependent objects, and the final Gitea readback
 shows one issue POST and the expected parent and child mappings.
 
-The same desktop integration rejects three return archives before any target write:
+The same desktop integration checks three classes of return-package rejection before any target
+write:
 
 - A ZIP with a modified Git bundle of the original size fails upload validation with HTTP 422.
 - A structurally valid archive with a different original Git baseline fails local package
   review with HTTP 409. It cannot replace the original baseline.
 - The exact A-addressed archive passes archive validation when uploaded on B. Selecting the
-  approved B connection is rejected with HTTP 409 when loading prerequisites.
+  approved B connection is rejected with HTTP 409 when loading prerequisites. The same
+  rejection applies on A when the package names A's registration key with a different
+  installation marker.
 
 Each failure is announced in the desktop interface and prevents preparing a transfer plan.
 The test compares local receipts, bindings, origins, replicas, baselines, plans and journal
-entries before and after each attempt. The Gitea proxy records no new write in these attempts.
+entries before and after each attempt and checks the archive digest from the persisted upload
+receipt. The Gitea proxy records no new write in these attempts.
 
 Deletion, asset replacement and native historical creation-time restoration for new replicas
 remain outside this proof. The injected network fault is a connection drop after HTTP 201.

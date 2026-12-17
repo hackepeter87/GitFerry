@@ -21,6 +21,7 @@ from gitferry.package_admission import (
 from gitferry.package_selection import _selector
 from gitferry.state_store import BindingConflict, OperationBlocked
 from gitferry.target_accounts import check_target_account
+from gitferry.transport import ManifestConflict
 from gitferry.transport_state import _check_endpoint
 
 Reference = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")]
@@ -116,7 +117,12 @@ class PackageDecisions:
     def _authority(
         connection: sqlite3.Connection, artifact: PackageArtifact, request: TargetRequest
     ) -> str:
-        _check_endpoint(connection, artifact.document["recipient"], role="recipient")
+        try:
+            _check_endpoint(connection, artifact.document["recipient"], role="recipient")
+        except ManifestConflict as exc:
+            raise PackageRecipientMismatch(
+                "package recipient does not match local registration"
+            ) from exc
         return _authority(connection, request.target_instance_key, request.profile_revision)
 
     def prerequisites(self, package_ref: str, request: TargetRequest) -> dict[str, Any]:

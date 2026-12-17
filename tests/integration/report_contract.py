@@ -797,6 +797,7 @@ def _desktop_return_rejections_evidence(report: dict[str, Any]) -> bool:
         "corrupt": ("a", "upload", 422, "invalid_package"),
         "stale": ("a", "review", 409, "return_baseline_mismatch"),
         "wrong-recipient": ("b", "prerequisites", 409, "package_recipient_mismatch"),
+        "wrong-installation": ("a", "prerequisites", 409, "package_recipient_mismatch"),
     }
     if not isinstance(evidence, dict) or set(evidence) != set(expected):
         return False
@@ -809,6 +810,7 @@ def _desktop_return_rejections_evidence(report: dict[str, Any]) -> bool:
             or type(entry.get("keyboard_interactions")) is not int
             or entry["keyboard_interactions"] <= 0
             or not re.fullmatch(r"[a-f0-9]{64}", str(entry.get("archive_sha256", "")))
+            or entry.get("received_sha256") != entry["archive_sha256"]
             or not all(
                 entry.get(field) is True
                 for field in (
@@ -820,7 +822,7 @@ def _desktop_return_rejections_evidence(report: dict[str, Any]) -> bool:
             )
         ):
             return False
-    return True
+    return len({entry["archive_sha256"] for entry in evidence.values()}) == len(expected)
 
 
 def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[str, Any]]:
