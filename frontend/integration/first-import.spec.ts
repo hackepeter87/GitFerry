@@ -510,6 +510,65 @@ test("return-export downloads the joint archive from the isolated B browser", as
   });
 });
 
+for (const scenario of [
+  { name: "corrupt", step: "upload", endpoint: "/api/v1/package-uploads/", method: "PUT", status: 422, code: "invalid_package", message: "not a supported, intact GitFerry package" },
+  { name: "stale", step: "review", endpoint: "/review", method: "POST", status: 409, code: "return_baseline_mismatch", message: "baseline differs from the original local export" },
+  { name: "wrong-recipient", step: "prerequisites", endpoint: "/prerequisites", method: "POST", status: 409, code: "package_recipient_mismatch", message: "addressed to a different Gitea installation" },
+] as const) {
+  test(`return-reject-${scenario.name} reports the failure and offers no executable plan`, async ({ page }) => {
+    if (!archive) throw new Error("return archive fixture is required");
+    await login(page);
+    const uploads = page.locator(".package-uploads-panel");
+    const panel = page.locator(".package-admission-panel");
+    await uploads.getByLabel("Package archive (.zip)").setInputFiles(archive);
+    const uploaded = page.waitForResponse((response) =>
+      response.request().method() === "PUT" &&
+      new URL(response.url()).pathname.startsWith("/api/v1/package-uploads/"),
+    );
+    await activate(page, uploads.getByRole("button", { name: "Send package" }));
+    const upload = await uploaded;
+    const uploadId = new URL(upload.url()).pathname.split("/").pop()!;
+    const row = uploads.getByRole("button", { name: new RegExp(uploadId) });
+    let rejected = upload;
+    if (scenario.step === "upload") {
+      await expect(uploads.getByRole("alert")).toContainText(scenario.message);
+      await activate(page, uploads.getByRole("button", { name: "Refresh uploads" }));
+      await expect(row.locator(".package-status")).toHaveText("Failed");
+      await activate(page, row);
+      await expect(uploads.getByRole("alert")).toContainText("Validation failed");
+      await expect(panel).toHaveCount(0);
+    } else {
+      expect(upload.ok(), await upload.text()).toBe(true);
+      const { package_ref: packageRef } = await upload.json();
+      await expect(row.locator(".package-status")).toHaveText("Ready for review");
+      await activate(page, row);
+      if (scenario.step === "prerequisites") {
+        await expect(uploads.locator(".package-summary")).toContainText("Recipient: source");
+      }
+      await choose(page, panel.getByLabel("Locally approved target"), scenario.step === "prerequisites" ? "target" : "source");
+      const rejection = page.waitForResponse((response) =>
+        response.request().method() === scenario.method &&
+        new URL(response.url()).pathname === `/api/v1/packages/${packageRef}${scenario.endpoint}`,
+      );
+      await activate(page, panel.getByRole("button", { name: "Load prerequisites" }));
+      if (scenario.step === "review") {
+        await expect(panel.getByRole("heading", { name: "Sender proposal" })).toBeVisible();
+        await activate(page, panel.getByRole("button", { name: "Admit package locally" }));
+        await expect(panel.getByRole("button", { name: "Review plan selection" })).toBeDisabled();
+      } else {
+        await expect(panel.getByRole("button", { name: "Admit package locally" })).toHaveCount(0);
+      }
+      rejected = await rejection;
+      await expect(panel.getByRole("alert")).toContainText(scenario.message);
+      await expect(panel.getByRole("button", { name: "Prepare draft for Transfer plans" })).toHaveCount(0);
+    }
+    expect(rejected.status()).toBe(scenario.status);
+    expect(await rejected.json()).toMatchObject({ error: { code: scenario.code } });
+    expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+    record({ http_status: rejected.status(), code: scenario.code, stage: scenario.step, no_draft_action: true });
+  });
+}
+
 test("return-import keeps an ambiguous issue write and its dependent comment halted", async ({ page }) => {
   if (!archive) throw new Error("the B browser download is required");
   await login(page);

@@ -34,6 +34,14 @@ class PackageAdmissionConflict(PackageError):
     """Received facts disagree with immutable bytes or local authority."""
 
 
+class ReturnBaselineMismatch(PackageAdmissionConflict):
+    """The return comparison differs from the original local export."""
+
+
+class PackageRecipientMismatch(PackageAdmissionConflict):
+    """The package names a different recipient from the selected local target."""
+
+
 def _forward_baselines(
     paths: RuntimePaths,
     state: StateStore,
@@ -161,7 +169,7 @@ def _facts(
         for selected in document["repositories"]:
             expected = return_baselines.get(str(selected["repository"]))
             if expected is None or expected != selected["comparison"]["original_baseline"]:
-                raise PackageAdmissionConflict(
+                raise ReturnBaselineMismatch(
                     "return package baseline differs from immutable local forward baseline"
                 )
         facts = _return_facts(connection, artifact, package_ref, target)

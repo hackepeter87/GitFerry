@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+from zipfile import ZipFile
 
 from browser_tunnel import browser_tunnel
 from connection_profile_probe import certificate
@@ -96,6 +97,7 @@ ASSERTIONS = frozenset(
         "git_return_control_and_network_isolation",
         "git_joint_return_v6_file_only",
         "git_joint_return_desktop_unknown_resolution",
+        "git_joint_return_desktop_package_rejections",
         "git_joint_return_metadata_identity_and_parent",
         "git_joint_return_git_ref_and_control",
         "git_joint_return_replay_no_duplicate",
@@ -250,6 +252,57 @@ def _run_browser(
     return value
 
 
+def _return_archive_variants(archive: Path) -> dict[str, Path]:
+    variants = {name: PACKAGE / f"joint-return-{name}.zip" for name in ("corrupt", "stale")}
+    with ZipFile(archive) as original:
+        document = json.loads(original.read("package.json"))
+        repository = document["repositories"][0]
+        bundle = repository["bundle"]["path"]
+        refs = repository["comparison"]
+        old_main = refs["original_baseline"]["refs/heads/main"]
+        desired_main = refs["desired"]["refs/heads/main"]
+        if old_main == desired_main:
+            raise ProbeFailure("return fixture must contain a distinct main commit")
+        # A structurally intact archive claims a later commit as the original baseline.
+        refs["original_baseline"]["refs/heads/main"] = desired_main
+        document["package_id"] += "-stale"
+        package_bytes = (json.dumps(document, sort_keys=True) + "\n").encode()
+        bundle_bytes = original.read(bundle)
+        replacements = {
+            "corrupt": {bundle: bytes([bundle_bytes[0] ^ 1]) + bundle_bytes[1:]},
+            "stale": {
+                "package.json": package_bytes,
+                "package.sha256": (hashlib.sha256(package_bytes).hexdigest() + "\n").encode(),
+            },
+        }
+        for case, path in variants.items():
+            with ZipFile(path, "w") as variant:
+                replacements_for_case = replacements[case]
+                for name in original.namelist():
+                    content = (
+                        replacements_for_case[name]
+                        if name in replacements_for_case
+                        else original.read(name)
+                    )
+                    variant.writestr(name, content)
+    return variants
+
+
+def _check_desktop_rejection(case: str, archive: Path, url: str, *, side: str) -> dict[str, Any]:
+    service = f"gitferry-{side}"
+    action = f"admission-snapshot-{side}"
+    before = _git_return_worker(service, action)
+    evidence = _run_browser(archive, f"return-reject-{case}", url)
+    after = _git_return_worker(service, action)
+    return {
+        **evidence,
+        "context": side,
+        "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "facts_unchanged": before["facts"] == after["facts"],
+        "no_remote_writes": before["remote_calls"] == after["remote_calls"],
+    }
+
+
 def run_source_export_probe() -> dict[str, Any]:
     worker_path = Path(__file__).with_name("source_export_worker.py")
     docker_copy(worker_path, "gitferry-a:/probe/source_export_worker.py")
@@ -388,6 +441,9 @@ def run_source_export_probe() -> dict[str, Any]:
     try:
         with browser_tunnel(COMPOSE) as base_url:
             joint_export = _run_browser(joint_archive, "return-export", base_url)
+            wrong_recipient = _check_desktop_rejection(
+                "wrong-recipient", joint_archive, base_url, side="b"
+            )
     finally:
         _target_worker("stop-browser")
     digest = hashlib.sha256(joint_archive.read_bytes()).hexdigest()
@@ -453,6 +509,17 @@ def run_source_export_probe() -> dict[str, Any]:
     joint_no_remote_writes_after_restart = writes_before_restart == writes_after_restart
     joint_apply = _git_return_worker("gitferry-a", "verify-joint-a")
     joint_replay = _git_return_worker("gitferry-a", "replay-joint-a")
+    variants = _return_archive_variants(joint_archive)
+    _worker("start-browser")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            package_rejections = {
+                case: _check_desktop_rejection(case, variant, base_url, side="a")
+                for case, variant in variants.items()
+            }
+    finally:
+        _worker("stop-browser")
+    package_rejections["wrong-recipient"] = wrong_recipient
     (WORK / "git-return-evidence.json").write_text(
         json.dumps(
             {
@@ -474,6 +541,7 @@ def run_source_export_probe() -> dict[str, Any]:
                 "joint_no_remote_writes_after_restart": joint_no_remote_writes_after_restart,
                 "joint_apply": joint_apply,
                 "joint_replay": joint_replay,
+                "desktop_package_rejections": package_rejections,
             },
             sort_keys=True,
             indent=2,
@@ -820,6 +888,14 @@ def run_source_export_probe() -> dict[str, Any]:
         and joint_recovery_read_only
         and joint_resume["confirmed"]
     )
+    assertions["git_joint_return_desktop_package_rejections"] = all(
+        entry["secure_session"]
+        and entry["keyboard_interactions"] > 0
+        and entry["no_draft_action"]
+        and entry["facts_unchanged"]
+        and entry["no_remote_writes"]
+        for entry in package_rejections.values()
+    )
     assertions["git_joint_return_metadata_identity_and_parent"] = (
         joint_apply["existing_issue_preserved"]
         and joint_apply["issue_author"] == "issue-author"
@@ -957,6 +1033,7 @@ def run_source_export_probe() -> dict[str, Any]:
         "status": "passed",
         "native_payloads": target_package["native_payloads"],
         "source_browser": source_browser,
+        "desktop_return_package_rejections": package_rejections,
         "desktop_return_recovery": {
             "issue_post": marked_issue_posts[0],
             "blocked_children": operator["blocked_child_count"],

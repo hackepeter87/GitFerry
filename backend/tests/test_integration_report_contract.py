@@ -286,6 +286,26 @@ def complete_probe_report() -> dict[str, object]:
             ],
         },
         "source_exports": {
+            "desktop_return_package_rejections": {
+                case: {
+                    "context": side,
+                    "stage": stage,
+                    "http_status": status,
+                    "code": code,
+                    "status": "passed",
+                    "keyboard_interactions": 1,
+                    "archive_sha256": "f" * 64,
+                    "secure_session": True,
+                    "no_draft_action": True,
+                    "facts_unchanged": True,
+                    "no_remote_writes": True,
+                }
+                for case, side, stage, status, code in (
+                    ("corrupt", "a", "upload", 422, "invalid_package"),
+                    ("stale", "a", "review", 409, "return_baseline_mismatch"),
+                    ("wrong-recipient", "b", "prerequisites", 409, "package_recipient_mismatch"),
+                )
+            },
             "desktop_return_recovery": {
                 "issue_post": {
                     "method": "POST",
@@ -398,6 +418,7 @@ def complete_probe_report() -> dict[str, object]:
                     "git_return_control_and_network_isolation",
                     "git_joint_return_v6_file_only",
                     "git_joint_return_desktop_unknown_resolution",
+                    "git_joint_return_desktop_package_rejections",
                     "git_joint_return_metadata_identity_and_parent",
                     "git_joint_return_git_ref_and_control",
                     "git_joint_return_replay_no_duplicate",
@@ -1044,6 +1065,7 @@ def test_create_recovery_requires_matching_endpoint_and_lost_response_marker(
         "git_return_control_and_network_isolation",
         "git_joint_return_v6_file_only",
         "git_joint_return_desktop_unknown_resolution",
+        "git_joint_return_desktop_package_rejections",
         "git_joint_return_metadata_identity_and_parent",
         "git_joint_return_git_ref_and_control",
         "git_joint_return_replay_no_duplicate",
@@ -1074,6 +1096,22 @@ def test_desktop_return_recovery_requires_fault_and_confirmation_evidence(
 ) -> None:
     report = complete_probe_report()
     del report["source_exports"]["desktop_return_recovery"][missing]
+    assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
+
+
+@pytest.mark.parametrize(
+    ("case", "missing"),
+    [("corrupt", "http_status"), ("stale", "facts_unchanged"), ("wrong-recipient", None)],
+)
+def test_desktop_return_rejections_require_all_cases_and_evidence(
+    tmp_path: Path, case: str, missing: str | None
+) -> None:
+    report = complete_probe_report()
+    rejections = report["source_exports"]["desktop_return_package_rejections"]
+    if missing is None:
+        del rejections[case]
+    else:
+        del rejections[case][missing]
     assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
 
 

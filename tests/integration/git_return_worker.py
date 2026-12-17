@@ -1436,6 +1436,32 @@ def replay_joint_return() -> dict[str, Any]:
     }
 
 
+def admission_snapshot(root: Path) -> dict[str, str]:
+    state = StateStore(_paths(root).state_database)
+    with state.read_connection() as connection:
+        rows = {
+            table: sorted(
+                json.dumps(tuple(row), sort_keys=True)
+                for row in connection.execute(f"SELECT * FROM {table}")  # noqa: S608
+            )
+            for table in (
+                "package_receipts",
+                "object_origins",
+                "object_mappings",
+                "identity_bindings",
+                "baselines",
+                "transfer_plans",
+                "operations",
+                "operation_events",
+            )
+        }
+    log = root / "remote-events.jsonl"
+    return {
+        "facts": hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest(),
+        "remote_calls": hashlib.sha256(log.read_bytes() if log.exists() else b"").hexdigest(),
+    }
+
+
 def main() -> None:
     actions = {
         "export-b": export_return,
@@ -1450,6 +1476,8 @@ def main() -> None:
         "observe-interrupted-joint-a": observe_interrupted_joint_return,
         "verify-joint-a": verify_joint_return,
         "replay-joint-a": replay_joint_return,
+        "admission-snapshot-a": lambda: admission_snapshot(A_ROOT),
+        "admission-snapshot-b": lambda: admission_snapshot(B_ROOT),
     }
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=actions)

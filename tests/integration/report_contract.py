@@ -791,6 +791,38 @@ def _desktop_return_recovery_evidence(report: dict[str, Any]) -> bool:
     )
 
 
+def _desktop_return_rejections_evidence(report: dict[str, Any]) -> bool:
+    evidence = _value(report, "source_exports.desktop_return_package_rejections")
+    expected = {
+        "corrupt": ("a", "upload", 422, "invalid_package"),
+        "stale": ("a", "review", 409, "return_baseline_mismatch"),
+        "wrong-recipient": ("b", "prerequisites", 409, "package_recipient_mismatch"),
+    }
+    if not isinstance(evidence, dict) or set(evidence) != set(expected):
+        return False
+    for case, outcome in expected.items():
+        entry = evidence[case]
+        if not isinstance(entry, dict) or (
+            tuple(entry.get(field) for field in ("context", "stage", "http_status", "code"))
+            != outcome
+            or entry.get("status") != "passed"
+            or type(entry.get("keyboard_interactions")) is not int
+            or entry["keyboard_interactions"] <= 0
+            or not re.fullmatch(r"[a-f0-9]{64}", str(entry.get("archive_sha256", "")))
+            or not all(
+                entry.get(field) is True
+                for field in (
+                    "secure_session",
+                    "no_draft_action",
+                    "facts_unchanged",
+                    "no_remote_writes",
+                )
+            )
+        ):
+            return False
+    return True
+
+
 def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[str, Any]]:
     """Map every requested regression to an executed assertion or focused unit test."""
 
@@ -1102,6 +1134,7 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                         "git_return_control_and_network_isolation",
                         "git_joint_return_v6_file_only",
                         "git_joint_return_desktop_unknown_resolution",
+                        "git_joint_return_desktop_package_rejections",
                         "git_joint_return_metadata_identity_and_parent",
                         "git_joint_return_git_ref_and_control",
                         "git_joint_return_replay_no_duplicate",
@@ -1113,6 +1146,7 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                 ),
             )
             and _desktop_return_recovery_evidence(report)
+            and _desktop_return_rejections_evidence(report)
             and bool(_value(report, "source_exports.image_id"))
             and _value(report, "source_exports.image_id") == _value(report, "oci_runtime.image_id"),
             "tests/integration/source_export_probe.py",

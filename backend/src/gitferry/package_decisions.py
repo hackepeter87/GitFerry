@@ -12,7 +12,12 @@ from gitferry.application_package import PackageArtifact, load_package_metadata
 from gitferry.comment_operations import resolve_author_binding
 from gitferry.connection_probe import LocalReferences
 from gitferry.connection_profiles import normalize_url
-from gitferry.package_admission import PackageAdmissionConflict, PackageAdmissions, _authority
+from gitferry.package_admission import (
+    PackageAdmissionConflict,
+    PackageAdmissions,
+    PackageRecipientMismatch,
+    _authority,
+)
 from gitferry.package_selection import _selector
 from gitferry.state_store import BindingConflict, OperationBlocked
 from gitferry.target_accounts import check_target_account
@@ -97,7 +102,7 @@ class PackageDecisions:
     def _artifact(self, package_ref: str, request: TargetRequest) -> PackageArtifact:
         artifact = self.admissions.artifact(package_ref)
         if artifact.document["recipient"]["instance_key"] != request.target_instance_key:
-            raise PackageAdmissionConflict("package recipient differs from selected target")
+            raise PackageRecipientMismatch("package recipient differs from selected target")
         if (
             isinstance(request, DecisionRequest)
             and artifact.digest_sha256 != request.expected_digest

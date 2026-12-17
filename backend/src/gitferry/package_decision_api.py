@@ -19,7 +19,7 @@ from gitferry.auth_api import (
 from gitferry.connection_probe import ConnectionUnavailable
 from gitferry.connection_profiles import ProfileConflict
 from gitferry.gitea_provisioning import ProvisioningTargetConflict
-from gitferry.package_admission import PackageAdmissionConflict
+from gitferry.package_admission import PackageAdmissionConflict, PackageRecipientMismatch
 from gitferry.package_api import _admin_read, _service
 from gitferry.package_decisions import (
     AccountRequest,
@@ -48,6 +48,13 @@ def create_package_decision_router(settings: AuthCookieSettings) -> APIRouter:
             return await run_in_threadpool(action, service, value)
         except AuthBoundaryError:
             raise
+        except PackageRecipientMismatch:
+            raise AuthBoundaryError(
+                409,
+                "package_recipient_mismatch",
+                "This package is addressed to a different Gitea installation. "
+                "Check the recipient shown in the package scope.",
+            ) from None
         except (
             BindingConflict,
             PlanConflict,

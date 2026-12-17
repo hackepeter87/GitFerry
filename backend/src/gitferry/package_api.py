@@ -15,7 +15,11 @@ from gitferry.auth_api import (
     admin_csrf_dependency,
     require_authenticated,
 )
-from gitferry.package_admission import PackageAdmissionConflict, PackageAdmissions
+from gitferry.package_admission import (
+    PackageAdmissionConflict,
+    PackageAdmissions,
+    ReturnBaselineMismatch,
+)
 from gitferry.plan_api import _json_body
 from gitferry.state_store import (
     MappingConflict,
@@ -168,6 +172,13 @@ async def _run(
         return operation(_service(request), value)
     except AuthBoundaryError:
         raise
+    except ReturnBaselineMismatch:
+        raise AuthBoundaryError(
+            409,
+            "return_baseline_mismatch",
+            "The return package baseline differs from the original local export. "
+            "Verify the original transfer before requesting a corrected return package.",
+        ) from None
     except (
         PackageAdmissionConflict,
         PlanConflict,
