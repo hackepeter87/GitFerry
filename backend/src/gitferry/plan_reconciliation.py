@@ -29,7 +29,13 @@ from .operations import OperationExecutor
 from .plan_application import PlanRequest, parse_plan_request
 from .runtime import RuntimePaths
 from .state_codec import canonical_json
-from .state_store import OperationBlocked, OperationRecord, StateStore, TargetConfirmation
+from .state_store import (
+    RECEIPT_REQUIRED_CREATES,
+    OperationBlocked,
+    OperationRecord,
+    StateStore,
+    TargetConfirmation,
+)
 from .transfer_plans import PlanService
 
 ISSUE_WRITES = frozenset({"create_issue", "update_issue"})
@@ -73,6 +79,7 @@ def reconciliation_available(state: StateStore, plan: dict[str, Any], step: dict
         plan["status"] not in ("blocked", "failed", "cancelled")
         or step["status"] != "outcome_unknown"
         or step["operation_type"] not in RECONCILABLE_TYPES
+        or reconciliation_missing_create_response(state, step)
     ):
         return False
     try:
@@ -81,6 +88,14 @@ def reconciliation_available(state: StateStore, plan: dict[str, Any], step: dict
         return bool(_repository_id(state, request, operation))
     except (KeyError, OperationBlocked, ValueError):
         return False
+
+
+def reconciliation_missing_create_response(state: StateStore, step: dict[str, Any]) -> bool:
+    return (
+        step["status"] == "outcome_unknown"
+        and step["operation_type"] in RECEIPT_REQUIRED_CREATES
+        and not state.has_verified_create_response(step["operation_id"])
+    )
 
 
 def _live_proof(

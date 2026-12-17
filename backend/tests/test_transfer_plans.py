@@ -255,7 +255,10 @@ def test_git_drift_blocks_same_ref_after_restart_but_leaves_other_refs_available
         assert reopened.begin(plan["plan_id"])["status"] == status
 
 
-def test_repackaging_a_child_cannot_drop_its_unresolved_ref_dependency(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cancel_before_execution", [False, True])
+def test_repackaging_retains_actual_dependency_halts_only(
+    tmp_path: Path, cancel_before_execution: bool
+) -> None:
     store, evidence = _store(tmp_path)
     repository = store.register_origin(OriginKey("target", "owner/repo", "repository", "99"))
     store.add_object_mapping(repository.id, "target", "owner/repo", "99")
@@ -277,6 +280,13 @@ def test_repackaging_a_child_cannot_drop_its_unresolved_ref_dependency(tmp_path:
         dependencies={"ref": [], "op-1": ["ref"]},
     )
     service.queue(original["plan_id"], original["digest"])
+    if cancel_before_execution:
+        assert service.cancel(original["plan_id"])["status"] == "cancelled"
+        reopened = StateStore(store.path)
+        _plan(PlanService(reopened), evidence, round_key="repackaged-after-cancellation")
+        reopened.start_executor_session("replacement")
+        assert reopened.claim_operation("op-1", "replacement").status == "executing"
+        return
     store.mark_operation_conflict(
         "ref", conflict_type="git_target_drift", reason="ref moved", evidence={}
     )

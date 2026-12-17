@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -352,6 +353,7 @@ def test_issue_resolution_cli_reads_the_registered_target(
         pass
 
     unreadable = True
+    revoke_during_read = False
     live_repository_id = 420
     repository = state.register_origin(OriginKey("a", "org/repo", "repository", "12"))
     state.add_object_mapping(repository.id, "b", "org/repo", "42")
@@ -362,6 +364,11 @@ def test_issue_resolution_cli_reads_the_registered_target(
         connection.execute(
             "UPDATE connection_profiles SET locally_approved=1 WHERE instance_key='b'"
         )
+        identity = '{"account_id":"88","login":"bot","ca_digest":"system"}'
+        connection.execute(
+            "INSERT INTO connection_checks VALUES ('b',1,?,?, '1970-01-01')",
+            (identity, identity),
+        )
 
     def remote(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
@@ -370,6 +377,11 @@ def test_issue_resolution_cli_reads_the_registered_target(
         if request.url.path == "/api/v1/repos/org/repo":
             return httpx.Response(200, json={"id": live_repository_id})
         assert str(request.url) == "https://b.invalid/api/v1/repos/org/repo/issues/7"
+        if revoke_during_read:
+            with state.transaction() as connection:
+                connection.execute(
+                    "UPDATE connection_profiles SET locally_approved=0 WHERE instance_key='b'"
+                )
         return httpx.Response(200, json=[] if unreadable else client.objects[7])
 
     def issue_client(base_url: str, **kwargs: Any) -> GiteaIssueClient:
@@ -383,6 +395,7 @@ def test_issue_resolution_cli_reads_the_registered_target(
             "login": "bot",
             "account_id": "88",
             "observed_identity": {"ca_digest": "system"},
+            "evidence_digest": hashlib.sha256(identity.encode()).hexdigest(),
         },
     )
     monkeypatch.setattr("gitferry.cli.LocalReferences.token", lambda *args: "synthetic-token")
@@ -412,5 +425,14 @@ def test_issue_resolution_cli_reads_the_registered_target(
     assert state.get_operation(operation.operation_id).status == "outcome_unknown"
 
     unreadable = False
+    revoke_during_read = True
+    assert main(args) == 2
+    assert "approval changed during reconciliation" in capsys.readouterr().out
+    assert state.get_operation(operation.operation_id).status == "outcome_unknown"
+    revoke_during_read = False
+    with state.transaction() as connection:
+        connection.execute(
+            "UPDATE connection_profiles SET locally_approved=1 WHERE instance_key='b'"
+        )
     assert main(args) == 0
     assert '"status": "confirmed"' in capsys.readouterr().out

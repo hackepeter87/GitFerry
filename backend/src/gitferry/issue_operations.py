@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 import httpx
@@ -329,6 +330,7 @@ def resolve_unknown_issue_operation(
     *,
     target_global_id: str,
     target_issue_index: int,
+    validate_target: Callable[[sqlite3.Connection], None] | None = None,
 ) -> OperationRecord:
     operation = state.get_operation(operation_id)
     proof = verify_unknown_issue_operation(
@@ -346,4 +348,5 @@ def resolve_unknown_issue_operation(
         observed_intent=operation.intent,
         observed_state=proof.observed_state,
         evidence="operator-selected issue verified in its mapped repository",
+        validate_plan=validate_target,
     )

@@ -490,6 +490,9 @@ def run_unknown(state: StateStore, index: int, *, hard_exit: bool) -> dict[str, 
     class RecordedResponse:
         authenticated_login = comments.authenticated_login
 
+        def verify_parent_issue(self, *args: Any) -> None:
+            comments.verify_parent_issue(*args)
+
         def verified_comment(self, *args: Any) -> dict[str, Any]:
             return comments.verified_comment(*args)
 

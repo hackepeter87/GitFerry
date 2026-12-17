@@ -28,6 +28,7 @@ from gitferry.plan_reconciliation import (
     ISSUE_WRITES,
     reconcile_plan_operation,
     reconciliation_available,
+    reconciliation_missing_create_response,
 )
 from gitferry.profile_api import MAX_CONFIGURATION_BYTES, parse_configuration
 from gitferry.state_store import OperationBlocked, StateStore, StateStoreError
@@ -61,6 +62,8 @@ def _reconciliation_actions(state: StateStore, plan: dict[str, Any]) -> dict[str
             if reconciliation_available(state, plan, operation)
             else None
         )
+        if reconciliation_missing_create_response(state, operation):
+            operation["reconciliation_blocker"] = "create_response_unavailable"
     return plan
 
 

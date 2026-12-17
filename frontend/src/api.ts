@@ -177,6 +177,7 @@ export interface PlanPreview {
 
 export interface PlanOperation {
   reconciliation?: {requires_issue_index: boolean} | null;
+  reconciliation_blocker?: "create_response_unavailable";
   operation_id: string;
   step_index?: number;
   operation_type: string;

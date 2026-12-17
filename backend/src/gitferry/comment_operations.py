@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 from gitferry.gitea_comments import (
@@ -342,6 +343,7 @@ def resolve_unknown_comment_operation(
     operation_id: str,
     *,
     target_comment_id: str,
+    validate_target: Callable[[sqlite3.Connection], None] | None = None,
 ) -> OperationRecord:
     operation = state.get_operation(operation_id)
     proof = verify_unknown_comment_operation(
@@ -355,4 +357,5 @@ def resolve_unknown_comment_operation(
         observed_state=proof.observed_state,
         evidence="operator-selected comment verified through complete expected-issue listing",
         target_native_created_at=proof.target_native_created_at,
+        validate_plan=validate_target,
     )

@@ -459,11 +459,13 @@ class PlanService:
         # prevents its prepared descendants in the same journal transaction.
         for step in plan["operations"]:
             operation_id = step["operation_id"]
-            if step["status"] == "prepared" and unavailable.intersection(
-                dependencies.get(operation_id, [])
-            ):
+            halted = tuple(sorted(unavailable.intersection(dependencies.get(operation_id, []))))
+            if step["status"] in {"prepared", "blocked_parent"} and halted:
                 self.store._block_prepared_operation(
-                    connection, operation_id, "planned dependency requires reconciliation"
+                    connection,
+                    operation_id,
+                    "planned dependency requires reconciliation",
+                    dependency_operation_ids=halted,
                 )
                 unavailable.add(operation_id)
 

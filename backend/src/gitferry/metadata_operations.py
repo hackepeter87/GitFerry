@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -244,6 +245,7 @@ def resolve_unknown_metadata_operation(
     *,
     target_global_id: str,
     evidence: str,
+    validate_target: Callable[[sqlite3.Connection], None] | None = None,
 ) -> OperationRecord:
     operation = state.get_operation(operation_id)
     proof = verify_unknown_metadata_operation(
@@ -257,6 +259,7 @@ def resolve_unknown_metadata_operation(
         evidence=evidence,
         observed_state=proof.observed_state,
         target_native_created_at=proof.target_native_created_at,
+        validate_plan=validate_target,
     )
 
 

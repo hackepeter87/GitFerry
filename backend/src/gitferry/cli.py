@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import sqlite3
 import ssl
 import stat
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +54,7 @@ MAX_SECRET_FILE_BYTES = 4096
 
 def _checked_reconciliation_endpoint(
     state: StateStore, operation: OperationRecord, ca_file: Path | None
-) -> tuple[str, ssl.SSLContext]:
+) -> tuple[str, ssl.SSLContext, Callable[[sqlite3.Connection], None]]:
     profiles = ProfileService(state)
     profile = profiles.get(operation.target_instance_key)
     if not profile.enabled or not profile.locally_approved:
@@ -90,10 +92,25 @@ def _checked_reconciliation_endpoint(
         remote = admin.find_repository(operation.target_repository_scope)
         if remote is None or str(remote.get("id")) != replicas[0]["target_global_id"]:
             raise OperationBlocked("live repository differs from the confirmed local replica")
-    current = profiles.get(profile.instance_key)
-    if current.revision != profile.revision or not current.enabled or not current.locally_approved:
-        raise OperationBlocked("local approval changed during reconciliation")
-    return profile.base_url, context
+
+    def verify_approval(connection: sqlite3.Connection) -> None:
+        current = profiles._get(connection, profile.instance_key)
+        check = connection.execute(
+            "SELECT approved_identity, observed_identity FROM connection_checks "
+            "WHERE instance_key=? AND profile_revision=?",
+            (profile.instance_key, profile.revision),
+        ).fetchone()
+        if (
+            current != profile
+            or check is None
+            or not check["approved_identity"]
+            or check["approved_identity"] != check["observed_identity"]
+            or hashlib.sha256(check["approved_identity"].encode()).hexdigest()
+            != checks["evidence_digest"]
+        ):
+            raise OperationBlocked("local approval changed during reconciliation")
+
+    return profile.base_url, context, verify_approval
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -397,7 +414,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"{args.password_env}"
                     )
                 operation = state.get_operation(args.operation_id)
-                endpoint, metadata_verify = _checked_reconciliation_endpoint(
+                endpoint, metadata_verify, validate_target = _checked_reconciliation_endpoint(
                     state, operation, args.ca_file
                 )
                 metadata_client = GiteaMetadataClient(
@@ -413,6 +430,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         args.operation_id,
                         target_global_id=args.target_global_id,
                         evidence=args.evidence,
+                        validate_target=validate_target,
                     )
                 print(
                     json.dumps(
@@ -435,7 +453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"issue reconciliation password environment is unset: {args.password_env}"
                     )
                 issue_operation = state.get_operation(args.operation_id)
-                endpoint, issue_verify = _checked_reconciliation_endpoint(
+                endpoint, issue_verify, validate_target = _checked_reconciliation_endpoint(
                     state, issue_operation, args.ca_file
                 )
                 issues = GiteaIssueClient(
@@ -451,6 +469,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         args.operation_id,
                         target_global_id=args.target_global_id,
                         target_issue_index=args.target_issue_index,
+                        validate_target=validate_target,
                     )
                 print(
                     json.dumps(
@@ -473,7 +492,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"comment reconciliation password environment is unset: {args.password_env}"
                     )
                 operation = state.get_operation(args.operation_id)
-                endpoint, comment_verify = _checked_reconciliation_endpoint(
+                endpoint, comment_verify, validate_target = _checked_reconciliation_endpoint(
                     state, operation, args.ca_file
                 )
                 with GiteaCommentClient(
@@ -487,6 +506,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         comments,
                         args.operation_id,
                         target_comment_id=args.target_comment_id,
+                        validate_target=validate_target,
                     )
                 print(
                     json.dumps(

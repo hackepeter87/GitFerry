@@ -1089,20 +1089,36 @@ class StateStore:
 
     @staticmethod
     def _require_plan_dependencies(connection: sqlite3.Connection, operation_id: str) -> None:
-        """Earlier active plans retain their dependency constraints for a reused step."""
-        plans = connection.execute(
-            "SELECT p.document_json FROM transfer_plans AS p "
-            "JOIN plan_steps AS s USING(plan_id) "
-            "WHERE s.operation_id=? AND p.status!='draft'",
+        """A reissued step retains constraints that actually halted it."""
+        events = connection.execute(
+            "SELECT evidence_json FROM operation_events WHERE operation_id=? AND "
+            "to_status='blocked_parent' AND reason IN "
+            "('planned dependency requires reconciliation', "
+            "'planned parent operation is not confirmed')",
             (operation_id,),
-        )
+        ).fetchall()
         dependencies = {
             dependency
-            for plan in plans
-            for dependency in _decode_object(plan["document_json"])["dependencies"].get(
-                operation_id, []
-            )
+            for event in events
+            if event["evidence_json"] is not None
+            for dependency in _decode_object(event["evidence_json"])["dependency_operation_ids"]
         }
+        if any(event["evidence_json"] is None for event in events):
+            # Older journals recorded the halt but did not include its dependency IDs.
+            plans = connection.execute(
+                "SELECT p.document_json FROM transfer_plans AS p "
+                "JOIN plan_steps AS s USING(plan_id) "
+                "WHERE s.operation_id=? AND EXISTS (SELECT 1 FROM plan_events AS e "
+                "WHERE e.plan_id=p.plan_id AND e.to_status IN ('blocked','failed'))",
+                (operation_id,),
+            ).fetchall()
+            dependencies.update(
+                dependency
+                for plan in plans
+                for dependency in _decode_object(plan["document_json"])["dependencies"].get(
+                    operation_id, []
+                )
+            )
         for dependency in sorted(dependencies):
             parent = connection.execute(
                 "SELECT status FROM operations WHERE operation_id=?", (dependency,)
@@ -1112,14 +1128,38 @@ class StateStore:
 
     @staticmethod
     def _block_prepared_operation(
-        connection: sqlite3.Connection, operation_id: str, reason: str
+        connection: sqlite3.Connection,
+        operation_id: str,
+        reason: str,
+        *,
+        dependency_operation_ids: tuple[str, ...] = (),
     ) -> None:
         row = connection.execute(
             "SELECT status FROM operations WHERE operation_id = ?", (operation_id,)
         ).fetchone()
         if row is None:
             raise KeyError(f"unknown operation: {operation_id}")
+        encoded = (
+            _canonical_json({"dependency_operation_ids": dependency_operation_ids})
+            if dependency_operation_ids
+            else None
+        )
         if row["status"] == "blocked_parent":
+            if (
+                encoded
+                and connection.execute(
+                    "SELECT 1 FROM operation_events WHERE operation_id=? "
+                    "AND to_status='blocked_parent' AND reason=? AND evidence_json=?",
+                    (operation_id, reason, encoded),
+                ).fetchone()
+                is None
+            ):
+                connection.execute(
+                    "INSERT INTO operation_events "
+                    "(operation_id, from_status, to_status, reason, created_at, evidence_json) "
+                    "VALUES (?, 'blocked_parent', 'blocked_parent', ?, ?, ?)",
+                    (operation_id, reason, _now(), encoded),
+                )
             return
         if row["status"] != "prepared":
             raise OperationBlocked(
@@ -1133,16 +1173,25 @@ class StateStore:
         )
         connection.execute(
             "INSERT INTO operation_events "
-            "(operation_id, from_status, to_status, reason, created_at) "
-            "VALUES (?, 'prepared', 'blocked_parent', ?, ?)",
-            (operation_id, reason, timestamp),
+            "(operation_id, from_status, to_status, reason, created_at, evidence_json) "
+            "VALUES (?, 'prepared', 'blocked_parent', ?, ?, ?)",
+            (
+                operation_id,
+                reason,
+                timestamp,
+                encoded,
+            ),
         )
 
-    def block_operation_on_parent(self, operation_id: str, reason: str) -> OperationRecord:
+    def block_operation_on_parent(
+        self, operation_id: str, reason: str, *, dependency_operation_ids: tuple[str, ...] = ()
+    ) -> OperationRecord:
         """Persist that no child POST was attempted because its parent is unresolved."""
         _require_text(reason, "reason")
         with self.transaction() as connection:
-            self._block_prepared_operation(connection, operation_id, reason)
+            self._block_prepared_operation(
+                connection, operation_id, reason, dependency_operation_ids=dependency_operation_ids
+            )
         return self.get_operation(operation_id)
 
     def unblock_parent_operation(self, operation_id: str, parent_origin_id: str) -> OperationRecord:
@@ -1394,6 +1443,19 @@ class StateStore:
                 raise OperationBlocked("operation has no unrecorded execution event")
 
     @staticmethod
+    def _create_receipt(connection: sqlite3.Connection, operation_id: str) -> dict[str, Any] | None:
+        event = connection.execute(
+            "SELECT evidence_json FROM operation_events WHERE operation_id=? "
+            "AND from_status='prepared' AND to_status='executing' ORDER BY event_id DESC LIMIT 1",
+            (operation_id,),
+        ).fetchone()
+        return _decode_object(event["evidence_json"]) if event and event["evidence_json"] else None
+
+    def has_verified_create_response(self, operation_id: str) -> bool:
+        with self.read_connection() as connection:
+            return self._create_receipt(connection, operation_id) is not None
+
+    @staticmethod
     def _require_create_receipt(
         connection: sqlite3.Connection,
         operation: sqlite3.Row,
@@ -1403,14 +1465,9 @@ class StateStore:
     ) -> None:
         if operation["operation_type"] not in RECEIPT_REQUIRED_CREATES:
             return
-        event = connection.execute(
-            "SELECT evidence_json FROM operation_events WHERE operation_id=? "
-            "AND from_status='prepared' AND to_status='executing' ORDER BY event_id DESC LIMIT 1",
-            (operation["operation_id"],),
-        ).fetchone()
-        if event is None or event["evidence_json"] is None:
+        proof = StateStore._create_receipt(connection, operation["operation_id"])
+        if proof is None:
             raise OperationBlocked("no verified response identifies the created remote object")
-        proof = _decode_object(event["evidence_json"])
         if proof != {
             "target_global_id": target_global_id,
             "target_issue_index": target_issue_index,

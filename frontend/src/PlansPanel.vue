@@ -266,6 +266,7 @@ function handleError(cause: unknown, fallback: string): void {
             :key="`${selected.plan_id}:${operation.operation_id}:${operation.status}`"
             :plan-id="selected.plan_id" :operation="operation"
             @session-expired="emit('session-expired')" />
+          <p v-if="operation.reconciliation_blocker === 'create_response_unavailable'" class="supporting" role="status">GitFerry has no verified response from this creation. The operation stays halted and will not be sent again.</p>
           <ReconcileOperation v-if="operation.reconciliation"
             :key="`${selected.plan_id}:${selected.digest}:${operation.operation_id}`"
             :plan-id="selected.plan_id" :digest="selected.digest" :operation-id="operation.operation_id"

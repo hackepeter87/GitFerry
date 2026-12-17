@@ -257,6 +257,29 @@ def test_reconciliation_rejects_a_replica_claimed_by_another_origin(tmp_path: Pa
     assert state.get_operation(operation_id).status == "outcome_unknown"
 
 
+def test_reconciliation_actions_explain_missing_create_response(tmp_path: Path) -> None:
+    from gitferry.plan_api import _reconciliation_actions
+    from gitferry.plan_application import prepare_transfer_plan
+    from gitferry.state_store import OriginKey
+    from gitferry.transfer_plans import PlanService
+
+    state, selection = configured_plan(tmp_path)
+    repo = state.register_origin(OriginKey("source", "org/repo", "repository", "34"))
+    state.add_object_mapping(repo.id, "target", "org/repo", "84")
+    plan = prepare_transfer_plan(state, selection)
+    operation_id = plan["operations"][0]["operation_id"]
+    state.start_executor_session("lost")
+    state.claim_operation(operation_id, "lost")
+    state.mark_outcome_unknown(operation_id, "response lost")
+    with state.transaction() as connection:
+        connection.execute("UPDATE transfer_plans SET status='blocked'")
+    operations = _reconciliation_actions(state, PlanService(state).get(plan["plan_id"]))[
+        "operations"
+    ]
+    assert operations[0]["reconciliation"] is None
+    assert operations[0]["reconciliation_blocker"] == "create_response_unavailable"
+
+
 def test_recovery_repository_id_uses_durable_origin_and_ignores_first_import_claim(
     tmp_path: Path,
 ) -> None:
