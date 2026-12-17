@@ -813,10 +813,14 @@ def _desktop_return_rejections_evidence(report: dict[str, Any]) -> bool:
         return False
     for case, (context, stage, status, message) in expected.items():
         entry = evidence[case]
-        if not isinstance(entry, dict) or (
+        if not isinstance(entry, dict):
+            return False
+        visible_error = entry.get("visible_error")
+        if (
             (entry.get("context"), entry.get("stage"), entry.get("http_status"))
             != (context, stage, status)
-            or message not in str(entry.get("visible_error", ""))
+            or not isinstance(visible_error, str)
+            or message not in visible_error
             or entry.get("status") != "passed"
             or type(entry.get("keyboard_interactions")) is not int
             or entry["keyboard_interactions"] <= 0

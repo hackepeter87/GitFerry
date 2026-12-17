@@ -1150,6 +1150,13 @@ def test_desktop_return_rejections_require_all_cases_and_evidence(
     assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
 
 
+def test_desktop_return_rejection_rejects_nontext_alert(tmp_path: Path) -> None:
+    report = complete_probe_report()
+    corrupt = report["source_exports"]["desktop_return_package_rejections"]["corrupt"]
+    corrupt["visible_error"] = [corrupt["visible_error"]]
+    assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
+
+
 @pytest.mark.parametrize("image_id", [None, "sha256:" + "b" * 64])
 def test_browser_and_runtime_must_use_the_same_image(tmp_path: Path, image_id) -> None:
     module = report_contract()
