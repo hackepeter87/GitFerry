@@ -794,18 +794,29 @@ def _desktop_return_recovery_evidence(report: dict[str, Any]) -> bool:
 def _desktop_return_rejections_evidence(report: dict[str, Any]) -> bool:
     evidence = _value(report, "source_exports.desktop_return_package_rejections")
     expected = {
-        "corrupt": ("a", "upload", 422, "invalid_package"),
-        "stale": ("a", "review", 409, "return_baseline_mismatch"),
-        "wrong-recipient": ("b", "prerequisites", 409, "package_recipient_mismatch"),
-        "wrong-installation": ("a", "prerequisites", 409, "package_recipient_mismatch"),
+        "corrupt": ("a", "upload", 422, "not a supported, intact GitFerry package"),
+        "stale": ("a", "review", 409, "baseline differs from the original local export"),
+        "wrong-recipient": (
+            "b",
+            "prerequisites",
+            409,
+            "addressed to a different Gitea installation",
+        ),
+        "wrong-installation": (
+            "a",
+            "prerequisites",
+            409,
+            "addressed to a different Gitea installation",
+        ),
     }
     if not isinstance(evidence, dict) or set(evidence) != set(expected):
         return False
-    for case, outcome in expected.items():
+    for case, (context, stage, status, message) in expected.items():
         entry = evidence[case]
         if not isinstance(entry, dict) or (
-            tuple(entry.get(field) for field in ("context", "stage", "http_status", "code"))
-            != outcome
+            (entry.get("context"), entry.get("stage"), entry.get("http_status"))
+            != (context, stage, status)
+            or message not in str(entry.get("visible_error", ""))
             or entry.get("status") != "passed"
             or type(entry.get("keyboard_interactions")) is not int
             or entry["keyboard_interactions"] <= 0

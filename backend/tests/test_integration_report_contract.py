@@ -291,7 +291,7 @@ def complete_probe_report() -> dict[str, object]:
                     "context": side,
                     "stage": stage,
                     "http_status": status,
-                    "code": code,
+                    "visible_error": message,
                     "status": "passed",
                     "keyboard_interactions": 1,
                     "archive_sha256": digest * 64,
@@ -301,15 +301,29 @@ def complete_probe_report() -> dict[str, object]:
                     "facts_unchanged": True,
                     "no_remote_writes": True,
                 }
-                for case, side, stage, status, code, digest in (
-                    ("corrupt", "a", "upload", 422, "invalid_package", "a"),
-                    ("stale", "a", "review", 409, "return_baseline_mismatch", "b"),
+                for case, side, stage, status, message, digest in (
+                    (
+                        "corrupt",
+                        "a",
+                        "upload",
+                        422,
+                        "not a supported, intact GitFerry package",
+                        "a",
+                    ),
+                    (
+                        "stale",
+                        "a",
+                        "review",
+                        409,
+                        "baseline differs from the original local export",
+                        "b",
+                    ),
                     (
                         "wrong-recipient",
                         "b",
                         "prerequisites",
                         409,
-                        "package_recipient_mismatch",
+                        "addressed to a different Gitea installation",
                         "c",
                     ),
                     (
@@ -317,7 +331,7 @@ def complete_probe_report() -> dict[str, object]:
                         "a",
                         "prerequisites",
                         409,
-                        "package_recipient_mismatch",
+                        "addressed to a different Gitea installation",
                         "d",
                     ),
                 )
