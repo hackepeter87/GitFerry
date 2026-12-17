@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from gitferry.plan_diagnostics import bounded_observation
 from gitferry.state_store import TargetConfirmation
 
 
@@ -81,7 +82,12 @@ class GiteaCommentClient:
         return isinstance(issue_url, str) and issue_url.rstrip("/").endswith(f"/{issue_index}")
 
     def verify_parent_issue(self, repository: str, issue_index: int, issue_global_id: str) -> None:
-        value = self._request("GET", f"/repos/{repository}/issues/{issue_index}")
+        try:
+            value = self._request("GET", f"/repos/{repository}/issues/{issue_index}")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            raise CommentTargetConflict("mapped parent issue is absent") from None
         if (
             not isinstance(value, dict)
             or value.get("pull_request") is not None
@@ -138,6 +144,7 @@ def confirmation_from_comment(comment: Mapping[str, Any], issue_index: int) -> T
         target_global_id=str(identifier),
         target_issue_index=issue_index,
         target_native_created_at=created_at if isinstance(created_at, str) else None,
+        observed_state=bounded_observation({"body": comment["body"]}),
     )
 
 

@@ -341,9 +341,9 @@ def complete_probe_report() -> dict[str, object]:
                     "method": "POST",
                     "path": "/api/v1/repos/source-export-lab/selected/issues",
                     "status": 201,
-                    "response_dropped": True,
                 },
                 "blocked_children": 1,
+                "verified_create_response": True,
                 "unknown_after_restart": True,
                 "wrong_candidate_rejected": True,
                 "verified_before_confirmation": True,
@@ -475,6 +475,7 @@ def complete_probe_report() -> dict[str, object]:
                                 "label": "labels",
                                 "release": "releases",
                                 "attachment": "issues/1/assets",
+                                "comment_attachment": "issues/comments/2/assets",
                                 "release_asset": "releases/2/assets",
                             }[case.rsplit("-", 1)[0]],
                             **({"response_dropped": True} if case.endswith("-lost") else {}),
@@ -483,7 +484,10 @@ def complete_probe_report() -> dict[str, object]:
                         "new_round_blocked": True,
                         "wrong_native_id_rejected": True,
                         "http_writes_total": 1,
-                        "final_operation_status": "confirmed",
+                        "final_operation_status": "outcome_unknown"
+                        if case.endswith("-lost")
+                        else "confirmed",
+                        "candidate_rejected_without_receipt": case.endswith("-lost"),
                         "target_native_id": "7",
                     }
                     for case in (
@@ -494,6 +498,8 @@ def complete_probe_report() -> dict[str, object]:
                         "release-crash",
                         "release-lost",
                         "attachment-crash",
+                        "comment_attachment-crash",
+                        "comment_attachment-lost",
                         "release_asset-crash",
                         "release_asset-lost",
                     )
@@ -531,7 +537,7 @@ def complete_probe_report() -> dict[str, object]:
                     "asset_lost_restart_outcome_unknown",
                     "asset_lost_no_second_post",
                     "asset_lost_repackage_still_blocked",
-                    "asset_explicit_resolution_verifies_parent_and_bytes_without_post",
+                    "asset_candidate_without_receipt_stays_unknown_without_post",
                     "supported_metadata_creates_restart_and_reconcile_without_repeat",
                     "parent_mapping_confirmed",
                     "structure_bundle_and_metadata_confirmed",
@@ -1116,6 +1122,7 @@ def test_source_capture_assertion_is_required(tmp_path: Path, assertion: str) ->
     "missing",
     [
         "issue_post",
+        "verified_create_response",
         "unknown_after_restart",
         "wrong_candidate_rejected",
         "no_remote_writes_during_confirmation",

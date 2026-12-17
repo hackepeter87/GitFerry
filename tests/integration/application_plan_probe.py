@@ -59,7 +59,7 @@ ASSERTIONS = frozenset(
         "asset_lost_restart_outcome_unknown",
         "asset_lost_no_second_post",
         "asset_lost_repackage_still_blocked",
-        "asset_explicit_resolution_verifies_parent_and_bytes_without_post",
+        "asset_candidate_without_receipt_stays_unknown_without_post",
         "supported_metadata_creates_restart_and_reconcile_without_repeat",
         "new_packaging_cannot_bypass_unknown",
         "explicit_resolution_rejects_wrong_parent_author_and_content",
@@ -316,11 +316,19 @@ def qualify_metadata_create_recovery() -> dict[str, Any]:
     repository_path = f"/repos/{REPOSITORY}"
     releases = api(TARGET_URL, "GET", f"{repository_path}/releases")
     release = next(item for item in releases if item["tag_name"] == "portable-v1")
+    original_comment = next(
+        item for item in comments() if item["body"] == "Fähre 🚢\n**Kommentar**"
+    )
     cases = {
         "issue": ("create_issue", "issues", ("crash", "lost")),
         "label": ("create_label", "labels", ("crash", "lost")),
         "release": ("create_release", "releases", ("crash", "lost")),
         "attachment": ("upload_attachment", "issues/1/assets", ("crash",)),
+        "comment_attachment": (
+            "upload_attachment",
+            f"issues/comments/{original_comment['id']}/assets",
+            ("crash", "lost"),
+        ),
         "release_asset": (
             "upload_release_asset",
             f"releases/{release['id']}/assets",
@@ -365,7 +373,8 @@ def qualify_metadata_create_recovery() -> dict[str, Any]:
             if not halted or not worker("repackage", case)["blocked"]:
                 raise ProbeFailure(f"{case}: restart or new plan round bypassed uncertainty")
 
-            decoy, selected = original[0], added[0]
+            decoy_objects = original or api(TARGET_URL, "GET", f"{repository_path}/issues/1/assets")
+            decoy, selected = decoy_objects[0], added[0]
             invalid = worker(
                 "resolve",
                 case,
@@ -377,18 +386,21 @@ def qualify_metadata_create_recovery() -> dict[str, Any]:
                 or invalid["plan"]["operations"][0]["status"] != "outcome_unknown"
             ):
                 raise ProbeFailure(f"{case}: accepted another native object")
-            confirmed = worker(
+            attempted = worker(
                 "resolve",
                 case,
                 target_object_id=str(selected["id"]),
                 target_issue_index=selected["number"] if kind == "issue" else None,
-            )["plan"]
+            )
             replayed = worker("resume", case)["plan"]
             final = api(TARGET_URL, "GET", path)
+            final_status = "outcome_unknown" if fault == "lost" else "confirmed"
+            remote_id = None if fault == "lost" else str(selected["id"])
             if (
-                confirmed["status"] != "confirmed"
-                or replayed["status"] != "confirmed"
-                or replayed["operations"][0]["target_global_id"] != str(selected["id"])
+                bool(attempted.get("rejected")) != (fault == "lost")
+                or attempted["plan"]["operations"][0]["status"] != final_status
+                or replayed["operations"][0]["status"] != final_status
+                or replayed["operations"][0]["target_global_id"] != remote_id
                 or len(events()) != before + 1
                 or {item["id"] for item in final} != previous_ids | {selected["id"]}
             ):
@@ -399,6 +411,7 @@ def qualify_metadata_create_recovery() -> dict[str, Any]:
                 "unknown_after_restart": halted,
                 "new_round_blocked": True,
                 "wrong_native_id_rejected": True,
+                "candidate_rejected_without_receipt": bool(attempted.get("rejected")),
                 "target_native_id": str(selected["id"]),
                 "http_writes_total": len(events()) - before,
                 "final_operation_status": replayed["operations"][0]["status"],
@@ -765,6 +778,15 @@ def run_application_plan_probe() -> dict[str, Any]:
         )
         assertions[case + "_no_second_post"] = events() == after and len(comments()) == count + 1
         repackaged = worker("repackage", case)
+        if case == "lost":
+            exact = next(comment for comment in comments() if comment["body"] == "lost comment")
+            exact_attempt = worker("resolve", case, target_object_id=str(exact["id"]))
+            assertions["lost_no_second_post"] = (
+                assertions["lost_no_second_post"]
+                and exact_attempt.get("rejected") is True
+                and exact_attempt["plan"]["operations"][0]["status"] == "outcome_unknown"
+                and events() == after
+            )
         assertions["new_packaging_cannot_bypass_unknown"] = (
             assertions.get("new_packaging_cannot_bypass_unknown", True)
             and repackaged["blocked"]
@@ -826,10 +848,10 @@ def run_application_plan_probe() -> dict[str, Any]:
     )
     resolved_asset = worker("resolve", "asset-lost", target_object_id=str(accepted_upload["id"]))
     restarted_asset = worker("resume", "asset-lost")
-    assertions["asset_explicit_resolution_verifies_parent_and_bytes_without_post"] = (
-        resolved_asset["plan"]["status"] == restarted_asset["plan"]["status"] == "confirmed"
-        and restarted_asset["plan"]["operations"][0]["target_global_id"]
-        == str(accepted_upload["id"])
+    assertions["asset_candidate_without_receipt_stays_unknown_without_post"] = (
+        resolved_asset.get("rejected") is True
+        and restarted_asset["plan"]["status"] == "blocked"
+        and restarted_asset["plan"]["operations"][0]["target_global_id"] is None
         and events() == after_asset
         and len(api(TARGET_URL, "GET", f"/repos/{REPOSITORY}/issues/1/assets"))
         == issue_asset_count + 1
@@ -847,6 +869,7 @@ def run_application_plan_probe() -> dict[str, Any]:
         (other_issue["number"], "comment-author", "crash comment"),
         (1, "issue-author", "crash comment"),
         (1, "comment-author", "different content"),
+        (1, "comment-author", "crash comment"),
     ):
         decoy = api(
             TARGET_URL,

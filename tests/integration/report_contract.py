@@ -724,6 +724,8 @@ def _metadata_create_recovery_evidence(report: dict[str, Any]) -> bool:
         "release-crash",
         "release-lost",
         "attachment-crash",
+        "comment_attachment-crash",
+        "comment_attachment-lost",
         "release_asset-crash",
         "release_asset-lost",
     }
@@ -738,10 +740,12 @@ def _metadata_create_recovery_evidence(report: dict[str, Any]) -> bool:
             "label": "labels",
             "release": "releases",
             "attachment": "issues/1/assets",
+            "comment_attachment": "issues/comments/[1-9][0-9]*/assets",
             "release_asset": "releases/[1-9][0-9]*/assets",
         }
         endpoint = endpoints[case.rsplit("-", 1)[0]]
         path = write.get("path") if isinstance(write, dict) else None
+        response_lost = case.endswith("-lost")
         if (
             evidence.get("worker_exit") != (91 if case.endswith("-crash") else 0)
             or not isinstance(write, dict)
@@ -749,12 +753,14 @@ def _metadata_create_recovery_evidence(report: dict[str, Any]) -> bool:
             or write.get("status") != 201
             or not isinstance(path, str)
             or not re.fullmatch(r"/api/v1/repos/application-plan-lab/selected/" + endpoint, path)
-            or write.get("response_dropped", False) is not case.endswith("-lost")
+            or write.get("response_dropped", False) is not response_lost
             or evidence.get("unknown_after_restart") is not True
             or evidence.get("new_round_blocked") is not True
             or evidence.get("wrong_native_id_rejected") is not True
             or evidence.get("http_writes_total") != 1
-            or evidence.get("final_operation_status") != "confirmed"
+            or evidence.get("candidate_rejected_without_receipt") is not response_lost
+            or evidence.get("final_operation_status")
+            != ("outcome_unknown" if response_lost else "confirmed")
             or not isinstance(evidence.get("target_native_id"), str)
             or not re.fullmatch(r"[1-9][0-9]*", evidence["target_native_id"])
         ):
@@ -772,13 +778,13 @@ def _desktop_return_recovery_evidence(report: dict[str, Any]) -> bool:
             "method": "POST",
             "path": "/api/v1/repos/source-export-lab/selected/issues",
             "status": 201,
-            "response_dropped": True,
         }
         and type(evidence.get("blocked_children")) is int
         and evidence["blocked_children"] > 0
         and all(
             evidence.get(key) is True
             for key in (
+                "verified_create_response",
                 "unknown_after_restart",
                 "wrong_candidate_rejected",
                 "verified_before_confirmation",
@@ -1205,7 +1211,7 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                         "asset_lost_restart_outcome_unknown",
                         "asset_lost_no_second_post",
                         "asset_lost_repackage_still_blocked",
-                        "asset_explicit_resolution_verifies_parent_and_bytes_without_post",
+                        "asset_candidate_without_receipt_stays_unknown_without_post",
                         "supported_metadata_creates_restart_and_reconcile_without_repeat",
                         "control_repository_unchanged",
                         "credentials_absent_from_state_and_report",

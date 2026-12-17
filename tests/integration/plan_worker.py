@@ -60,6 +60,7 @@ CREATE_TARGETS = {
     "release": ("create_release", "releases", 74),
     "attachment": ("upload_attachment", "issues/1/assets", 76),
     "release_asset": ("upload_release_asset", None, 78),
+    "comment_attachment": ("upload_attachment", None, 80),
 }
 
 
@@ -71,17 +72,22 @@ def recovery_selection(
     name = f"recovery-{case}"
     native_id = str(base + (fault == "lost"))
     original_issue = request["metadata"][1]
+    object_kind = "attachment" if kind == "comment_attachment" else kind
     fixture = (
-        next(item for item in request["content"] if item["kind"] == kind)
+        next(item for item in request["content"] if item["kind"] == object_kind)
         if kind != "issue"
         else original_issue
     )
     parent = fixture["values"].get("parent_origin_id")
+    if kind == "comment_attachment":
+        parent = request["metadata"][0]["origin_id"]
+        comment = state.get_object_mapping(parent, "target")
+        endpoint = f"issues/comments/{comment.target_global_id}/assets"
     origin = state.register_origin(
         OriginKey(
             "source",
             REPOSITORY,
-            kind,
+            object_kind,
             native_id,
             issue_index=base + (fault == "lost") if kind == "issue" else None,
             parent_origin_id=parent,
@@ -91,8 +97,9 @@ def recovery_selection(
     values["title" if kind == "issue" else "name"] = name
     if kind == "release":
         values["tag_name"] = name
-    if kind in ("attachment", "release_asset"):
+    if object_kind in ("attachment", "release_asset"):
         values["name"] += ".txt"
+        values["parent_origin_id"] = parent
     if kind == "release_asset":
         release = state.get_object_mapping(parent, "target")
         endpoint = f"releases/{release.target_global_id}/assets"

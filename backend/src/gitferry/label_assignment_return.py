@@ -36,6 +36,11 @@ def _label_ids(origins: list[dict[str, Any]]) -> list[str]:
     return sorted(label_origin_id(origin) for origin in origins)
 
 
+def _require_retained_labels(original: list[str], desired: list[str]) -> None:
+    if not set(original).issubset(desired):
+        raise PackageError("return cannot remove existing issue label assignments")
+
+
 def _baseline_id(forward_id: str, identifier: str) -> str:
     return "return-assignment-" + hashlib.sha256(f"{forward_id}:{identifier}".encode()).hexdigest()
 
@@ -67,6 +72,7 @@ def build_assignment_returns(
         baseline = None
         if identifier in captured_forward:
             baseline = original.get(identifier, [])
+            _require_retained_labels(_label_ids(baseline), _label_ids(desired))
             observed = get_import_observation(
                 state,
                 forward_manifest_id=forward_metadata.document["manifest_id"],
@@ -143,6 +149,7 @@ def admit_assignment_returns(
         identifier = issue_origin_id(issue)
         comparison = row["comparison"]
         original = comparison["original_baseline"]
+        desired_ids = _label_ids(comparison["current"])
         if original is not None:
             expected = _label_ids(originals.get(identifier, []))
             if (
@@ -152,6 +159,7 @@ def admit_assignment_returns(
                 raise PackageError(
                     "issue label assignment differs from the immutable forward baseline"
                 )
+            _require_retained_labels(expected, desired_ids)
             timestamp = now()
             encoded = canonical_json({"label_origin_ids": expected})
             forward_id = forward.document["package_id"]
@@ -171,7 +179,9 @@ def admit_assignment_returns(
                     timestamp,
                 ),
             )
-        for desired in _label_ids(comparison["current"]):
+        elif identifier in originals:
+            raise PackageError("known issue label assignment requires its forward baseline")
+        for desired in desired_ids:
             if desired in available:
                 continue
             mapping = connection.execute(

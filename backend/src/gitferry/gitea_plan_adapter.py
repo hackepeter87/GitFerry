@@ -491,23 +491,6 @@ class GiteaPlanAdapter:
                 unplanned = [label for label in labels if (repository, label) not in planned_labels]
                 client.label_ids(repository, unplanned)
         else:
-            parent_origin = str(operation.intent["parent_origin_id"])
-            try:
-                parent = self.state.get_object_mapping(parent_origin, operation.target_instance_key)
-            except KeyError:
-                if parent_origin not in planned_parents:
-                    raise OperationBlocked("comment parent is not mapped or selected") from None
-            else:
-                if (
-                    parent.target_repository_scope != repository
-                    or parent.target_issue_index is None
-                ):
-                    raise OperationBlocked("comment parent mapping points at another repository")
-                value = client.get_issue(repository, parent.target_issue_index)
-                if str(value.get("id")) != parent.target_global_id:
-                    raise OperationBlocked(
-                        "mapped parent issue no longer has the confirmed identity"
-                    )
             preflight_comment_operation(
                 self.state,
                 self.comments[binding_id],

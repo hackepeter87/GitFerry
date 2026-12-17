@@ -250,7 +250,10 @@ def reconcile_plan_operation(
             paths,
         )
         state.check_reconciliation_target(
-            operation_id, proof.target_global_id, proof.target_issue_index
+            operation_id,
+            proof.target_global_id,
+            proof.target_issue_index,
+            proof.target_native_created_at,
         )
         parent = None
         if parent_origin := operation.intent.get("parent_origin_id"):

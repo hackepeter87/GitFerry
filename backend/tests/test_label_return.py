@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 from gitferry.application_package import PackageArtifact, PackageError
+from gitferry.label_assignment_return import admit_assignment_returns
 from gitferry.label_return import (
     admit_return_labels,
     build_label_return,
@@ -19,6 +20,45 @@ ORIGIN = {"instance_key": "source", "repository": SCOPE, "object_type": "label",
 ORIGINAL = {"name": "qualified", "color": "aabbcc", "description": "Original"}
 IMPORTED = {**ORIGINAL, "description": "Confirmed import"}
 CHANGED = {**IMPORTED, "color": "332211"}
+
+
+def test_assignment_removal_is_refused_before_baseline_admission(tmp_path: Path) -> None:
+    state, _ = _store(tmp_path)
+    issue = {**ORIGIN, "object_type": "issue", "global_id": "11"}
+    forward = PackageArtifact(
+        tmp_path,
+        "a" * 64,
+        {
+            "schema_version": 4,
+            "package_id": "forward",
+            "inventory": {"include_labels": True},
+            "label_assignments": [{"issue_origin": issue, "label_origins": [ORIGIN]}],
+        },
+        {},
+    )
+    replacement = {**ORIGIN, "instance_key": "target"}
+    returned = PackageArtifact(
+        tmp_path,
+        "b" * 64,
+        {
+            "recipient": {"instance_key": "target"},
+            "return_label_assignments": [
+                {
+                    "issue_origin": issue,
+                    "comparison": {
+                        "original_baseline": [ORIGIN],
+                        "confirmed_import": [ORIGIN],
+                        "current": [replacement],
+                    },
+                },
+            ],
+        },
+        {},
+    )
+    with state.transaction() as connection:
+        with pytest.raises(PackageError, match="cannot remove existing issue label assignments"):
+            admit_assignment_returns(connection, returned, forward)
+        assert connection.execute("SELECT COUNT(*) FROM baselines").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("legacy_reconciliation", [False, True])
@@ -74,6 +114,9 @@ def test_label_return_uses_only_the_confirmation_of_the_exact_forward_package(
         if legacy_reconciliation and digest != forward.digest_sha256:
             state.start_executor_session("interrupted import")
             state.claim_operation(operation.operation_id, "interrupted import")
+            state.record_verified_create_response(
+                operation.operation_id, TargetConfirmation("81", None)
+            )
             state.start_executor_session("restarted import", recover_abandoned=True)
             state.resolve_unknown_operation(
                 operation.operation_id,

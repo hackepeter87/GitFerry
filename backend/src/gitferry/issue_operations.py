@@ -6,6 +6,8 @@ import hashlib
 from collections.abc import Mapping
 from typing import Any, Protocol
 
+import httpx
+
 from gitferry.baselines import issue_baseline
 from gitferry.comment_operations import resolve_author_binding
 from gitferry.operations import OperationExecutor
@@ -130,7 +132,9 @@ def verify_issue(
         created_at is not None and created_at != native_created_at
     ):
         raise OperationBlocked("native issue creation time is missing or changed")
-    return TargetConfirmation(str(identifier), index, native_created_at)
+    return TargetConfirmation(
+        str(identifier), index, native_created_at, bounded_observation(issue_values(value))
+    )
 
 
 def preflight_issue_operation(
@@ -159,7 +163,15 @@ def preflight_issue_operation(
     except KeyError:
         if operation.operation_type == "create_issue" and operation.status != "confirmed":
             return
-        raise OperationBlocked("mapped issue is missing") from None
+        reason = "mapped issue is missing"
+        if operation.status == "prepared":
+            state.mark_operation_conflict(
+                operation_id,
+                conflict_type="issue_target_drift",
+                reason=reason,
+                evidence={"write_attempted": False},
+            )
+        raise OperationBlocked(reason) from None
     if operation.operation_type == "create_issue" and operation.status != "confirmed":
         raise OperationBlocked("an existing issue copy cannot be created again")
     if (
@@ -172,11 +184,24 @@ def preflight_issue_operation(
         if operation.status == "confirmed"
         else operation.intent["expected"]
     )
-    value = client.get_issue(operation.target_repository_scope, mapping.target_issue_index)
+    try:
+        value = client.get_issue(operation.target_repository_scope, mapping.target_issue_index)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 404:
+            raise
+        reason = "mapped target issue is absent"
+        if operation.status == "prepared":
+            state.mark_operation_conflict(
+                operation_id,
+                conflict_type="issue_target_drift",
+                reason=reason,
+                evidence={"target_global_id": mapping.target_global_id},
+            )
+        raise OperationBlocked(reason) from None
     if not check_labels:
         expected = {**expected, "labels": issue_values(value)["labels"]}
     try:
-        verify_issue(
+        confirmation = verify_issue(
             value,
             account_id=binding.target_account_id,
             login=binding.target_login,
@@ -206,6 +231,8 @@ def preflight_issue_operation(
                 operation_id, conflict_type="issue_target_drift", reason=str(exc), evidence=evidence
             )
         raise
+    if operation.status == "prepared" and confirmation.observed_state is not None:
+        state.record_operation_observation(operation_id, confirmation.observed_state)
 
 
 def execute_issue_operation(

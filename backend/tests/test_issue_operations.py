@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 import pytest
 from gitferry.cli import main
+from gitferry.connection_profiles import ConnectionProfile, ProfileService
 from gitferry.gitea_issues import GiteaIssueClient
 from gitferry.issue_operations import (
     execute_issue_operation,
@@ -15,7 +16,7 @@ from gitferry.issue_operations import (
     resolve_unknown_issue_operation,
 )
 from gitferry.operations import OperationBlocked, OperationExecutor
-from gitferry.state_store import OperationConflict, OriginKey, StateStore
+from gitferry.state_store import MappingConflict, OperationConflict, OriginKey, StateStore
 
 AUTHOR = {
     "realm_key": "realm-a",
@@ -186,10 +187,18 @@ def test_unknown_issue_requires_a_live_exact_candidate_after_restart(
 ) -> None:
     state, origin = configured(tmp_path)
     client = Issues()
-    client.lose_response = True
     operation = prepare(state, origin)
-    with OperationExecutor(state, "lost") as executor, pytest.raises(OperationBlocked):
+
+    def interrupt() -> None:
+        raise RuntimeError("interrupted after verified response")
+
+    with (
+        pytest.raises(RuntimeError, match="verified response"),
+        OperationExecutor(state, "interrupted", after_remote_hook=interrupt) as executor,
+    ):
         execute_issue_operation(state, executor, client, operation.operation_id)
+    with OperationExecutor(StateStore(state.path), "restart"):
+        pass
 
     evidence = tmp_path / "evidence.json"
     assert (
@@ -237,6 +246,11 @@ def test_unknown_issue_requires_a_live_exact_candidate_after_restart(
         assert reopened.get_operation(operation.operation_id).status == "outcome_unknown"
 
     client.objects[7] = original
+    client.objects[8] = {**original, "id": 102, "number": 8}
+    with pytest.raises(MappingConflict, match="verified create response"):
+        resolve_unknown_issue_operation(
+            reopened, client, operation.operation_id, target_global_id="102", target_issue_index=8
+        )
     resolved = resolve_unknown_issue_operation(
         reopened,
         client,
@@ -324,15 +338,37 @@ def test_issue_resolution_cli_reads_the_registered_target(
 ) -> None:
     state, origin = configured(tmp_path)
     client = Issues()
-    client.lose_response = True
     operation = prepare(state, origin)
-    with OperationExecutor(state, "lost") as executor, pytest.raises(OperationBlocked):
+
+    def interrupt() -> None:
+        raise RuntimeError("interrupted after verified response")
+
+    with (
+        pytest.raises(RuntimeError, match="verified response"),
+        OperationExecutor(state, "interrupted", after_remote_hook=interrupt) as executor,
+    ):
         execute_issue_operation(state, executor, client, operation.operation_id)
+    with OperationExecutor(StateStore(state.path), "restart"):
+        pass
 
     unreadable = True
+    live_repository_id = 420
+    repository = state.register_origin(OriginKey("a", "org/repo", "repository", "12"))
+    state.add_object_mapping(repository.id, "b", "org/repo", "42")
+    ProfileService(state).create(
+        ConnectionProfile("b", "B", "https://b.invalid", "install-b", "bot")
+    )
+    with state.transaction() as connection:
+        connection.execute(
+            "UPDATE connection_profiles SET locally_approved=1 WHERE instance_key='b'"
+        )
 
     def remote(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
+        if request.url.path == "/api/v1/user":
+            return httpx.Response(200, json={"id": 88, "login": "bot", "is_admin": True})
+        if request.url.path == "/api/v1/repos/org/repo":
+            return httpx.Response(200, json={"id": live_repository_id})
         assert str(request.url) == "https://b.invalid/api/v1/repos/org/repo/issues/7"
         return httpx.Response(200, json=[] if unreadable else client.objects[7])
 
@@ -340,6 +376,17 @@ def test_issue_resolution_cli_reads_the_registered_target(
         return GiteaIssueClient(base_url, transport=httpx.MockTransport(remote), **kwargs)
 
     monkeypatch.setattr("gitferry.cli.GiteaIssueClient", issue_client)
+    monkeypatch.setattr(
+        "gitferry.cli.probe_connection",
+        lambda *args, **kwargs: {
+            "requires_approval": False,
+            "login": "bot",
+            "account_id": "88",
+            "observed_identity": {"ca_digest": "system"},
+        },
+    )
+    monkeypatch.setattr("gitferry.cli.LocalReferences.token", lambda *args: "synthetic-token")
+    monkeypatch.setattr("gitferry.cli.LocalReferences.tls", lambda *args: (True, "system"))
     monkeypatch.setenv("GITFERRY_GITEA_PASSWORD", "synthetic-password")
     args = [
         "state",
@@ -355,6 +402,11 @@ def test_issue_resolution_cli_reads_the_registered_target(
         "--username",
         "author-b",
     ]
+    assert main(args) == 2
+    assert "live repository differs" in capsys.readouterr().out
+    assert state.get_operation(operation.operation_id).status == "outcome_unknown"
+
+    live_repository_id = 42
     assert main(args) == 2
     assert '"status": "failed"' in capsys.readouterr().out
     assert state.get_operation(operation.operation_id).status == "outcome_unknown"

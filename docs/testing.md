@@ -1046,8 +1046,9 @@ comment and release files by mapped parent, native ID and byte digest. A fresh b
 the same plan after the application process restarts, with no writes to Gitea or duplicate
 objects on replay. The excluded repository and its labels remain unchanged.
 
-The desktop probe drops the HTTP response after Gitea accepts the B-born issue on A. The plan
-retains an unresolved issue and an unsent dependent comment after restarting GitFerry. The
+The desktop probe rolls back the local confirmation after GitFerry receives and journals the
+verified response for the B-born issue on A. The plan retains an unresolved issue and an
+unsent dependent comment after restarting GitFerry. The
 operator first supplies the ID and issue number of an unrelated A issue and receives HTTP 409.
 The operator then supplies the independently identified new issue. The browser displays the
 live author and content proof before confirmation. The proxy log stays unchanged through
@@ -1071,7 +1072,7 @@ entries before and after each attempt and checks the archive digest from the per
 receipt. The Gitea proxy records no new write in these attempts.
 
 Deletion, asset replacement and native historical creation-time restoration for new replicas
-remain outside this proof. The injected network fault is a connection drop after HTTP 201.
+remain outside this proof.
 
 
 ## Native create recovery matrix
@@ -1081,7 +1082,7 @@ successful POST responses before GitFerry can read them. It covers issues, comme
 releases, issue attachments and release files on the pinned Gitea 28.4.0 fixture.
 For each case, the harness checks the native endpoint, one accepted POST, one new native ID,
 the unresolved journal after restart, refusal to run a new plan round, and explicit verification
-of the intended target. A matching operator-selected object can be confirmed through the
-authenticated plan API, then replayed without any further writes. The report preserves fault
-mode and observed result separately. These probes are distinct from the browser interaction
-and do not establish end-to-end release-candidate acceptance.
+of the intended target. After a process exit with a durably verified response, the matching
+object can be confirmed through the authenticated plan API, then replayed without further
+writes. When the response is lost, the operation stays unknown even if the operator presents
+a matching object. The report preserves each fault mode and outcome separately.

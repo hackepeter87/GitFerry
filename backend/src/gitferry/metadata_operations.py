@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
+
 from gitferry.application_package import _digest, _file
 from gitferry.comment_operations import resolve_author_binding
 from gitferry.gitea_metadata import (
@@ -574,19 +576,28 @@ class MetadataApplication:
                 planned_release_tag=planned_release_tag,
             )
         except MetadataTargetDrift as exc:
-            if self.persist_target_drift and operation.status == "prepared":
-                self.state.mark_operation_conflict(
-                    operation.operation_id,
-                    conflict_type="metadata_target_drift",
-                    reason=str(exc),
-                    evidence={
-                        "repository": operation.target_repository_scope,
-                        "origin_id": operation.origin_id,
-                        "write_attempted": False,
-                        **({"observed_state": exc.observation} if exc.observation else {}),
-                    },
-                )
+            self._record_target_drift(operation, exc)
             raise
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            missing = MetadataTargetDrift("mapped metadata target or parent is absent")
+            self._record_target_drift(operation, missing)
+            raise missing from None
+
+    def _record_target_drift(self, operation: OperationRecord, drift: MetadataTargetDrift) -> None:
+        if self.persist_target_drift and operation.status == "prepared":
+            self.state.mark_operation_conflict(
+                operation.operation_id,
+                conflict_type="metadata_target_drift",
+                reason=str(drift),
+                evidence={
+                    "repository": operation.target_repository_scope,
+                    "origin_id": operation.origin_id,
+                    "write_attempted": False,
+                    **({"observed_state": drift.observation} if drift.observation else {}),
+                },
+            )
 
     def _check_preconditions(
         self,

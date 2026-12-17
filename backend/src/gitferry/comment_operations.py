@@ -111,7 +111,10 @@ def prepare_comment_operation(
             )
         return operation
     if operation.status == "blocked_parent":
-        return state.unblock_parent_operation(operation_id, origin.key.parent_origin_id)
+        try:
+            return state.unblock_parent_operation(operation_id, origin.key.parent_origin_id)
+        except OperationBlocked:
+            return operation
     return operation
 
 
@@ -150,6 +153,9 @@ def preflight_comment_operation(
             or parent.target_issue_index is None
         ):
             raise CommentTargetConflict("parent mapping points at another repository")
+        client.verify_parent_issue(
+            operation.target_repository_scope, parent.target_issue_index, parent.target_global_id
+        )
         try:
             mapping = state.get_object_mapping(operation.origin_id, operation.target_instance_key)
         except KeyError:
@@ -177,7 +183,7 @@ def preflight_comment_operation(
             expected_created_at=mapping.target_native_created_at,
         )
     except CommentTargetConflict as exc:
-        if operation.status != "confirmed":
+        if operation.status == "prepared":
             evidence: dict[str, Any] = {"expected_parent_origin": parent_origin}
             if current is not None:
                 author = current.get("user")
@@ -197,6 +203,10 @@ def preflight_comment_operation(
         raise OperationBlocked(
             "comment target differs from its expected parent or baseline"
         ) from None
+    if operation.status == "prepared":
+        state.record_operation_observation(
+            operation_id, bounded_observation({"body": current["body"]})
+        )
 
 
 def execute_comment_operation(

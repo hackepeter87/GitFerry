@@ -115,8 +115,10 @@ The recovery link opens this guide. Observation and reload never repeat a write.
 For a supported operation on a stopped plan, expand **Verify an existing target** and enter its
 Gitea global ID. For issues, also enter the issue number within the repository. For a returned Git
 ref, enter the native ID of the mapped repository. **Check target** reads the live target using the
-locally approved connection and displays the checked identity and values. Confirm only an
-independently identified object. **Confirm verified outcome** checks the live evidence again and
+locally approved connection and displays the checked identity and values. Metadata creates also
+require the native identity from the verified create response in the journal. If the response
+was lost before GitFerry could record it, the operation stays halted. **Confirm verified outcome**
+checks the live evidence again and
 records the result atomically in the local journal. The action sends no Gitea write. Resume the
 plan separately after reviewing its prerequisites. The proof expires after five minutes, and
 a different session, application restart, changed target or changed local approval needs a fresh review. A foreign writer can still change Gitea between the read and local commit.
@@ -126,8 +128,8 @@ The integration suite exercises recovery of issues, labels, releases, normal com
 attachments and release files after interrupted creates. Its separate Git probe checks
 selected ref drift, reconciliation and restart replay. The bounded desktop return uses the same
 saved plan and backend. The live integration verifies the file-only roundtrip and reopening
-without target writes. It also checks browser reconciliation after the response to a successful
-Gitea issue creation is lost. The dependent comment waits for confirmation and an explicit
+without target writes. It also checks browser reconciliation after the local confirmation of a
+successful Gitea issue creation is interrupted. The dependent comment waits for confirmation and an explicit
 resume. Acceptance of the exact release candidate remains separate.
 CLI recovery remains available for LFS, wiki and other existing operator commands. [Durable-state commands](verification-durable-state-restart.md)
 

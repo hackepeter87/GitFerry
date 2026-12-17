@@ -214,16 +214,14 @@ def test_unknown_comment_create_is_not_reposted_and_resolution_checks_parent(
         resolve_unknown_comment_operation(
             state, client, operation.operation_id, target_comment_id="999"
         )
-    resolved = resolve_unknown_comment_operation(
-        state, client, operation.operation_id, target_comment_id="101"
-    )
-    assert resolved.status == "confirmed"
+    with pytest.raises(OperationBlocked, match="no verified response"):
+        resolve_unknown_comment_operation(
+            state, client, operation.operation_id, target_comment_id="101"
+        )
     restarted = StateStore(state.path)
-    mapping = restarted.get_object_mapping(comment, "instance-b")
-    assert (
-        mapping.target_native_created_at
-        == client.verified_comment("org/repo", 8, "101")["created_at"]
-    )
+    assert restarted.get_operation(operation.operation_id).status == "outcome_unknown"
+    with pytest.raises(KeyError):
+        restarted.get_object_mapping(comment, "instance-b")
     assert restarted.get_origin(comment).key.origin_created_at == "2026-11-20T09:00:00Z"
 
 

@@ -14,6 +14,7 @@ import time
 import traceback
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import plan_worker
@@ -27,7 +28,7 @@ from gitferry.connection_profiles import ConnectionProfile, ProfileService
 from gitferry.runtime import RuntimePaths
 from gitferry.source_export_jobs import SourceExportJobs
 from gitferry.source_exports import SourceExports
-from gitferry.state_store import StateStore
+from gitferry.state_store import OperationBlocked, OperationRecord, StateStore, TargetConfirmation
 from native_browser_fixture import seed as seed_native_browser
 
 ROOT = Path("/state/source-export")
@@ -381,7 +382,7 @@ def replay() -> dict[str, Any]:
     }
 
 
-def serve_browser(*, drop_return_issue_response: bool = False) -> None:
+def serve_browser(*, interrupt_return_confirmation: bool = False) -> None:
     os.environ.update(
         {
             "GITFERRY_RUNTIME_MANAGED": "1",
@@ -393,18 +394,43 @@ def serve_browser(*, drop_return_issue_response: bool = False) -> None:
         }
     )
     plan_worker.ROOT, plan_worker.URL = ROOT, "http://source:3000"
-    lost_create_path = (
-        "/api/v1/repos/source-export-lab/selected/issues" if drop_return_issue_response else None
-    )
-    with plan_worker.proxy(preserve_origin=True, lost_create_path=lost_create_path):
-        serve(ROOT)
+    with plan_worker.proxy(preserve_origin=True):
+        if not interrupt_return_confirmation:
+            serve(ROOT)
+            return
+        confirm = StateStore.confirm_operation
+
+        def interrupt(
+            state: StateStore,
+            operation_id: str,
+            target: TargetConfirmation,
+            before_commit: Any = None,
+        ) -> OperationRecord:
+            operation = state.get_operation(operation_id)
+            if (
+                operation.operation_type != "create_issue"
+                or operation.target_repository_scope != REPOSITORY
+            ):
+                return confirm(state, operation_id, target, before_commit)
+
+            def rollback() -> None:
+                raise OperationBlocked("synthetic stop before the local confirmation commit")
+
+            try:
+                return confirm(state, operation_id, target, rollback)
+            except OperationBlocked:
+                state.mark_outcome_unknown(operation_id, "synthetic local confirmation interrupted")
+                raise
+
+        with patch.object(StateStore, "confirm_operation", interrupt):
+            serve(ROOT)
 
 
-def start_browser(*, drop_return_issue_response: bool = False) -> dict[str, Any]:
+def start_browser(*, interrupt_return_confirmation: bool = False) -> dict[str, Any]:
     mode = "serve-browser"
     command = [sys.executable, __file__, mode]
-    if drop_return_issue_response:
-        command.append("--drop-return-issue-response")
+    if interrupt_return_confirmation:
+        command.append("--interrupt-return-confirmation")
     pid_path = ROOT / "browser-server.pid"
     if pid_path.exists():
         raise RuntimeError("source browser server already has a registered process")
@@ -456,14 +482,14 @@ def main() -> None:
         "prepare-browser": capture,
         "replay": replay,
         "start-browser": start_browser,
-        "start-browser-return-fault": lambda: start_browser(drop_return_issue_response=True),
+        "start-browser-return-fault": lambda: start_browser(interrupt_return_confirmation=True),
         "stop-browser": stop_browser,
     }
     parser.add_argument("mode", choices=(*actions, "serve-browser"))
-    parser.add_argument("--drop-return-issue-response", action="store_true")
+    parser.add_argument("--interrupt-return-confirmation", action="store_true")
     args = parser.parse_args()
     if args.mode == "serve-browser":
-        serve_browser(drop_return_issue_response=args.drop_return_issue_response)
+        serve_browser(interrupt_return_confirmation=args.interrupt_return_confirmation)
         return
     try:
         print(json.dumps(actions[args.mode](), sort_keys=True))

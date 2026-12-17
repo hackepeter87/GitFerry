@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from gitferry.connection_probe import approve_connection
 from gitferry.connection_profiles import ConnectionProfile, ProfileService
-from gitferry.state_store import OriginKey, StateStore
+from gitferry.state_store import OperationBlocked, OriginKey, StateStore
 from gitferry.transfer_plans import PlanConflict, PlanService
 
 
@@ -253,3 +253,38 @@ def test_git_drift_blocks_same_ref_after_restart_but_leaves_other_refs_available
         )
         reopened.queue(plan["plan_id"], plan["digest"])
         assert reopened.begin(plan["plan_id"])["status"] == status
+
+
+def test_repackaging_a_child_cannot_drop_its_unresolved_ref_dependency(tmp_path: Path) -> None:
+    store, evidence = _store(tmp_path)
+    repository = store.register_origin(OriginKey("target", "owner/repo", "repository", "99"))
+    store.add_object_mapping(repository.id, "target", "owner/repo", "99")
+    store.prepare_operation(
+        operation_id="ref",
+        origin_id=repository.id,
+        target_instance_key="target",
+        target_repository_scope="owner/repo",
+        operation_type="push_git_ref",
+        mapping_version=1,
+        baseline_id=None,
+        intent={"ref": "refs/heads/main", "old_oid": "1" * 40, "new_oid": "2" * 40},
+    )
+    service = PlanService(store)
+    original = _plan(
+        service,
+        evidence,
+        operation_ids=["ref", "op-1"],
+        dependencies={"ref": [], "op-1": ["ref"]},
+    )
+    service.queue(original["plan_id"], original["digest"])
+    store.mark_operation_conflict(
+        "ref", conflict_type="git_target_drift", reason="ref moved", evidence={}
+    )
+    assert service.begin(original["plan_id"])["status"] == "blocked"
+    assert store.get_operation("op-1").status == "blocked_parent"
+
+    reopened = StateStore(store.path)
+    _plan(PlanService(reopened), evidence, round_key="repackaged-without-ref")
+    with pytest.raises(OperationBlocked, match="previous plan dependency ref"):
+        reopened.unblock_operation_on_mappings("op-1", (repository.id,))
+    assert reopened.get_operation("op-1").status == "blocked_parent"

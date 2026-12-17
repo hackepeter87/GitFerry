@@ -511,7 +511,6 @@ def run_source_export_probe() -> dict[str, Any]:
             "method": "POST",
             "path": f"/api/v1/repos/{REPOSITORY}/issues",
             "status": 201,
-            "response_dropped": True,
         }
     ]
     writes_before_restart = docker_service_exec(
@@ -897,6 +896,7 @@ def run_source_export_probe() -> dict[str, Any]:
     )
     assertions["git_joint_return_desktop_unknown_resolution"] = (
         joint_fault_writes
+        and operator["verified_create_response"]
         and joint_browser["outcome_unknown"]
         and joint_browser["blocked_parent"]
         and operator["blocked_child_count"] > 0
@@ -1057,6 +1057,7 @@ def run_source_export_probe() -> dict[str, Any]:
         "desktop_return_package_rejections": package_rejections,
         "desktop_return_recovery": {
             "issue_post": marked_issue_posts[0],
+            "verified_create_response": operator["verified_create_response"],
             "blocked_children": operator["blocked_child_count"],
             "unknown_after_restart": joint_recovery["unknown_after_restart"],
             "wrong_candidate_rejected": joint_recovery["wrong_candidate_rejected"],

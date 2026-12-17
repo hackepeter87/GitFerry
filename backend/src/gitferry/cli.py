@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import ssl
 import stat
 from collections.abc import Sequence
 from pathlib import Path
@@ -25,16 +26,18 @@ from gitferry import (
 from gitferry.auth import AuthError, AuthService
 from gitferry.blueprints import BlueprintValidationError, load_and_validate
 from gitferry.comment_operations import resolve_unknown_comment_operation
+from gitferry.connection_probe import ConnectionUnavailable, LocalReferences, probe_connection
+from gitferry.connection_profiles import ProfileConflict, ProfileService
 from gitferry.gitea_comments import CommentTargetConflict, GiteaCommentClient
 from gitferry.gitea_issues import GiteaIssueClient
 from gitferry.gitea_metadata import GiteaMetadataClient, MetadataTargetConflict
-from gitferry.gitea_provisioning import ProvisioningTargetConflict
+from gitferry.gitea_provisioning import ProvisioningTargetConflict, verify_technical_administrator
 from gitferry.issue_operations import resolve_unknown_issue_operation
 from gitferry.metadata_operations import (
     METADATA_OPERATION_TYPES,
     resolve_unknown_metadata_operation,
 )
-from gitferry.state_store import StateStore, StateStoreError
+from gitferry.state_store import OperationBlocked, OperationRecord, StateStore, StateStoreError
 from gitferry.transport import (
     ManifestValidationError,
     load_transport,
@@ -45,6 +48,52 @@ from gitferry.transport_state import admit_transport, record_export
 
 MAX_EVIDENCE_BYTES = 1024 * 1024
 MAX_SECRET_FILE_BYTES = 4096
+
+
+def _checked_reconciliation_endpoint(
+    state: StateStore, operation: OperationRecord, ca_file: Path | None
+) -> tuple[str, ssl.SSLContext]:
+    profiles = ProfileService(state)
+    profile = profiles.get(operation.target_instance_key)
+    if not profile.enabled or not profile.locally_approved:
+        raise OperationBlocked("reconciliation requires an approved local target connection")
+    references = LocalReferences()
+    if ca_file is not None and (
+        profile.ca_ref is None or references.cas / profile.ca_ref != ca_file.resolve()
+    ):
+        raise OperationBlocked("reconciliation CA must match the approved local connection")
+    checks = probe_connection(
+        profiles, profile.instance_key, expected_revision=profile.revision, references=references
+    )
+    context, ca_digest = references.tls(profile.ca_ref)
+    if checks["requires_approval"] or checks["observed_identity"]["ca_digest"] != ca_digest:
+        raise OperationBlocked("live target connection differs from the approved local connection")
+    with state.read_connection() as connection:
+        replicas = connection.execute(
+            "SELECT target_global_id FROM object_mappings WHERE target_instance_key=? "
+            "AND target_repository_scope=? AND target_object_type='repository'",
+            (profile.instance_key, operation.target_repository_scope),
+        ).fetchall()
+    if len(replicas) != 1:
+        raise OperationBlocked("repository has no unique confirmed native identity")
+    with GiteaIssueClient(
+        profile.base_url,
+        username=checks["login"],
+        token=references.token(profile.credential_ref),
+        verify=context,
+    ) as admin:
+        if (
+            str(verify_technical_administrator(admin.get_authenticated_user(), checks["login"]))
+            != checks["account_id"]
+        ):
+            raise OperationBlocked("live technical account differs from the approved account")
+        remote = admin.find_repository(operation.target_repository_scope)
+        if remote is None or str(remote.get("id")) != replicas[0]["target_global_id"]:
+            raise OperationBlocked("live repository differs from the confirmed local replica")
+    current = profiles.get(profile.instance_key)
+    if current.revision != profile.revision or not current.enabled or not current.locally_approved:
+        raise OperationBlocked("local approval changed during reconciliation")
+    return profile.base_url, context
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -348,10 +397,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"{args.password_env}"
                     )
                 operation = state.get_operation(args.operation_id)
-                instance = state.get_instance(operation.target_instance_key)
-                metadata_verify: bool | str = str(args.ca_file) if args.ca_file else True
+                endpoint, metadata_verify = _checked_reconciliation_endpoint(
+                    state, operation, args.ca_file
+                )
                 metadata_client = GiteaMetadataClient(
-                    instance.base_url,
+                    endpoint,
                     username=args.username,
                     password=password,
                     verify=metadata_verify,
@@ -385,10 +435,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"issue reconciliation password environment is unset: {args.password_env}"
                     )
                 issue_operation = state.get_operation(args.operation_id)
-                instance = state.get_instance(issue_operation.target_instance_key)
-                issue_verify: bool | str = str(args.ca_file) if args.ca_file else True
+                endpoint, issue_verify = _checked_reconciliation_endpoint(
+                    state, issue_operation, args.ca_file
+                )
                 issues = GiteaIssueClient(
-                    instance.base_url,
+                    endpoint,
                     username=args.username,
                     password=password,
                     verify=issue_verify,
@@ -422,10 +473,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"comment reconciliation password environment is unset: {args.password_env}"
                     )
                 operation = state.get_operation(args.operation_id)
-                instance = state.get_instance(operation.target_instance_key)
-                comment_verify: bool | str = str(args.ca_file) if args.ca_file else True
+                endpoint, comment_verify = _checked_reconciliation_endpoint(
+                    state, operation, args.ca_file
+                )
                 with GiteaCommentClient(
-                    instance.base_url,
+                    endpoint,
                     username=args.username,
                     password=password,
                     verify=comment_verify,
@@ -458,6 +510,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             CommentTargetConflict,
             MetadataTargetConflict,
             ProvisioningTargetConflict,
+            ConnectionUnavailable,
+            ProfileConflict,
             httpx.HTTPError,
         ) as exc:
             print(json.dumps({"status": "failed", "error": str(exc)}, sort_keys=True))

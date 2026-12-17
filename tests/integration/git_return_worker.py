@@ -1067,6 +1067,7 @@ def observe_interrupted_joint_return() -> dict[str, Any]:
     operation = pending[0]
     if operation["target_global_id"] is not None:
         raise RuntimeError("interrupted issue unexpectedly has a confirmed native ID")
+    execution_events = state.operation_evidence(operation["operation_id"])["events"]
     children = [
         step
         for step in plan["operations"]
@@ -1083,6 +1084,19 @@ def observe_interrupted_joint_return() -> dict[str, Any]:
     if len(added) != 1 or len(issues) != snapshot["issues"] + 1:
         raise RuntimeError("expected exactly one new native issue after the interrupted request")
     candidate = added[0]
+    verified_response = any(
+        event["from"] == "prepared"
+        and event["to"] == "executing"
+        and event["evidence"]
+        == {
+            "target_global_id": str(candidate["id"]),
+            "target_issue_index": candidate["number"],
+            "target_native_created_at": candidate["created_at"],
+        }
+        for event in execution_events
+    )
+    if not verified_response:
+        raise RuntimeError("uncertain issue has no verified response matching the Gitea record")
     if (
         candidate["title"] != operation["intent"]["values"]["title"]
         or candidate["body"] != operation["intent"]["values"]["body"]
@@ -1103,6 +1117,7 @@ def observe_interrupted_joint_return() -> dict[str, Any]:
         "decoy_id": str(prior["id"]),
         "decoy_index": prior["number"],
         "blocked_child_count": len(children),
+        "verified_create_response": verified_response,
     }
 
 

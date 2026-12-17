@@ -5,11 +5,13 @@ from pathlib import Path
 
 import pytest
 from gitferry.cli import main
-from gitferry.state_store import OriginKey, StateStore
+from gitferry.state_store import OriginKey, StateStore, TargetConfirmation
 from test_transport_manifest import manifest
 
 
-def unknown_operation(tmp_path: Path) -> tuple[Path, StateStore]:
+def unknown_operation(
+    tmp_path: Path, *, response_recorded: bool = False
+) -> tuple[Path, StateStore]:
     database = tmp_path / "state.sqlite3"
     state = StateStore(database)
     state.register_instance("instance-a", "A", "http://a.invalid", "install-a")
@@ -29,6 +31,8 @@ def unknown_operation(tmp_path: Path) -> tuple[Path, StateStore]:
     )
     state.start_executor_session("crashed")
     state.claim_operation("op-17", "crashed")
+    if response_recorded:
+        state.record_verified_create_response("op-17", TargetConfirmation("71", 8))
     state.start_executor_session("restart", recover_abandoned=True)
     return database, state
 
@@ -49,7 +53,7 @@ def test_cli_shows_unknown_operation_without_secrets(tmp_path: Path, capsys: obj
 def test_cli_explicit_resolution_checks_evidence_and_records_target(
     tmp_path: Path, capsys: object
 ) -> None:
-    database, state = unknown_operation(tmp_path)
+    database, state = unknown_operation(tmp_path, response_recorded=True)
     evidence_file = tmp_path / "observed.json"
     evidence_file.write_text(json.dumps({"title": "Synthetic", "body": "Body"}), encoding="utf-8")
 

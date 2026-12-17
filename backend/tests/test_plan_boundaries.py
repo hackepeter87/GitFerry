@@ -164,13 +164,15 @@ def test_reconciliation_previews_then_rechecks_and_commits_only_current_proof(
     plan = prepare_transfer_plan(state, selection)
     issue = plan["operations"][0]
     operation_id = issue["operation_id"]
+    timestamp = "2026-01-02T00:00:00Z"
+    state.start_executor_session("interrupted")
+    state.claim_operation(operation_id, "interrupted")
+    state.record_verified_create_response(operation_id, TargetConfirmation("123", 8, timestamp))
+    state.start_executor_session("restart", recover_abandoned=True)
+    state.end_executor_session("restart")
     with state.transaction() as connection:
         connection.execute("UPDATE transfer_plans SET status='blocked'")
-        connection.execute(
-            "UPDATE operations SET status='outcome_unknown' WHERE operation_id=?", (operation_id,)
-        )
 
-    timestamp = "2026-01-02T00:00:00Z"
     checks = []
 
     def live_proof(store, reviewed, operation, native_id, issue_index, _references, _paths):
@@ -228,15 +230,16 @@ def test_reconciliation_previews_then_rechecks_and_commits_only_current_proof(
 def test_reconciliation_rejects_a_replica_claimed_by_another_origin(tmp_path: Path) -> None:
     import pytest
     from gitferry.plan_application import prepare_transfer_plan
-    from gitferry.state_store import MappingConflict, OriginKey
+    from gitferry.state_store import MappingConflict, OriginKey, TargetConfirmation
 
     state, selection = configured_plan(tmp_path)
     issue = prepare_transfer_plan(state, selection)["operations"][0]
     operation_id = issue["operation_id"]
-    with state.transaction() as connection:
-        connection.execute(
-            "UPDATE operations SET status='outcome_unknown' WHERE operation_id=?", (operation_id,)
-        )
+    state.start_executor_session("interrupted")
+    state.claim_operation(operation_id, "interrupted")
+    state.record_verified_create_response(operation_id, TargetConfirmation("123", 8))
+    state.start_executor_session("restart", recover_abandoned=True)
+    state.end_executor_session("restart")
 
     other = state.register_origin(OriginKey("source", "org/repo", "issue", "432", 11))
     state.check_reconciliation_target(operation_id, "123", 8)
