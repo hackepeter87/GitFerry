@@ -451,6 +451,21 @@ def run_source_export_probe() -> dict[str, Any]:
     docker_copy("gitferry-b:/state/package-admission/git-return-real.zip", return_archive)
     docker_copy(return_archive, "gitferry-a:/state/source-export/git-return-real.zip")
     return_drift = _git_return_worker("gitferry-a", "drift-a")
+    drift_evidence = WORK / "return-drift-operator.json"
+    drift_evidence.write_text(json.dumps(return_drift), encoding="utf-8")
+    drift_snapshot = _git_return_worker("gitferry-a", "admission-snapshot-a")
+    _worker("start-browser-drift")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            desktop_drift = _run_browser(
+                return_archive, "return-drift", base_url, operator_evidence=drift_evidence
+            )
+    finally:
+        _worker("stop-browser")
+    desktop_drift["no_remote_writes"] = (
+        drift_snapshot["remote_calls"]
+        == _git_return_worker("gitferry-a", "admission-snapshot-a")["remote_calls"]
+    )
     return_protected = _git_return_worker("gitferry-a", "protected-a")
     return_crash = _git_return_worker("gitferry-a", "crash-a", expected_exit_code=42)
     return_recovery = _git_return_worker("gitferry-a", "recover-a")
@@ -544,6 +559,7 @@ def run_source_export_probe() -> dict[str, Any]:
             {
                 "export": return_export,
                 "drift": return_drift,
+                "desktop_drift": desktop_drift,
                 "protected": return_protected,
                 "crash": return_crash,
                 "recovery": return_recovery,
@@ -1055,6 +1071,7 @@ def run_source_export_probe() -> dict[str, Any]:
         "native_payloads": target_package["native_payloads"],
         "source_browser": source_browser,
         "desktop_return_package_rejections": package_rejections,
+        "desktop_return_drift": desktop_drift,
         "desktop_return_recovery": {
             "issue_post": marked_issue_posts[0],
             "verified_create_response": operator["verified_create_response"],

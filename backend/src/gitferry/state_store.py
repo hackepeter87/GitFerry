@@ -1119,6 +1119,22 @@ class StateStore:
                     operation_id, []
                 )
             )
+        # A previous runner can stop after its parent write but before it journals
+        # the child halt. Consider active graphs during that recovery window.
+        dependencies.update(
+            row["operation_id"]
+            for row in connection.execute(
+                "SELECT parent.operation_id FROM transfer_plans AS p "
+                "JOIN plan_steps AS s USING(plan_id) "
+                "JOIN json_each(p.document_json, '$.dependencies') AS d ON d.key=s.operation_id "
+                "JOIN json_each(d.value) AS edge "
+                "JOIN operations AS parent ON parent.operation_id=edge.value "
+                "WHERE s.operation_id=? AND p.status IN ('preflighting','running') "
+                "AND parent.status IN "
+                "('executing','outcome_unknown','conflict','failed','blocked_parent')",
+                (operation_id,),
+            )
+        )
         for dependency in sorted(dependencies):
             parent = connection.execute(
                 "SELECT status FROM operations WHERE operation_id=?", (dependency,)

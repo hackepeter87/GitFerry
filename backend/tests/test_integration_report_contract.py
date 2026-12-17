@@ -286,6 +286,12 @@ def complete_probe_report() -> dict[str, object]:
             ],
         },
         "source_exports": {
+            "desktop_return_drift": {
+                "comparison_verified": True,
+                "conflict_blocks_start": True,
+                "no_remote_writes": True,
+                "secure_session": True,
+            },
             "desktop_return_package_rejections": {
                 case: {
                     "context": side,

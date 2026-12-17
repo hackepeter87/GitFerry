@@ -537,6 +537,7 @@ def drift_return() -> dict[str, Any]:
     # Persist this negative case in its own local database so the separate success
     # and crash probes never clear or reuse a recorded conflict.
     isolated_database = paths.state_database.with_name("git-return-drift.sqlite3")
+    isolated_database.touch(mode=0o600, exist_ok=False)
     with state.read_connection() as source, closing(sqlite3.connect(isolated_database)) as copy:
         source.backup(copy)
     drift_state = StateStore(isolated_database)
@@ -565,6 +566,12 @@ def drift_return() -> dict[str, Any]:
     return {
         "status": result["status"],
         "persisted_after_live_ref_restored": persisted,
+        "plan_id": plan["plan_id"],
+        "operation_id": conflict["operation_id"],
+        "ref": "refs/heads/offline-return",
+        "original_oid": conflict["intent"]["old_oid"],
+        "desired_oid": conflict["intent"]["new_oid"],
+        "observed_oid": drifted["refs/heads/offline-return"],
         "reason": result.get("reason"),
         "no_push": after == drifted,
         "cleanup_restored": "refs/heads/offline-return" not in restored,

@@ -255,9 +255,11 @@ def test_git_drift_blocks_same_ref_after_restart_but_leaves_other_refs_available
         assert reopened.begin(plan["plan_id"])["status"] == status
 
 
-@pytest.mark.parametrize("cancel_before_execution", [False, True])
+@pytest.mark.parametrize(
+    "original_outcome", ["cancelled", "blocked", "interrupted", "interrupted-then-cancelled"]
+)
 def test_repackaging_retains_actual_dependency_halts_only(
-    tmp_path: Path, cancel_before_execution: bool
+    tmp_path: Path, original_outcome: str
 ) -> None:
     store, evidence = _store(tmp_path)
     repository = store.register_origin(OriginKey("target", "owner/repo", "repository", "99"))
@@ -280,12 +282,34 @@ def test_repackaging_retains_actual_dependency_halts_only(
         dependencies={"ref": [], "op-1": ["ref"]},
     )
     service.queue(original["plan_id"], original["digest"])
-    if cancel_before_execution:
+    if original_outcome == "cancelled":
         assert service.cancel(original["plan_id"])["status"] == "cancelled"
         reopened = StateStore(store.path)
         _plan(PlanService(reopened), evidence, round_key="repackaged-after-cancellation")
         reopened.start_executor_session("replacement")
         assert reopened.claim_operation("op-1", "replacement").status == "executing"
+        return
+    if original_outcome.startswith("interrupted"):
+        service.begin(original["plan_id"])
+        service.finish(original["plan_id"], "running")
+        store.start_executor_session("interrupted")
+        store.claim_operation("ref", "interrupted")
+        reopened = StateStore(store.path)
+        reopened.start_executor_session("replacement", recover_abandoned=True)
+        assert reopened.get_operation("ref").status == "outcome_unknown"
+        assert reopened.get_operation("op-1").status == "prepared"
+        recovered = PlanService(reopened)
+        _plan(recovered, evidence, round_key="repackaged-before-recovering-original")
+        if original_outcome == "interrupted-then-cancelled":
+            recovered.cancel(original["plan_id"])
+            assert recovered.begin(original["plan_id"])["status"] == "cancelled"
+            assert reopened.get_operation("op-1").status == "blocked_parent"
+            with pytest.raises(OperationBlocked, match="previous plan dependency ref"):
+                reopened.unblock_operation_on_mappings("op-1", (repository.id,))
+            return
+        with pytest.raises(OperationBlocked, match="previous plan dependency ref"):
+            reopened.claim_operation("op-1", "replacement")
+        assert reopened.get_operation("op-1").status == "prepared"
         return
     store.mark_operation_conflict(
         "ref", conflict_type="git_target_drift", reason="ref moved", evidence={}

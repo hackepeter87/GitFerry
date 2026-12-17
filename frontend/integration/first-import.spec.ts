@@ -584,6 +584,41 @@ for (const scenario of [
   });
 }
 
+test("return-drift displays baseline, desired ref and saved live target conflict", async ({ page }) => {
+  const localEvidence = process.env.GITFERRY_INTEGRATION_OPERATOR_EVIDENCE;
+  if (!localEvidence) throw new Error("local A drift evidence is required");
+  const observed = JSON.parse(readFileSync(localEvidence, "utf8")) as {
+    plan_id: string; operation_id: string; ref: string; original_oid: string | null;
+    desired_oid: string; observed_oid: string;
+  };
+  await login(page);
+  const localPlan = await (await page.request.get(`/api/v1/plans/${observed.plan_id}`)).json();
+  expect(localPlan.status).toBe("blocked");
+  const plans = page.locator(".plans-panel");
+  await activate(page, plans.locator(".plan-row").filter({ hasText: localPlan.round_key }));
+  const step = localPlan.operations.find((item: { operation_id: string }) =>
+    item.operation_id === observed.operation_id,
+  );
+  expect(step.status).toBe("conflict");
+  const conflict = plans.locator(".operation-list > li").filter({
+    has: page.getByText("Conflict — review required", { exact: true }),
+  });
+  await expect(conflict).toHaveCount(1);
+  await activate(page, conflict.getByText("Origin and comparison", { exact: true }));
+  for (const [label, object_id] of [
+    ["Original baseline", observed.original_oid],
+    ["Desired values", observed.desired_oid],
+    ["Last recorded target observation", observed.observed_oid],
+  ] as const) {
+    const facts = conflict.getByText(label, { exact: true }).locator("xpath=following-sibling::dd[1]/pre");
+    await expect(facts).toBeVisible();
+    expect(JSON.parse(await facts.innerText())).toEqual({ ref: observed.ref, object_id });
+  }
+  await expect(plans.getByRole("button", { name: "Start reviewed plan" })).toBeDisabled();
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  record({ comparison_verified: true, conflict_blocks_start: true });
+});
+
 test("return-import keeps an ambiguous issue write and its dependent comment halted", async ({ page }) => {
   if (!archive) throw new Error("the B browser download is required");
   await login(page);

@@ -1170,6 +1170,15 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
             )
             and _desktop_return_recovery_evidence(report)
             and _desktop_return_rejections_evidence(report)
+            and all(
+                _value(report, f"source_exports.desktop_return_drift.{key}") is True
+                for key in (
+                    "comparison_verified",
+                    "conflict_blocks_start",
+                    "no_remote_writes",
+                    "secure_session",
+                )
+            )
             and bool(_value(report, "source_exports.image_id"))
             and _value(report, "source_exports.image_id") == _value(report, "oci_runtime.image_id"),
             "tests/integration/source_export_probe.py",

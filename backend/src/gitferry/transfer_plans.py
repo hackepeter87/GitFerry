@@ -492,7 +492,9 @@ class PlanService:
             ).fetchone()
         ):
             raise PlanConflict("unconfirmed operations cannot be reported as complete")
-        if status in {"blocked", "failed"}:
+        if status in {"blocked", "failed"} or (
+            status == "cancelled" and old in {"preflighting", "running"}
+        ):
             self._block_dependents(c, plan_id)
         timestamp = now()
         c.execute(

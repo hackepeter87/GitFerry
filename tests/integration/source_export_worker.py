@@ -382,11 +382,16 @@ def replay() -> dict[str, Any]:
     }
 
 
-def serve_browser(*, interrupt_return_confirmation: bool = False) -> None:
+def serve_browser(
+    *, interrupt_return_confirmation: bool = False, drift_state: bool = False
+) -> None:
+    database = DATABASE.with_name("git-return-drift.sqlite3") if drift_state else DATABASE
+    if drift_state and not database.is_file():
+        raise RuntimeError("local drift evidence has not been recorded")
     os.environ.update(
         {
             "GITFERRY_RUNTIME_MANAGED": "1",
-            "GITFERRY_STATE_DB": str(DATABASE),
+            "GITFERRY_STATE_DB": str(database),
             "GITFERRY_PACKAGE_DIR": str(PACKAGE_DIR),
             "GITFERRY_WORK_DIR": str(WORK_DIR),
             "GITFERRY_SECRET_DIR": str(ROOT / "secrets"),
@@ -426,11 +431,15 @@ def serve_browser(*, interrupt_return_confirmation: bool = False) -> None:
             serve(ROOT)
 
 
-def start_browser(*, interrupt_return_confirmation: bool = False) -> dict[str, Any]:
+def start_browser(
+    *, interrupt_return_confirmation: bool = False, drift_state: bool = False
+) -> dict[str, Any]:
     mode = "serve-browser"
     command = [sys.executable, __file__, mode]
     if interrupt_return_confirmation:
         command.append("--interrupt-return-confirmation")
+    if drift_state:
+        command.append("--drift-state")
     pid_path = ROOT / "browser-server.pid"
     if pid_path.exists():
         raise RuntimeError("source browser server already has a registered process")
@@ -483,13 +492,18 @@ def main() -> None:
         "replay": replay,
         "start-browser": start_browser,
         "start-browser-return-fault": lambda: start_browser(interrupt_return_confirmation=True),
+        "start-browser-drift": lambda: start_browser(drift_state=True),
         "stop-browser": stop_browser,
     }
     parser.add_argument("mode", choices=(*actions, "serve-browser"))
     parser.add_argument("--interrupt-return-confirmation", action="store_true")
+    parser.add_argument("--drift-state", action="store_true")
     args = parser.parse_args()
     if args.mode == "serve-browser":
-        serve_browser(interrupt_return_confirmation=args.interrupt_return_confirmation)
+        serve_browser(
+            interrupt_return_confirmation=args.interrupt_return_confirmation,
+            drift_state=args.drift_state,
+        )
         return
     try:
         print(json.dumps(actions[args.mode](), sort_keys=True))

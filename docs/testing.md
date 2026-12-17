@@ -1075,6 +1075,11 @@ Deletion, asset replacement and native historical creation-time restoration for 
 remain outside this proof.
 
 
+The desktop also reopens the blocked plan from a separate A-side state snapshot after a real
+selected Git ref drift. It displays the original baseline, the package's desired object ID,
+and the saved live target observation as distinct values. Starting the plan is disabled, and
+inspection sends no Gitea write.
+
 ## Native create recovery matrix
 
 The application-plan probe injects process exit after a successful Gitea write and drops
