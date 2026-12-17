@@ -5,8 +5,8 @@ RUFF := .venv/bin/ruff
 MYPY := .venv/bin/mypy
 GITFERRY_VERSION := 0.5.0rc1
 GITFERRY_SOURCE_REVISION := $(shell git rev-parse HEAD)
-CONTAINER_BUILD_CANDIDATE ?= node:24.14.0-bookworm-slim
-CONTAINER_RUNTIME_CANDIDATE ?= python:3.13.9-slim
+CONTAINER_BUILD_CANDIDATE ?= node:24.24.0-bookworm-slim
+CONTAINER_RUNTIME_CANDIDATE ?= python:3.13.18-slim-trixie
 CONTAINER_SCANNER_CANDIDATE ?= ghcr.io/aquasecurity/trivy:0.77.0
 CONTAINER_CANDIDATE_OUTPUT ?= artifacts/container-candidates
 export CONTAINER_BUILD_CANDIDATE CONTAINER_RUNTIME_CANDIDATE
