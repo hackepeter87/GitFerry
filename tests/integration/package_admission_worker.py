@@ -27,11 +27,13 @@ from gitferry.auth import AuthService
 from gitferry.connection_probe import LocalReferences, approve_connection, probe_connection
 from gitferry.connection_profiles import ConnectionProfile, ProfileService
 from gitferry.gitea_plan_adapter import GiteaPlanAdapter
+from gitferry.issue_operations import issue_values
 from gitferry.package_admission import PackageAdmissionConflict, PackageAdmissions
 from gitferry.plan_runner import PlanRunner
 from gitferry.runtime import RuntimePaths
 from gitferry.state_store import StateStore
 from gitferry.transfer_plans import PlanService
+from gitferry.transport_state import get_import_observation
 from native_browser_fixture import verify as verify_native_browser
 
 ROOT = Path("/state/package-admission")
@@ -841,6 +843,38 @@ def browser_result() -> dict[str, Any]:
     issue = remote("GET", "/repos/source-export-lab/selected/issues/1")
     comments = remote("GET", "/repos/source-export-lab/selected/issues/1/comments")
     artifact = service.artifact(PACKAGE_REF)
+    manifest_id = artifact.document["metadata"]["manifest_id"]
+    confirmed_metadata = {}
+    for step in plan["operations"]:
+        if step["operation_type"] not in ("create_issue", "create_comment"):
+            continue
+        operation = state.get_operation(step["operation_id"])
+        mapping = state.get_object_mapping(operation.origin_id, TARGET)
+        expected = get_import_observation(
+            state, forward_manifest_id=manifest_id, origin_identifier=operation.origin_id
+        )
+        parent_path = (
+            f"/repos/{mapping.target_repository_scope}/issues/{mapping.target_issue_index}"
+        )
+        if operation.operation_type == "create_issue":
+            native = remote("GET", parent_path)
+            actual = issue_values(native)
+        else:
+            (native,) = (
+                item
+                for item in remote("GET", parent_path + "/comments")
+                if str(item["id"]) == mapping.target_global_id
+            )
+            actual = {"body": native["body"]}
+        if (
+            str(native["id"]) != mapping.target_global_id
+            or actual != expected
+            or native["created_at"] != mapping.target_native_created_at
+        ):
+            raise RuntimeError("confirmed import observation differs from the native replica")
+        confirmed_metadata[operation.origin_id] = mapping.target_object_type
+    if set(confirmed_metadata.values()) != {"issue", "comment"}:
+        raise RuntimeError("confirmed import observations must cover issues and comments")
     transferred = {}
     for selected in artifact.document["repositories"]:
         target, branch, _ = _git_visibility(selected["repository"])
@@ -855,9 +889,18 @@ def browser_result() -> dict[str, Any]:
             ).stdout.splitlines()
             if line.split(maxsplit=1)[1].startswith("refs/")
         }
-        if heads != {"refs/heads/main": branch["commit"]["id"]}:
+        actual_refs = {
+            entry["ref"]: entry["object"]["sha"]
+            for entry in remote("GET", f"/repos/{selected['repository']}/git/refs")
+            if entry["ref"].startswith(("refs/heads/", "refs/tags/"))
+        }
+        if actual_refs != heads or actual_refs.get("refs/heads/main") != branch["commit"]["id"]:
             raise RuntimeError("selected repository refs differ from the received bundle")
-        transferred[selected["repository"]] = {"target_id": str(target["id"]), "refs": heads}
+        transferred[selected["repository"]] = {
+            "target_id": str(target["id"]),
+            "refs": actual_refs,
+            "bundle_refs": heads,
+        }
     try:
         remote("GET", "/repos/source-export-lab/not-selected")
     except httpx.HTTPStatusError as error:
@@ -871,7 +914,7 @@ def browser_result() -> dict[str, Any]:
         (ROOT / "secrets" / "gitferry-admin").read_text().strip(),
         service.artifact(PACKAGE_REF).document,
     )
-    bundle_refs = transferred["source-export-lab/selected"]["refs"]
+    bundle_refs = transferred["source-export-lab/selected"]["bundle_refs"]
     events = (ROOT / "remote-events.jsonl").read_text(encoding="utf-8").splitlines()
     with service.state.read_connection() as connection:
         source_exports_rows = connection.execute("SELECT count(*) FROM source_exports").fetchone()[
@@ -879,6 +922,7 @@ def browser_result() -> dict[str, Any]:
         ]
     return {
         "native_payloads": native_payloads,
+        "confirmed_metadata_observations": confirmed_metadata,
         "selected_repositories": transferred,
         "unselected_absent": True,
         "status": result["status"],
@@ -906,7 +950,7 @@ def browser_result() -> dict[str, Any]:
         "issue_html_url": issue["html_url"],
         "git_ref": refs_remote["commit"]["id"],
         "bundle_refs": bundle_refs,
-        "target_refs": {"refs/heads/main": refs_remote["commit"]["id"]},
+        "target_refs": transferred["source-export-lab/selected"]["refs"],
         "git_visibility": git_visibility,
         "post_count": len(events),
         "objects": _counts(service),

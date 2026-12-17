@@ -29,6 +29,8 @@ class FakeComments:
         self.posts = 0
         self.patches = 0
         self.fail_after_create = False
+        self.fail_after_update = False
+        self.parent_global_id = "71"
 
     def _value(self, identifier: int, issue: int, body: str) -> dict[str, Any]:
         return {
@@ -38,6 +40,11 @@ class FakeComments:
             "created_at": "2026-11-20T10:00:00Z",
             "user": {"id": 52, "login": self.authenticated_login},
         }
+
+    def verify_parent_issue(self, repository: str, issue_index: int, issue_global_id: str) -> None:
+        assert repository == "org/repo" and issue_index == 8
+        if self.parent_global_id != issue_global_id:
+            raise CommentTargetConflict("wrong native parent issue")
 
     def verified_comment(
         self, repository: str, issue_index: int, comment_global_id: str
@@ -66,6 +73,8 @@ class FakeComments:
             for value in values:
                 if str(value["id"]) == comment_global_id:
                     value["body"] = body
+                    if self.fail_after_update:
+                        raise OutcomeUnknownError("response lost after accepted PATCH")
                     return value
         raise AssertionError("unknown target")
 
@@ -205,10 +214,15 @@ def test_unknown_comment_create_is_not_reposted_and_resolution_checks_parent(
         resolve_unknown_comment_operation(
             state, client, operation.operation_id, target_comment_id="999"
         )
-    resolved = resolve_unknown_comment_operation(
-        state, client, operation.operation_id, target_comment_id="101"
-    )
-    assert resolved.status == "confirmed"
+    with pytest.raises(OperationBlocked, match="no verified response"):
+        resolve_unknown_comment_operation(
+            state, client, operation.operation_id, target_comment_id="101"
+        )
+    restarted = StateStore(state.path)
+    assert restarted.get_operation(operation.operation_id).status == "outcome_unknown"
+    with pytest.raises(KeyError):
+        restarted.get_object_mapping(comment, "instance-b")
+    assert restarted.get_origin(comment).key.origin_created_at == "2026-11-20T09:00:00Z"
 
 
 def test_update_checks_parent_and_baseline_then_reuses_comment_id(tmp_path: Path) -> None:
@@ -347,3 +361,55 @@ def test_unknown_resolution_rejects_same_login_with_wrong_native_author(tmp_path
         )
     assert state.get_operation(operation.operation_id).status == "outcome_unknown"
     assert client.posts == 1
+
+
+def test_unknown_comment_update_checks_native_parent_and_creation_time(tmp_path: Path) -> None:
+    state, _, comment = configured(tmp_path)
+    client = FakeComments()
+    original = client._value(101, 8, "Before")
+    client.comments[8] = [original]
+    state.add_object_mapping(
+        comment,
+        "instance-b",
+        "org/repo",
+        "101",
+        target_issue_index=8,
+        target_native_created_at=original["created_at"],
+    )
+    operation = prepare_comment_operation(
+        state,
+        origin_id=comment,
+        target_instance_key="instance-b",
+        target_repository_scope="org/repo",
+        operation_type="update_comment",
+        body="Updated",
+        expected_body="Before",
+        author=AUTHOR,
+    )
+    client.fail_after_update = True
+    with OperationExecutor(state, "lost") as executor, pytest.raises(OperationBlocked):
+        execute_comment_operation(state, executor, client, operation.operation_id)
+
+    reopened = StateStore(tmp_path / "comments.sqlite3")
+    timestamp = original["created_at"]
+    original["created_at"] = "2026-12-01T10:00:00Z"
+    with pytest.raises(CommentTargetConflict, match="creation time changed"):
+        resolve_unknown_comment_operation(
+            reopened, client, operation.operation_id, target_comment_id="101"
+        )
+    original["created_at"] = timestamp
+    client.parent_global_id = "72"
+    with pytest.raises(CommentTargetConflict, match="wrong native parent"):
+        resolve_unknown_comment_operation(
+            reopened, client, operation.operation_id, target_comment_id="101"
+        )
+    assert reopened.get_operation(operation.operation_id).status == "outcome_unknown"
+
+    client.parent_global_id = "71"
+    resolved = resolve_unknown_comment_operation(
+        reopened, client, operation.operation_id, target_comment_id="101"
+    )
+    assert resolved.status == "confirmed"
+    mapping = reopened.get_object_mapping(comment, "instance-b")
+    assert mapping.target_global_id == "101" and mapping.target_native_created_at == timestamp
+    assert client.posts == 0 and client.patches == 1

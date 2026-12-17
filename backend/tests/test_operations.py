@@ -160,6 +160,7 @@ def test_unknown_resolution_requires_stable_target_id_and_exact_intent(tmp_path:
     state = prepared_store(tmp_path)
     state.start_executor_session("crashed")
     state.claim_operation("op-create-17", "crashed")
+    state.record_verified_create_response("op-create-17", TargetConfirmation("71", 8))
     state.start_executor_session("restart", recover_abandoned=True)
 
     with pytest.raises(ValueError, match="stable target global id"):

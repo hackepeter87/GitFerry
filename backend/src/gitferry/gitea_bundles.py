@@ -33,6 +33,19 @@ class GiteaBundleError(RuntimeError):
     """Bundle validation or publication failed; a write outcome may be unknown."""
 
 
+class GitReturnRefDrift(GiteaBundleError):
+    """The selected ref was read successfully and differs from its fixed baseline."""
+
+    def __init__(self, ref: str, expected: str | None, actual: str | None) -> None:
+        super().__init__("target selected ref differs from the expected baseline")
+        self.evidence = {
+            "write_attempted": False,
+            "ref": ref,
+            "expected_oid": expected,
+            "observed_state": {"ref": ref, "object_id": actual},
+        }
+
+
 _REPOSITORY: Final = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}/[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z"
 )
@@ -335,6 +348,10 @@ class GiteaBundlePusher(AbstractContextManager["GiteaBundlePusher"]):
                 desired_oid=desired_oid,
                 protected_refs=protected_refs,
             )
+        except GitReturnRefDrift as exc:
+            raise RemoteWriteConflict(
+                str(exc), conflict_type="git_target_drift", evidence=exc.evidence
+            ) from None
         except GiteaBundleError as exc:
             raise RemoteWriteConflict(
                 str(exc),
@@ -442,10 +459,11 @@ class GiteaBundlePusher(AbstractContextManager["GiteaBundlePusher"]):
             raise GiteaBundleError(
                 "desired Git object is not present in the return bundle"
             ) from None
-        self._verify_repository_id(repository, expected_repository_id)
-        current = self._git_remote("ls-remote", self._repository_url(repository), None)
+        current = self.read_repository_refs(
+            repository, expected_repository_id=expected_repository_id
+        )
         if current.get(ref) != expected_old_oid:
-            raise GiteaBundleError("target selected ref differs from the expected baseline")
+            raise GitReturnRefDrift(ref, expected_old_oid, current.get(ref))
         if ref.startswith("refs/heads/") and expected_old_oid is not None:
             try:
                 self._run_git(

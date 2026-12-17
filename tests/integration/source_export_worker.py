@@ -14,6 +14,7 @@ import time
 import traceback
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import plan_worker
@@ -27,7 +28,7 @@ from gitferry.connection_profiles import ConnectionProfile, ProfileService
 from gitferry.runtime import RuntimePaths
 from gitferry.source_export_jobs import SourceExportJobs
 from gitferry.source_exports import SourceExports
-from gitferry.state_store import StateStore
+from gitferry.state_store import OperationBlocked, OperationRecord, StateStore, TargetConfirmation
 from native_browser_fixture import seed as seed_native_browser
 
 ROOT = Path("/state/source-export")
@@ -106,7 +107,7 @@ def _setup_source_repository(token: str) -> None:
         json={
             "name": "writer",
             "permission": "write",
-            "units_map": {"repo.code": "write", "repo.issues": "write"},
+            "units_map": {"repo.code": "write", "repo.issues": "write", "repo.releases": "write"},
         },
     ).json()
     _admin_request(
@@ -210,6 +211,12 @@ def capture() -> dict[str, Any]:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     token = _token()
     _setup_source_repository(token)
+    label = _admin_request(
+        token,
+        "POST",
+        f"/repos/{REPOSITORY}/labels",
+        json={"name": "return-label", "color": "aabbcc", "description": "Original A label"},
+    ).json()
     # Seed the selected source object before the read-only capture starts.  The
     # capture itself is then limited to GETs plus Git upload-pack POSTs.
     issue = _source_request(
@@ -217,6 +224,12 @@ def capture() -> dict[str, Any]:
         "/repos/" + REPOSITORY + "/issues",
         json={"title": "Source export issue", "body": "Synthetic source-only capture"},
     ).json()
+    _admin_request(
+        token,
+        "PUT",
+        f"/repos/{REPOSITORY}/issues/{issue['number']}/labels",
+        json={"labels": [label["id"]]},
+    )
     _source_request(
         "POST",
         f"/repos/{REPOSITORY}/issues/{issue['number']}/comments",
@@ -258,6 +271,19 @@ def capture() -> dict[str, Any]:
             profiles, SOURCE, expected_revision=1, evidence_digest=evidence["evidence_digest"]
         )
         seed_native_browser(ROOT, token)
+        _source_request(
+            "POST",
+            f"/repos/{REPOSITORY}/releases",
+            username="comment-author",
+            json={
+                "tag_name": "return-release",
+                "target_commitish": "main",
+                "name": "Original release",
+                "body": "Original A release",
+                "draft": False,
+                "prerelease": False,
+            },
+        )
         (ROOT / "remote-events.jsonl").unlink(missing_ok=True)
         return {"status": "prepared"}
 
@@ -356,11 +382,16 @@ def replay() -> dict[str, Any]:
     }
 
 
-def serve_browser() -> None:
+def serve_browser(
+    *, interrupt_return_confirmation: bool = False, drift_state: bool = False
+) -> None:
+    database = DATABASE.with_name("git-return-drift.sqlite3") if drift_state else DATABASE
+    if drift_state and not database.is_file():
+        raise RuntimeError("local drift evidence has not been recorded")
     os.environ.update(
         {
             "GITFERRY_RUNTIME_MANAGED": "1",
-            "GITFERRY_STATE_DB": str(DATABASE),
+            "GITFERRY_STATE_DB": str(database),
             "GITFERRY_PACKAGE_DIR": str(PACKAGE_DIR),
             "GITFERRY_WORK_DIR": str(WORK_DIR),
             "GITFERRY_SECRET_DIR": str(ROOT / "secrets"),
@@ -369,16 +400,52 @@ def serve_browser() -> None:
     )
     plan_worker.ROOT, plan_worker.URL = ROOT, "http://source:3000"
     with plan_worker.proxy(preserve_origin=True):
-        serve(ROOT)
+        if not interrupt_return_confirmation:
+            serve(ROOT)
+            return
+        confirm = StateStore.confirm_operation
+
+        def interrupt(
+            state: StateStore,
+            operation_id: str,
+            target: TargetConfirmation,
+            before_commit: Any = None,
+        ) -> OperationRecord:
+            operation = state.get_operation(operation_id)
+            if (
+                operation.operation_type != "create_issue"
+                or operation.target_repository_scope != REPOSITORY
+            ):
+                return confirm(state, operation_id, target, before_commit)
+
+            def rollback() -> None:
+                raise OperationBlocked("synthetic stop before the local confirmation commit")
+
+            try:
+                return confirm(state, operation_id, target, rollback)
+            except OperationBlocked:
+                state.mark_outcome_unknown(operation_id, "synthetic local confirmation interrupted")
+                raise
+
+        with patch.object(StateStore, "confirm_operation", interrupt):
+            serve(ROOT)
 
 
-def start_browser() -> dict[str, Any]:
+def start_browser(
+    *, interrupt_return_confirmation: bool = False, drift_state: bool = False
+) -> dict[str, Any]:
+    mode = "serve-browser"
+    command = [sys.executable, __file__, mode]
+    if interrupt_return_confirmation:
+        command.append("--interrupt-return-confirmation")
+    if drift_state:
+        command.append("--drift-state")
     pid_path = ROOT / "browser-server.pid"
     if pid_path.exists():
         raise RuntimeError("source browser server already has a registered process")
     with (ROOT / "browser-server.log").open("ab") as log:
         process = subprocess.Popen(  # noqa: S603 -- fixed worker entrypoint
-            [sys.executable, __file__, "serve-browser"],
+            command,
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -424,12 +491,19 @@ def main() -> None:
         "prepare-browser": capture,
         "replay": replay,
         "start-browser": start_browser,
+        "start-browser-return-fault": lambda: start_browser(interrupt_return_confirmation=True),
+        "start-browser-drift": lambda: start_browser(drift_state=True),
         "stop-browser": stop_browser,
     }
     parser.add_argument("mode", choices=(*actions, "serve-browser"))
+    parser.add_argument("--interrupt-return-confirmation", action="store_true")
+    parser.add_argument("--drift-state", action="store_true")
     args = parser.parse_args()
     if args.mode == "serve-browser":
-        serve_browser()
+        serve_browser(
+            interrupt_return_confirmation=args.interrupt_return_confirmation,
+            drift_state=args.drift_state,
+        )
         return
     try:
         print(json.dumps(actions[args.mode](), sort_keys=True))

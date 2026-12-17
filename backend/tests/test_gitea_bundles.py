@@ -672,6 +672,11 @@ def test_push_return_ref_rejects_drift_and_protected_refs_before_write(
                 desired_oid=new_oid,
             )
         assert drift.value.evidence["write_attempted"] is False
+        assert drift.value.conflict_type == "git_target_drift"
+        assert drift.value.evidence["observed_state"] == {
+            "ref": "refs/heads/master",
+            "object_id": old_oid,
+        }
         assert pusher._git_remote("ls-remote", str(remote), None)["refs/heads/master"] == old_oid
 
 
@@ -721,3 +726,38 @@ def test_push_return_ref_accepts_exact_replay_without_second_push(
         )
         assert result.target_global_id == "42"
         assert pushes == 0
+
+
+def test_return_preflight_does_not_classify_drift_when_repository_identity_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, remote, bundle, _, new_oid = _return_source(tmp_path)
+    with GiteaBundlePusher(
+        tmp_path / "return-package",
+        tmp_path / "return-work",
+        "https://target.invalid",
+        "actor",
+        "token",
+    ) as pusher:
+        monkeypatch.setattr(pusher, "_repository_url", lambda _: str(remote))
+        checks = []
+
+        def check(repository: str, expected: str) -> None:
+            checks.append((repository, expected))
+            if len(checks) == 2:
+                raise GiteaBundleError("repository identity changed during read")
+
+        monkeypatch.setattr(pusher, "_verify_repository_id", check)
+        with pytest.raises(GiteaBundleError, match="identity changed"):
+            pusher.preflight_return_ref(
+                "org/repo",
+                bundle_member=bundle.member,
+                bundle_sha256=bundle.sha256,
+                bundle_size=bundle.size,
+                expected_repository_id="42",
+                ref="refs/heads/master",
+                expected_old_oid="0" * 40,
+                desired_oid=new_oid,
+            )
+        assert checks == [("org/repo", "42")] * 2

@@ -176,6 +176,8 @@ export interface PlanPreview {
 }
 
 export interface PlanOperation {
+  reconciliation?: {requires_issue_index: boolean} | null;
+  reconciliation_blocker?: "create_response_unavailable";
   operation_id: string;
   step_index?: number;
   operation_type: string;
@@ -225,7 +227,7 @@ export interface SourceExportRepository {
 }
 
 export interface SourceExportRequest {
-  version: 1 | 2 | 3 | 4 | 5;
+  version: 1 | 2 | 3 | 4 | 5 | 6;
   mode?: "first-import" | "return";
   forward_package_id?: string;
   forward_package_digest?: string;
@@ -327,6 +329,7 @@ export interface PackagePlanReview {
     missing_credentials: string[];
     waiting_parents: string[];
     blocked_operations: string[];
+    no_changes?: boolean;
     [key: string]: unknown;
   };
   content_inventory: InventoryCoverageReport | null;
@@ -588,4 +591,62 @@ function readCookie(name: string): string | undefined {
     if (value.startsWith(prefix)) return decodeURIComponent(value.slice(prefix.length));
   }
   return undefined;
+}
+
+
+export interface ReconciliationCandidate {
+  digest: string;
+  target_global_id: string;
+  target_issue_index?: number;
+}
+
+export interface ReconciliationProof {
+  proof_digest: string;
+  target_instance_key: string;
+  target_repository_scope: string;
+  target_global_id: string;
+  target_issue_index: number | null;
+  operation_type: string;
+  origin_id: string;
+  author_login: string | null;
+  parent_global_id: string | null;
+  facts: Record<string, unknown>;
+  native_created_at: string | null;
+}
+
+function reconcileOperation<T>(
+  planId: string, operationId: string, action: "preview" | "confirm",
+  value: ReconciliationCandidate & {proof_digest?: string},
+): Promise<T> {
+  const plan = encodeURIComponent(planId);
+  const step = encodeURIComponent(operationId);
+  return request(`/api/v1/plans/${plan}/operations/${step}/reconciliation/${action}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value),
+  });
+}
+
+export function previewReconciliation(
+  planId: string, operationId: string, candidate: ReconciliationCandidate,
+): Promise<ReconciliationProof> {
+  return reconcileOperation(planId, operationId, "preview", candidate);
+}
+
+export function confirmReconciliation(
+  planId: string, operationId: string, candidate: ReconciliationCandidate, proofDigest: string,
+): Promise<TransferPlan> {
+  return reconcileOperation(planId, operationId, "confirm", { ...candidate, proof_digest: proofDigest });
+}
+
+
+export interface OperationReview {
+  origin: { instance: string; repository: string; global_id: string; issue_index: number | null } | null;
+  target: { instance: string; repository: string; global_id: string; issue_index: number | null } | null;
+  parent: { origin_id: string; origin_global_id: string; target_global_id: string | null } | null;
+  observation: { facts: Record<string, unknown>; created_at: string } | null;
+}
+
+export function getOperationEvidence(planId: string, operationId: string): Promise<OperationReview> {
+  const plan = encodeURIComponent(planId);
+  const step = encodeURIComponent(operationId);
+  return request(`/api/v1/plans/${plan}/operations/${step}/evidence`);
 }

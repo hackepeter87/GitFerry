@@ -286,6 +286,78 @@ def complete_probe_report() -> dict[str, object]:
             ],
         },
         "source_exports": {
+            "desktop_return_drift": {
+                "comparison_verified": True,
+                "conflict_blocks_start": True,
+                "no_remote_writes": True,
+                "secure_session": True,
+            },
+            "desktop_return_package_rejections": {
+                case: {
+                    "context": side,
+                    "stage": stage,
+                    "http_status": status,
+                    "visible_error": message,
+                    "status": "passed",
+                    "keyboard_interactions": 1,
+                    "archive_sha256": digest * 64,
+                    "received_sha256": digest * 64,
+                    "secure_session": True,
+                    "no_draft_action": True,
+                    "facts_unchanged": True,
+                    "no_remote_writes": True,
+                }
+                for case, side, stage, status, message, digest in (
+                    (
+                        "corrupt",
+                        "a",
+                        "upload",
+                        422,
+                        "not a supported, intact GitFerry package",
+                        "a",
+                    ),
+                    (
+                        "stale",
+                        "a",
+                        "review",
+                        409,
+                        "baseline differs from the original local export",
+                        "b",
+                    ),
+                    (
+                        "wrong-recipient",
+                        "b",
+                        "prerequisites",
+                        409,
+                        "addressed to a different Gitea installation",
+                        "c",
+                    ),
+                    (
+                        "wrong-installation",
+                        "a",
+                        "prerequisites",
+                        409,
+                        "addressed to a different Gitea installation",
+                        "d",
+                    ),
+                )
+            },
+            "desktop_return_recovery": {
+                "issue_post": {
+                    "method": "POST",
+                    "path": "/api/v1/repos/source-export-lab/selected/issues",
+                    "status": 201,
+                },
+                "blocked_children": 1,
+                "verified_create_response": True,
+                "unknown_after_restart": True,
+                "wrong_candidate_rejected": True,
+                "verified_before_confirmation": True,
+                "issue_confirmed": True,
+                "no_remote_writes_during_confirmation": True,
+                "plan_confirmed": True,
+                "read_only_after_restart": True,
+            },
             "status": "passed",
             "source_browser": {"inventory_request_version": 3, "inventory_reviewed": True},
             "native_payloads": {
@@ -380,12 +452,65 @@ def complete_probe_report() -> dict[str, object]:
                     "git_return_lost_response_requires_exact_recovery",
                     "git_return_replay_restart_no_duplicate",
                     "git_return_control_and_network_isolation",
+                    "git_joint_return_v6_file_only",
+                    "git_joint_return_desktop_unknown_resolution",
+                    "git_joint_return_desktop_package_rejections",
+                    "git_joint_return_metadata_identity_and_parent",
+                    "git_joint_return_git_ref_and_control",
+                    "git_joint_return_replay_no_duplicate",
+                    "git_joint_return_label_definitions",
+                    "git_joint_return_issue_label_origins",
+                    "git_joint_return_release_origins",
+                    "git_joint_return_asset_parents_and_bytes",
                 ),
                 True,
             ),
         },
         "application_plans": {
             "status": "passed",
+            "interruptions": {
+                "metadata_create_matrix": {
+                    case: {
+                        "worker_exit": 91 if case.endswith("-crash") else 0,
+                        "accepted_remote_write": {
+                            "method": "POST",
+                            "status": 201,
+                            "path": "/api/v1/repos/application-plan-lab/selected/"
+                            + {
+                                "issue": "issues",
+                                "label": "labels",
+                                "release": "releases",
+                                "attachment": "issues/1/assets",
+                                "comment_attachment": "issues/comments/2/assets",
+                                "release_asset": "releases/2/assets",
+                            }[case.rsplit("-", 1)[0]],
+                            **({"response_dropped": True} if case.endswith("-lost") else {}),
+                        },
+                        "unknown_after_restart": True,
+                        "new_round_blocked": True,
+                        "wrong_native_id_rejected": True,
+                        "http_writes_total": 1,
+                        "final_operation_status": "outcome_unknown"
+                        if case.endswith("-lost")
+                        else "confirmed",
+                        "candidate_rejected_without_receipt": case.endswith("-lost"),
+                        "target_native_id": "7",
+                    }
+                    for case in (
+                        "issue-crash",
+                        "issue-lost",
+                        "label-crash",
+                        "label-lost",
+                        "release-crash",
+                        "release-lost",
+                        "attachment-crash",
+                        "comment_attachment-crash",
+                        "comment_attachment-lost",
+                        "release_asset-crash",
+                        "release_asset-lost",
+                    )
+                },
+            },
             "assertions": dict.fromkeys(
                 (
                     "confirmed_restart_no_duplicates",
@@ -418,6 +543,8 @@ def complete_probe_report() -> dict[str, object]:
                     "asset_lost_restart_outcome_unknown",
                     "asset_lost_no_second_post",
                     "asset_lost_repackage_still_blocked",
+                    "asset_candidate_without_receipt_stays_unknown_without_post",
+                    "supported_metadata_creates_restart_and_reconcile_without_repeat",
                     "parent_mapping_confirmed",
                     "structure_bundle_and_metadata_confirmed",
                     "target_only_context",
@@ -909,6 +1036,17 @@ def test_application_plan_assertion_is_required(tmp_path: Path, assertion: str) 
     assert not module.probe_contract_is_complete(results)
 
 
+@pytest.mark.parametrize("mutated_field", ["path", "response_dropped"])
+def test_create_recovery_requires_matching_endpoint_and_lost_response_marker(
+    tmp_path: Path, mutated_field: str
+) -> None:
+    module = report_contract()
+    report = complete_probe_report()
+    evidence = report["application_plans"]["interruptions"]["metadata_create_matrix"]["label-lost"]
+    del evidence["accepted_remote_write"][mutated_field]
+    assert not module.probe_contract_is_complete(prepare_results(tmp_path, report))
+
+
 @pytest.mark.parametrize(
     "assertion",
     [
@@ -967,6 +1105,16 @@ def test_application_plan_assertion_is_required(tmp_path: Path, assertion: str) 
         "git_return_lost_response_requires_exact_recovery",
         "git_return_replay_restart_no_duplicate",
         "git_return_control_and_network_isolation",
+        "git_joint_return_v6_file_only",
+        "git_joint_return_desktop_unknown_resolution",
+        "git_joint_return_desktop_package_rejections",
+        "git_joint_return_metadata_identity_and_parent",
+        "git_joint_return_git_ref_and_control",
+        "git_joint_return_replay_no_duplicate",
+        "git_joint_return_label_definitions",
+        "git_joint_return_issue_label_origins",
+        "git_joint_return_release_origins",
+        "git_joint_return_asset_parents_and_bytes",
     ],
 )
 def test_source_capture_assertion_is_required(tmp_path: Path, assertion: str) -> None:
@@ -974,6 +1122,52 @@ def test_source_capture_assertion_is_required(tmp_path: Path, assertion: str) ->
     report = complete_probe_report()
     del report["source_exports"]["assertions"][assertion]
     assert not module.probe_contract_is_complete(prepare_results(tmp_path, report))
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "issue_post",
+        "verified_create_response",
+        "unknown_after_restart",
+        "wrong_candidate_rejected",
+        "no_remote_writes_during_confirmation",
+    ],
+)
+def test_desktop_return_recovery_requires_fault_and_confirmation_evidence(
+    tmp_path: Path, missing: str
+) -> None:
+    report = complete_probe_report()
+    del report["source_exports"]["desktop_return_recovery"][missing]
+    assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
+
+
+@pytest.mark.parametrize(
+    ("case", "missing"),
+    [
+        ("corrupt", "http_status"),
+        ("stale", "facts_unchanged"),
+        ("wrong-recipient", None),
+        ("wrong-installation", "received_sha256"),
+    ],
+)
+def test_desktop_return_rejections_require_all_cases_and_evidence(
+    tmp_path: Path, case: str, missing: str | None
+) -> None:
+    report = complete_probe_report()
+    rejections = report["source_exports"]["desktop_return_package_rejections"]
+    if missing is None:
+        del rejections[case]
+    else:
+        del rejections[case][missing]
+    assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
+
+
+def test_desktop_return_rejection_rejects_nontext_alert(tmp_path: Path) -> None:
+    report = complete_probe_report()
+    corrupt = report["source_exports"]["desktop_return_package_rejections"]["corrupt"]
+    corrupt["visible_error"] = [corrupt["visible_error"]]
+    assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
 
 
 @pytest.mark.parametrize("image_id", [None, "sha256:" + "b" * 64])
@@ -1349,6 +1543,22 @@ def test_native_payload_assertion_is_mandatory(tmp_path: Path, mutation: str) ->
         if item["id"] == "native_payload_capture_and_restart_safety"
     )
     assert entry["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"), [(2, "failed"), (3, "passed"), (4, "passed"), (5, "failed")]
+)
+def test_native_payload_report_accepts_only_the_forward_native_carriers(
+    version: int, expected: str
+) -> None:
+    report = complete_probe_report()
+    report["source_exports"]["source_browser"]["inventory_request_version"] = version
+    entry = next(
+        item
+        for item in report_contract().evidence_catalog(report, True)
+        if item["id"] == "native_payload_capture_and_restart_safety"
+    )
+    assert entry["status"] == expected
 
 
 @pytest.mark.parametrize(

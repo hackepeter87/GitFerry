@@ -343,7 +343,8 @@ def _native_payload_evidence(report: dict[str, Any]) -> bool:
             for refs in browser["wiki"].values()
         )
         and isinstance(browser_request_version, int)
-        and browser_request_version == 3
+        # Both contracts carry the same verified native Git, LFS and wiki payloads.
+        and browser_request_version in (3, 4)
     ):
         return False
     negatives = evidence.get("negatives")
@@ -713,6 +714,138 @@ def _all_required_true(report: dict[str, Any], prefix: str, required_names: froz
     )
 
 
+def _metadata_create_recovery_evidence(report: dict[str, Any]) -> bool:
+    matrix = _value(report, "application_plans.interruptions.metadata_create_matrix")
+    expected = {
+        "issue-crash",
+        "issue-lost",
+        "label-crash",
+        "label-lost",
+        "release-crash",
+        "release-lost",
+        "attachment-crash",
+        "comment_attachment-crash",
+        "comment_attachment-lost",
+        "release_asset-crash",
+        "release_asset-lost",
+    }
+    if not isinstance(matrix, dict) or set(matrix) != expected:
+        return False
+    for case, evidence in matrix.items():
+        if not isinstance(evidence, dict):
+            return False
+        write = evidence.get("accepted_remote_write")
+        endpoints = {
+            "issue": "issues",
+            "label": "labels",
+            "release": "releases",
+            "attachment": "issues/1/assets",
+            "comment_attachment": "issues/comments/[1-9][0-9]*/assets",
+            "release_asset": "releases/[1-9][0-9]*/assets",
+        }
+        endpoint = endpoints[case.rsplit("-", 1)[0]]
+        path = write.get("path") if isinstance(write, dict) else None
+        response_lost = case.endswith("-lost")
+        if (
+            evidence.get("worker_exit") != (91 if case.endswith("-crash") else 0)
+            or not isinstance(write, dict)
+            or write.get("method") != "POST"
+            or write.get("status") != 201
+            or not isinstance(path, str)
+            or not re.fullmatch(r"/api/v1/repos/application-plan-lab/selected/" + endpoint, path)
+            or write.get("response_dropped", False) is not response_lost
+            or evidence.get("unknown_after_restart") is not True
+            or evidence.get("new_round_blocked") is not True
+            or evidence.get("wrong_native_id_rejected") is not True
+            or evidence.get("http_writes_total") != 1
+            or evidence.get("candidate_rejected_without_receipt") is not response_lost
+            or evidence.get("final_operation_status")
+            != ("outcome_unknown" if response_lost else "confirmed")
+            or not isinstance(evidence.get("target_native_id"), str)
+            or not re.fullmatch(r"[1-9][0-9]*", evidence["target_native_id"])
+        ):
+            return False
+    return True
+
+
+def _desktop_return_recovery_evidence(report: dict[str, Any]) -> bool:
+    evidence = _value(report, "source_exports.desktop_return_recovery")
+    if not isinstance(evidence, dict):
+        return False
+    return (
+        evidence.get("issue_post")
+        == {
+            "method": "POST",
+            "path": "/api/v1/repos/source-export-lab/selected/issues",
+            "status": 201,
+        }
+        and type(evidence.get("blocked_children")) is int
+        and evidence["blocked_children"] > 0
+        and all(
+            evidence.get(key) is True
+            for key in (
+                "verified_create_response",
+                "unknown_after_restart",
+                "wrong_candidate_rejected",
+                "verified_before_confirmation",
+                "issue_confirmed",
+                "no_remote_writes_during_confirmation",
+                "plan_confirmed",
+                "read_only_after_restart",
+            )
+        )
+    )
+
+
+def _desktop_return_rejections_evidence(report: dict[str, Any]) -> bool:
+    evidence = _value(report, "source_exports.desktop_return_package_rejections")
+    expected = {
+        "corrupt": ("a", "upload", 422, "not a supported, intact GitFerry package"),
+        "stale": ("a", "review", 409, "baseline differs from the original local export"),
+        "wrong-recipient": (
+            "b",
+            "prerequisites",
+            409,
+            "addressed to a different Gitea installation",
+        ),
+        "wrong-installation": (
+            "a",
+            "prerequisites",
+            409,
+            "addressed to a different Gitea installation",
+        ),
+    }
+    if not isinstance(evidence, dict) or set(evidence) != set(expected):
+        return False
+    for case, (context, stage, status, message) in expected.items():
+        entry = evidence[case]
+        if not isinstance(entry, dict):
+            return False
+        visible_error = entry.get("visible_error")
+        if (
+            (entry.get("context"), entry.get("stage"), entry.get("http_status"))
+            != (context, stage, status)
+            or not isinstance(visible_error, str)
+            or message not in visible_error
+            or entry.get("status") != "passed"
+            or type(entry.get("keyboard_interactions")) is not int
+            or entry["keyboard_interactions"] <= 0
+            or not re.fullmatch(r"[a-f0-9]{64}", str(entry.get("archive_sha256", "")))
+            or entry.get("received_sha256") != entry["archive_sha256"]
+            or not all(
+                entry.get(field) is True
+                for field in (
+                    "secure_session",
+                    "no_draft_action",
+                    "facts_unchanged",
+                    "no_remote_writes",
+                )
+            )
+        ):
+            return False
+    return len({entry["archive_sha256"] for entry in evidence.values()}) == len(expected)
+
+
 def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[str, Any]]:
     """Map every requested regression to an executed assertion or focused unit test."""
 
@@ -1022,8 +1155,29 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                         "git_return_lost_response_requires_exact_recovery",
                         "git_return_replay_restart_no_duplicate",
                         "git_return_control_and_network_isolation",
+                        "git_joint_return_v6_file_only",
+                        "git_joint_return_desktop_unknown_resolution",
+                        "git_joint_return_desktop_package_rejections",
+                        "git_joint_return_metadata_identity_and_parent",
+                        "git_joint_return_git_ref_and_control",
+                        "git_joint_return_replay_no_duplicate",
+                        "git_joint_return_label_definitions",
+                        "git_joint_return_issue_label_origins",
+                        "git_joint_return_release_origins",
+                        "git_joint_return_asset_parents_and_bytes",
                     }
                 ),
+            )
+            and _desktop_return_recovery_evidence(report)
+            and _desktop_return_rejections_evidence(report)
+            and all(
+                _value(report, f"source_exports.desktop_return_drift.{key}") is True
+                for key in (
+                    "comparison_verified",
+                    "conflict_blocks_start",
+                    "no_remote_writes",
+                    "secure_session",
+                )
             )
             and bool(_value(report, "source_exports.image_id"))
             and _value(report, "source_exports.image_id") == _value(report, "oci_runtime.image_id"),
@@ -1066,11 +1220,14 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                         "asset_lost_restart_outcome_unknown",
                         "asset_lost_no_second_post",
                         "asset_lost_repackage_still_blocked",
+                        "asset_candidate_without_receipt_stays_unknown_without_post",
+                        "supported_metadata_creates_restart_and_reconcile_without_repeat",
                         "control_repository_unchanged",
                         "credentials_absent_from_state_and_report",
                     }
                 ),
-            ),
+            )
+            and _metadata_create_recovery_evidence(report),
             "tests/integration/application_plan_probe.py",
             "application_plans.assertions",
         ),

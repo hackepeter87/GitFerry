@@ -32,6 +32,7 @@ const selectedForwardPackage = ref("");
 const recipientKey = ref("");
 const reviewedInventory = ref<{ inventory_id: string; digest: string } | null>(null);
 const includeMetadata = ref(true);
+const returnMetadata = ref(false);
 const includeMembers = ref(false);
 const includeLfs = ref(false);
 const includeWiki = ref(false);
@@ -91,7 +92,7 @@ function makeRequest(): SourceExportRequest | null {
   if (mode.value === "return") {
     if (!selectedForward.value) return null;
     return {
-      version: 5,
+      version: returnMetadata.value ? 6 : 5,
       mode: "return",
       forward_package_id: selectedForward.value.package_id,
       forward_package_digest: selectedForward.value.digest_sha256,
@@ -99,7 +100,7 @@ function makeRequest(): SourceExportRequest | null {
       source_profile_revision: profile.revision,
       recipient_instance_key: recipientKey.value,
       repositories,
-      include_metadata: false,
+      include_metadata: returnMetadata.value,
       include_members: false,
     };
   }
@@ -221,8 +222,8 @@ function formatSize(size: number | null): string {
     <p class="supporting">Current selection: {{ selectedCount }} repositories. Source profile revision {{ sourceProfile?.revision ?? "—" }} is captured in the immutable request.</p>
     <fieldset class="export-mode">
       <legend>Transfer direction</legend>
-      <label><input v-model="mode" type="radio" value="first-import" :disabled="saving"> Create a first-import package</label>
-      <label><input v-model="mode" type="radio" value="return" :disabled="saving"> Return selected Git changes from an admitted package</label>
+      <label><input v-model="mode" type="radio" name="transfer-direction" value="first-import" :disabled="saving"> Create a first-import package</label>
+      <label><input v-model="mode" type="radio" name="transfer-direction" value="return" :disabled="saving"> Return selected Git changes from an admitted package</label>
     </fieldset>
     <label for="export-recipient">Recipient registration</label>
     <select id="export-recipient" v-model="recipientKey" :disabled="loading || saving || !availableRecipients.length">
@@ -237,7 +238,9 @@ function formatSize(size: number | null): string {
         <option v-for="receipt in readyForwardPackages" :key="receipt.package_id" :value="receipt.package_id">{{ receipt.package_id }} (local file {{ receipt.package_ref }})</option>
       </select>
       <p class="supporting">Only locally received and validated package receipts are offered. The package digest and repository mappings remain local facts.</p>
-      <p v-if="selectedForward" class="supporting">Forward digest: <code>{{ selectedForward.digest_sha256 }}</code>. Return exports currently include ordinary Git refs only.</p>
+      <p v-if="selectedForward" class="supporting">Forward digest: <code>{{ selectedForward.digest_sha256 }}</code>.</p>
+      <label><input v-model="returnMetadata" type="checkbox" :disabled="saving"> Include supported metadata changes</label>
+      <p class="supporting">A confirmed forward import is required. This includes supported issue, comment, label, attachment, release and release file changes from the forward selection. Deletions and attachment replacements are outside this return.</p>
     </template>
     <fieldset v-if="mode === 'first-import'" class="export-options">
       <legend>Archive contents</legend>

@@ -78,6 +78,25 @@ def prepare_git_ref_operation(
         "ruleset": "git-refs",
         "ruleset_version": ruleset_version,
     }
+    try:
+        existing = state.get_operation(operation_id)
+    except KeyError:
+        pass
+    else:
+        if (
+            existing.status == "confirmed"
+            and existing.operation_type == "push_git_ref"
+            and (existing.origin_id, existing.target_instance_key, existing.target_repository_scope)
+            == (origin_id, target_instance_key, repository_scope)
+            and all(
+                existing.intent.get(key) == value
+                for key, value in intent.items()
+                if key != "bundle"
+            )
+        ):
+            # A larger return can carry the already-confirmed ref in a different
+            # bundle. Keep the original confirmation rather than rebinding its bytes.
+            return existing
     return state.prepare_operation(
         operation_id=operation_id,
         origin_id=origin_id,
@@ -103,19 +122,12 @@ def execute_git_ref_operation(
         return executor.execute(operation_id, remote_write)
 
 
-def reconcile_git_ref_operation(
-    state: StateStore,
-    operation_id: str,
-    live_read: Callable[[], Mapping[str, Any]],
-    *,
-    evidence: str,
-) -> OperationRecord:
-    """Confirm an unknown push only from exact local target identity and ref evidence."""
-
-    operation = state.get_operation(operation_id)
-    if operation.status != "outcome_unknown":
+def verify_unknown_git_ref(
+    operation: OperationRecord, live: Mapping[str, Any]
+) -> TargetConfirmation:
+    """Verify an uncertain push against a fresh read of the mapped repository."""
+    if operation.status != "outcome_unknown" or operation.operation_type != "push_git_ref":
         raise OperationBlocked("Git ref operation is not awaiting reconciliation")
-    live = dict(live_read())
     intent = operation.intent
     if live.get("target_instance_key") != operation.target_instance_key:
         raise OperationBlocked("reconciliation target instance does not match operation")
@@ -126,19 +138,33 @@ def reconcile_git_ref_operation(
     refs = live.get("refs")
     if not isinstance(refs, Mapping) or refs.get(intent["ref"]) != intent["new_oid"]:
         raise OperationBlocked("reconciliation ref does not match intended Git object")
-    observed_refs = dict(refs)
     observed = {
         "ref": intent["ref"],
-        "refs": observed_refs,
-        "refs_confirmation": ref_confirmation(observed_refs),
+        "object_id": intent["new_oid"],
+        "refs_confirmation": ref_confirmation(dict(refs)),
     }
+    return TargetConfirmation(str(intent["repository_id"]), None, observed_state=observed)
+
+
+def reconcile_git_ref_operation(
+    state: StateStore,
+    operation_id: str,
+    live_read: Callable[[], Mapping[str, Any]],
+    *,
+    evidence: str,
+) -> OperationRecord:
+    """Confirm an unknown push only from exact local target identity and ref evidence."""
+    operation = state.get_operation(operation_id)
+    if operation.status != "outcome_unknown":
+        raise OperationBlocked("Git ref operation is not awaiting reconciliation")
+    proof = verify_unknown_git_ref(operation, live_read())
     return state.resolve_unknown_operation(
         operation_id,
-        target_global_id=str(intent["repository_id"]),
-        target_issue_index=None,
-        observed_intent=intent,
+        target_global_id=proof.target_global_id,
+        target_issue_index=proof.target_issue_index,
+        observed_intent=operation.intent,
         evidence=evidence,
-        observed_state=observed,
+        observed_state=proof.observed_state,
     )
 
 

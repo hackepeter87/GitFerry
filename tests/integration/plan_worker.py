@@ -14,11 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from fastapi.testclient import TestClient
+from gitferry.api import create_app
 from gitferry.application_package import inspect_package
-from gitferry.comment_operations import resolve_unknown_comment_operation
+from gitferry.auth import AuthService
 from gitferry.connection_probe import LocalReferences, approve_connection, probe_connection
 from gitferry.connection_profiles import ConnectionProfile, ProfileService
-from gitferry.gitea_comments import CommentTargetConflict, GiteaCommentClient
 from gitferry.gitea_plan_adapter import GiteaPlanAdapter
 from gitferry.package_archive import receive_package_archive
 from gitferry.plan_application import prepare_transfer_plan
@@ -53,11 +54,73 @@ def remote(method: str, path: str, *, username: str = ADMIN, **kwargs: Any) -> A
     return response.json() if response.content else None
 
 
+CREATE_TARGETS = {
+    "issue": ("create_issue", "issues", 70),
+    "label": ("create_label", "labels", 72),
+    "release": ("create_release", "releases", 74),
+    "attachment": ("upload_attachment", "issues/1/assets", 76),
+    "release_asset": ("upload_release_asset", None, 78),
+    "comment_attachment": ("upload_attachment", None, 80),
+}
+
+
+def recovery_selection(
+    state: StateStore, request: dict[str, Any], case: str
+) -> tuple[dict[str, Any], str, str]:
+    kind, fault = case.rsplit("-", 1)
+    operation_type, endpoint, base = CREATE_TARGETS[kind]
+    name = f"recovery-{case}"
+    native_id = str(base + (fault == "lost"))
+    original_issue = request["metadata"][1]
+    object_kind = "attachment" if kind == "comment_attachment" else kind
+    fixture = (
+        next(item for item in request["content"] if item["kind"] == object_kind)
+        if kind != "issue"
+        else original_issue
+    )
+    parent = fixture["values"].get("parent_origin_id")
+    if kind == "comment_attachment":
+        parent = request["metadata"][0]["origin_id"]
+        comment = state.get_object_mapping(parent, "target")
+        endpoint = f"issues/comments/{comment.target_global_id}/assets"
+    origin = state.register_origin(
+        OriginKey(
+            "source",
+            REPOSITORY,
+            object_kind,
+            native_id,
+            issue_index=base + (fault == "lost") if kind == "issue" else None,
+            parent_origin_id=parent,
+        )
+    )
+    values = dict(fixture["values"])
+    values["title" if kind == "issue" else "name"] = name
+    if kind == "release":
+        values["tag_name"] = name
+    if object_kind in ("attachment", "release_asset"):
+        values["name"] += ".txt"
+        values["parent_origin_id"] = parent
+    if kind == "release_asset":
+        release = state.get_object_mapping(parent, "target")
+        endpoint = f"releases/{release.target_global_id}/assets"
+    operation = {**fixture, "origin_id": origin.id, "values": values}
+    return (
+        {
+            **request,
+            "round_key": case,
+            "repositories": [],
+            "metadata": [operation] if kind == "issue" else [],
+            "content": [] if kind == "issue" else [operation],
+        },
+        operation_type,
+        f"/api/v1/repos/{REPOSITORY}/{endpoint}",
+    )
+
+
 @contextmanager
 def proxy(
     *,
-    lose_comment_response: bool = False,
-    lose_asset_response: bool = False,
+    lost_create_path: str | None = None,
     preserve_origin: bool = False,
     lose_lfs_response: bool = False,
 ):
@@ -99,6 +162,11 @@ def proxy(
                     b"http://target:3000/attachments/",
                     b"https://localhost:34443/attachments/",
                 )
+            drop_create_response = (
+                lost_create_path == self.path
+                and self.command == "POST"
+                and response.status_code == 201
+            )
             if self.command in ("POST", "PATCH", "PUT"):
                 with (ROOT / "remote-events.jsonl").open("a") as stream:
                     stream.write(
@@ -107,6 +175,7 @@ def proxy(
                                 "method": self.command,
                                 "path": self.path,
                                 "status": response.status_code,
+                                **({"response_dropped": True} if drop_create_response else {}),
                                 **(
                                     {"lfs_operation": json.loads(body).get("operation")}
                                     if self.path.endswith("/objects/batch")
@@ -134,21 +203,7 @@ def proxy(
                 self.connection.shutdown(socket.SHUT_RDWR)
                 self.connection.close()
                 return
-            if (
-                lose_comment_response
-                and self.command == "POST"
-                and self.path.endswith("/comments")
-                and response.status_code == 201
-            ):
-                self.connection.shutdown(socket.SHUT_RDWR)
-                self.connection.close()
-                return
-            if (
-                lose_asset_response
-                and self.command == "POST"
-                and self.path.endswith("/assets")
-                and response.status_code == 201
-            ):
+            if drop_create_response:
                 self.connection.shutdown(socket.SHUT_RDWR)
                 self.connection.close()
                 return
@@ -389,6 +444,7 @@ def main() -> None:
             "crash",
             "lost",
             "asset-lost",
+            "interrupt-create",
             "metadata-update",
             "metadata-drift",
             "label-collision",
@@ -403,14 +459,26 @@ def main() -> None:
         ),
     )
     parser.add_argument("--case", default="initial")
-    parser.add_argument("--target-comment-id")
+    parser.add_argument("--target-object-id")
+    parser.add_argument("--target-issue-index", type=int)
     args = parser.parse_args()
     state = StateStore(DATABASE)
-    with proxy(
-        lose_comment_response=args.mode == "lost",
-        lose_asset_response=args.mode == "asset-lost",
-        preserve_origin=True,
-    ):
+    crash_operation = "create_comment" if args.mode == "crash" else None
+    selected_request = None
+    lost_create_path = {
+        "lost": f"/api/v1/repos/{REPOSITORY}/issues/1/comments",
+        "asset-lost": f"/api/v1/repos/{REPOSITORY}/issues/1/assets",
+    }.get(args.mode)
+    if args.mode == "interrupt-create":
+        request = json.loads((ROOT / "request.json").read_text())
+        selected_request, operation_type, path = recovery_selection(state, request, args.case)
+        if args.case.endswith("-crash"):
+            crash_operation = operation_type
+        elif args.case.endswith("-lost"):
+            lost_create_path = path
+        else:
+            raise ValueError("unexpected interruption mode")
+    with proxy(lost_create_path=lost_create_path, preserve_origin=True):
         if args.mode == "browse":
             service = ProfileService(state)
             refs = LocalReferences(ROOT / "secrets", ROOT)
@@ -438,6 +506,11 @@ def main() -> None:
             request["round_key"] = "confirmed-repackage"
             request["package_ref"] = "confirmed-repackage"
             plan = prepare_transfer_plan(state, request)
+        elif args.mode == "interrupt-create":
+            if selected_request is None:
+                raise RuntimeError("interruption case has no prepared request")
+            (ROOT / f"{args.case}-request.json").write_text(json.dumps(selected_request))
+            plan = prepare_transfer_plan(state, selected_request)
         elif args.mode == "asset-lost":
             request = json.loads((ROOT / "request.json").read_text())
             issue_origin_id = request["metadata"][1]["origin_id"]
@@ -621,30 +694,77 @@ def main() -> None:
         else:
             plan = PlanService(state).get((ROOT / (args.case + "-plan-id")).read_text())
         if args.mode == "resolve":
-            if not args.target_comment_id:
-                raise ValueError("explicit operator-selected target comment ID required")
-            references = LocalReferences(ROOT / "secrets", ROOT)
-            context, _ = references.tls("trusted.pem")
-            with GiteaCommentClient(
-                HTTPS,
-                username="comment-author",
-                token=references.token("comment-author"),
-                verify=context,
-            ) as client:
-                try:
-                    resolve_unknown_comment_operation(
-                        state,
-                        client,
-                        plan["operations"][0]["operation_id"],
-                        target_comment_id=args.target_comment_id,
-                    )
-                except (OperationBlocked, CommentTargetConflict):
+            if not args.target_object_id:
+                raise ValueError("explicit operator-selected target object ID required")
+            endpoint = (
+                f"/api/v1/plans/{plan['plan_id']}/operations/"
+                f"{plan['operations'][0]['operation_id']}/reconciliation"
+            )
+            auth = AuthService(state)
+            password = os.environ["GITFERRY_IT_USER_PASSWORD"]
+            if not auth.bootstrap_completed():
+                auth.bootstrap_admin("synthetic.operator", password)
+            os.environ["GITFERRY_RUNTIME_MANAGED"] = "0"
+            os.environ["GITFERRY_SECRET_DIR"] = str(ROOT / "secrets")
+            os.environ["GITFERRY_CA_DIR"] = str(ROOT)
+            with TestClient(create_app(auth_service=auth), base_url="https://testserver") as api:
+                login = api.post(
+                    "/api/v1/auth/login",
+                    json={"username": "synthetic.operator", "password": password},
+                )
+                login.raise_for_status()
+                headers = {"x-gitferry-csrf": api.cookies["gitferry_csrf"]}
+                candidate = {"digest": plan["digest"], "target_global_id": args.target_object_id}
+                if args.target_issue_index is not None:
+                    candidate["target_issue_index"] = args.target_issue_index
+                result = api.post(f"{endpoint}/preview", json=candidate, headers=headers)
+                if result.status_code == 409:
                     print(
                         json.dumps(
                             {"rejected": True, "plan": PlanService(state).get(plan["plan_id"])}
                         )
                     )
                     return
+                result.raise_for_status()
+                preview = result.json()
+                checked = api.get(f"/api/v1/plans/{plan['plan_id']}").json()
+                if checked["operations"][0]["status"] != "outcome_unknown":
+                    raise RuntimeError("preview changed the operation status")
+                operation_type = checked["operations"][0]["operation_type"]
+                if operation_type in (
+                    "create_comment",
+                    "upload_attachment",
+                    "upload_release_asset",
+                ):
+                    if not preview["parent_global_id"]:
+                        raise RuntimeError("proof lacks the verified native parent")
+                if operation_type in ("upload_attachment", "upload_release_asset"):
+                    if len(preview["facts"].get("sha256", "")) != 64:
+                        raise RuntimeError("asset proof lacks a verified byte digest")
+                if operation_type in ("create_issue", "create_comment", "create_release"):
+                    author_login = (
+                        "comment-author" if operation_type == "create_comment" else "issue-author"
+                    )
+                    if preview["author_login"] != author_login:
+                        raise RuntimeError("proof lacks the verified native author")
+                if (
+                    operation_type == "create_release"
+                    and len(preview["facts"].get("tag_oid", "")) != 40
+                ):
+                    raise RuntimeError("release proof lacks the verified Git tag object")
+                if (
+                    operation_type == "create_issue"
+                    and preview["target_issue_index"] != args.target_issue_index
+                ):
+                    raise RuntimeError("issue proof lacks the verified repository index")
+                applied = api.post(
+                    f"{endpoint}/confirm",
+                    json={**candidate, "proof_digest": preview["proof_digest"]},
+                    headers=headers,
+                )
+                applied.raise_for_status()
+                if applied.json()["operations"][0]["status"] != "confirmed":
+                    raise RuntimeError("target proof did not confirm the operation")
             plan = PlanService(state).get(plan["plan_id"])
         (ROOT / (args.case + "-plan-id")).write_text(plan["plan_id"])
         service = PlanService(state)
@@ -656,14 +776,14 @@ def main() -> None:
                 executing = connection.execute(
                     "SELECT operation_type FROM operations WHERE status='executing'"
                 ).fetchone()
-            if executing and executing["operation_type"] == "create_comment":
+            if executing and executing["operation_type"] == crash_operation:
                 os._exit(91)
 
         paths = RuntimePaths(DATABASE, ROOT / "packages", ROOT / "work")
         runner = PlanRunner(
             service,
             lambda _: GiteaPlanAdapter(state, paths, LocalReferences(ROOT / "secrets", ROOT)),
-            after_remote_hook=crash if args.mode == "crash" else None,
+            after_remote_hook=crash if crash_operation is not None else None,
         )
         result = runner.run(plan["plan_id"])
         print(

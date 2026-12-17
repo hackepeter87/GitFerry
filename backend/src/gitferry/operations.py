@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from gitferry.state_store import (
+    RECEIPT_REQUIRED_CREATES,
     ExecutorLeaseConflict,
     OperationBlocked,
     OperationRecord,
@@ -118,6 +119,8 @@ class OperationExecutor:
             return operation
         try:
             target = remote_write(operation.intent)
+            if operation.operation_type in RECEIPT_REQUIRED_CREATES:
+                self.state.record_verified_create_response(operation_id, target)
         except RemoteWriteConflict as exc:
             self.state.mark_operation_conflict(
                 operation_id,

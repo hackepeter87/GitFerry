@@ -77,10 +77,29 @@ default. `run` without an ID selects the next queued or interrupted plan. Packag
 use `GITFERRY_PACKAGE_DIR` and `GITFERRY_WORK_DIR`; credentials and CAs use the existing local
 reference directories. Execution requires these directories to exist.
 
+## Return selected changes
+
+On B, select the repositories to return, choose **Return selected Git changes from an admitted
+package**, and select the known forward receipt and the A recipient. Select **Include supported
+metadata changes** to include the supported fields and payloads from the confirmed forward
+import. Create the export and download its archive.
+
+On A, upload that archive and choose the approved A connection in the package review.
+Confirm required realms and authors locally, admit the package, review changes and prepare the
+draft. Request a prerequisite preview and start the reviewed plan only after it passes. Use
+**Origin and comparison** in Transfer plans to trace recorded changes and results. The browser
+can close while the worker runs.
+
 ## Recovery
 
 The plan screen keeps the selected scope, operation state and closed diagnostic reason visible.
-Its recovery link opens this guide; observation and reload never repeat a write.
+Open **Origin and comparison** for the selected operation to inspect its origin, locally mapped
+target and parent, original baseline, desired values and the last recorded target observation,
+where available. Opening it reads the local journal. It does not refresh Gitea or change the
+baseline. Selected Git ref drift records the observed ref and blocks another attempt even after
+the live ref is restored. A fresh comparison requires a new explicitly reviewed transfer round.
+
+The recovery link opens this guide. Observation and reload never repeat a write.
 
 | Visible condition | Operator action |
 | --- | --- |
@@ -88,14 +107,31 @@ Its recovery link opens this guide; observation and reload never repeat a write.
 | Missing author credential or identity | Supply the token of the explicitly bound non-admin account and check its native identity. Never substitute the technical administrator. |
 | Insufficient storage | Compare the displayed saved-plan estimate with free space on both package and work filesystems. Free capacity, then request a new preview. |
 | Structure collision, metadata drift or changed Git refs | Inspect the existing target and durable binding/baseline. Do not overwrite it, rename an origin, or repackage to bypass the conflict. |
-| Reconciliation required (`outcome_unknown`) | Stop retries. Use the local operator reconciliation command with independently verified target evidence; a new package or plan does not clear the halt. |
+| Reconciliation required (`outcome_unknown`) | Independently identify the existing target, then use **Verify an existing target** on supported operations. The operator CLI remains available for operations without a desktop action. A new package or plan does not clear the halt. |
 | Waiting for parent (`blocked_parent`) | The child was not sent. Resolve the parent first; do not treat the child as an uncertain completed write. |
 | Invalid offline package | Correct the transport files at their source or select the intended package. Never edit recorded digests or admitted facts to force acceptance. |
 | Connection loss or stale review | Refresh the saved plan first. Recheck its digest and preview generation; do not infer that a lost response means the operation failed. |
 
-Explicit unknown-outcome reconciliation remains a local operator CLI procedure in this bounded
-release; a complete UI reconciliation workflow belongs to the return-transfer milestone. See
-[the durable-state commands](verification-durable-state-restart.md) for the required evidence and command forms.
+For a supported operation on a stopped plan, expand **Verify an existing target** and enter its
+Gitea global ID. For issues, also enter the issue number within the repository. For a returned Git
+ref, enter the native ID of the mapped repository. **Check target** reads the live target using the
+locally approved connection and displays the checked identity and values. Metadata creates also
+require the native identity from the verified create response in the journal. If the response
+was lost before GitFerry could record it, the operation stays halted. **Confirm verified outcome**
+checks the live evidence again and
+records the result atomically in the local journal. The action sends no Gitea write. Resume the
+plan separately after reviewing its prerequisites. The proof expires after five minutes, and
+a different session, application restart, changed target or changed local approval needs a fresh review. A foreign writer can still change Gitea between the read and local commit.
+
+The desktop action uses the saved repository mapping and the operation's bounded verifier.
+The integration suite exercises recovery of issues, labels, releases, normal comments,
+attachments and release files after interrupted creates. Its separate Git probe checks
+selected ref drift, reconciliation and restart replay. The bounded desktop return uses the same
+saved plan and backend. The live integration verifies the file-only roundtrip and reopening
+without target writes. It also checks browser reconciliation after the local confirmation of a
+successful Gitea issue creation is interrupted. The dependent comment waits for confirmation and an explicit
+resume. Acceptance of the exact release candidate remains separate.
+CLI recovery remains available for LFS, wiki and other existing operator commands. [Durable-state commands](verification-durable-state-restart.md)
 
 
 A confirmed plan is a no-op on replay. A new plan ID cannot bypass unknown or conflicting

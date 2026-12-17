@@ -14,6 +14,7 @@ from gitferry.comment_operations import execute_comment_operation, preflight_com
 from gitferry.connection_probe import LocalReferences, probe_connection
 from gitferry.connection_profiles import ProfileService
 from gitferry.content_inventory import InventoryDocument
+from gitferry.gitea_bundles import GitReturnRefDrift
 from gitferry.gitea_comments import GiteaCommentClient
 from gitferry.gitea_issues import GiteaIssueClient
 from gitferry.gitea_provisioning import (
@@ -26,6 +27,7 @@ from gitferry.issue_operations import execute_issue_operation, preflight_issue_o
 from gitferry.metadata_operations import (
     METADATA_OPERATION_TYPES,
     MetadataApplication,
+    label_name_dependencies,
 )
 from gitferry.native_application import NativePayloadApplication
 from gitferry.native_operations import NATIVE_OPERATION_TYPES
@@ -40,6 +42,7 @@ from gitferry.provisioning import (
 )
 from gitferry.runtime import RuntimePaths
 from gitferry.state_store import OperationBlocked, OperationRecord, StateStore, TargetConfirmation
+from gitferry.transport_state import record_confirmed_metadata_import
 
 
 class GiteaPlanAdapter:
@@ -62,6 +65,8 @@ class GiteaPlanAdapter:
         self.native_payloads: list[dict[str, Any]] | None = None
         self.metadata_apps: dict[str, MetadataApplication] = {}
         self.forward_package: tuple[str, str] | None = None
+        self.forward_metadata: tuple[str, str] | None = None
+        self.forward_empty_repositories: frozenset[str] = frozenset()
         # Imported lazily so the existing issue/comment operations remain independent.
         from gitferry.gitea_bundles import GiteaBundlePusher
 
@@ -107,6 +112,8 @@ class GiteaPlanAdapter:
         self.content_inventory = None
         self.native_payloads = None
         self.forward_package = None
+        self.forward_metadata = None
+        self.forward_empty_repositories = frozenset()
         if request.package_digest is not None:
             from gitferry.package_admission import PackageAdmissions
 
@@ -118,7 +125,63 @@ class GiteaPlanAdapter:
                 expected_digest=request.package_digest,
             )
             self.content_inventory = read_inventory(artifact.directory, artifact.document)
+            if artifact.document["schema_version"] == 6:
+                from gitferry.package_selection import build_package_selection
+
+                if request.mode != "return":
+                    raise OperationBlocked("joint return packages require return mode")
+                # The receipt binds these immutable ref comparisons to A's
+                # forward package at admission. Rebuild the remaining selection
+                # from those bytes and local authority, without trusting PlanRequest
+                # rows submitted directly to the plan API.
+                selection = build_package_selection(
+                    self.state,
+                    artifact,
+                    request.package_ref,
+                    include_metadata=bool(request.metadata or request.content),
+                    apply_members=False,
+                    author_credential_refs=request.author_credential_refs,
+                    return_baselines={
+                        row["repository"]: row["comparison"]["original_baseline"]
+                        for row in artifact.document["repositories"]
+                    },
+                )
+                if (
+                    any(
+                        selection[field]
+                        for field in (
+                            "missing_bindings",
+                            "missing_credentials",
+                            "waiting_parents",
+                            "blocked_operations",
+                            "return_conflicts",
+                        )
+                    )
+                    or parse_plan_request(selection["request"]) != request
+                ):
+                    raise OperationBlocked(
+                        "planned changes differ from the admitted return selection"
+                    )
+            if (
+                request.mode == "return"
+                and (request.metadata or request.content)
+                and (
+                    artifact.document["schema_version"] != 6
+                    or artifact.document["mode"] != "return"
+                )
+            ):
+                raise OperationBlocked("metadata return requires the joint return package")
             self.forward_package = (str(artifact.document["package_id"]), artifact.digest_sha256)
+            metadata = artifact.document.get("metadata")
+            if request.mode == "first-import" and metadata is not None:
+                self.forward_metadata = (metadata["manifest_id"], metadata["digest_sha256"])
+            if request.mode == "first-import" and self.content_inventory is not None:
+                self.forward_empty_repositories = frozenset(
+                    row["repository"]
+                    for row in artifact.document["repositories"]
+                    if row["bundle"] is None
+                    and not expected_git_refs(self.content_inventory, row["repository"])
+                )
             if artifact.document["schema_version"] in (3, 4):
                 self.native_payloads = [
                     {key: item[key] for key in ("repository", "lfs", "wiki")}
@@ -165,21 +228,23 @@ class GiteaPlanAdapter:
         if str(administrator_id) != evidence["account_id"]:
             raise OperationBlocked("technical account changed since connection approval")
         if request.mode == "return":
-            self.check = PreflightCheck.BUNDLE
-            self._preflight_bundles(
-                plan, profile.base_url, evidence["login"], token, profile.ca_ref, ca_digest
-            )
-            self.preflight_digest = plan["digest"]
-            return
-        self.check = PreflightCheck.STRUCTURE
-        for repository in request.repositories:
-            self.scope = repository.repository
-            preflight_provisioning_operations(
-                self.state,
-                self.admin,
-                repository.provisioning(request.target_instance_key),
-                references=self.references,
-            )
+            self.check = PreflightCheck.STRUCTURE
+            for repository in request.repositories:
+                self.scope = repository.repository
+                remote = self.admin.find_repository(repository.repository)
+                target_id = repository.return_repository_id or repository.target_repository_id
+                if remote is None or str(remote.get("id")) != target_id:
+                    raise OperationBlocked("return repository identity does not match target")
+        else:
+            self.check = PreflightCheck.STRUCTURE
+            for repository in request.repositories:
+                self.scope = repository.repository
+                preflight_provisioning_operations(
+                    self.state,
+                    self.admin,
+                    repository.provisioning(request.target_instance_key),
+                    references=self.references,
+                )
         self.scope = None
         metadata = self._metadata(plan)
         portable_content = self._portable_content(plan)
@@ -251,7 +316,11 @@ class GiteaPlanAdapter:
                 )
                 self.resources.enter_context(client)
             self.metadata_apps[operation.operation_id] = MetadataApplication(
-                self.state, client, package_root, max_bytes=maximum
+                self.state,
+                client,
+                package_root,
+                max_bytes=maximum,
+                persist_target_drift=request.mode == "return",
             )
         self.check = PreflightCheck.METADATA
         planned_repositories = {
@@ -271,14 +340,45 @@ class GiteaPlanAdapter:
             for operation in portable_content
             if operation.operation_type == "create_label"
         }
+        label_moves = label_name_dependencies(portable_content)
+        planned_release_tags = {
+            (
+                operation.target_repository_scope,
+                operation.intent["ref"],
+                operation.intent["new_oid"],
+            )
+            for operation in (
+                self.state.get_operation(step["operation_id"]) for step in plan["operations"]
+            )
+            if operation.operation_type == "push_git_ref"
+        }
         for operation in portable_content:
             self.scope = operation.target_repository_scope
             self.check = PreflightCheck.METADATA
+            mover = label_moves.get(operation.operation_id)
+            if mover is not None and mover.operation_id not in plan["document"]["dependencies"].get(
+                operation.operation_id, []
+            ):
+                raise OperationBlocked("label name reuse requires a newly reviewed plan")
+            moving_label_id = (
+                self.state.get_object_mapping(
+                    mover.origin_id, mover.target_instance_key
+                ).target_global_id
+                if mover is not None
+                else None
+            )
             self.metadata_apps[operation.operation_id].preflight(
                 operation.operation_id,
                 planned_repository=operation.target_repository_scope in planned_repositories,
                 planned_parent_scopes=planned_parent_scopes,
                 planned_label_scopes=planned_label_scopes,
+                vacating_label_id=moving_label_id,
+                planned_release_tag=(
+                    operation.target_repository_scope,
+                    f"refs/tags/{operation.intent.get('values', {}).get('tag_name')}",
+                    operation.intent.get("tag_oid"),
+                )
+                in planned_release_tags,
             )
         planned_labels = {
             (operation.target_repository_scope, operation.intent["values"]["name"])
@@ -297,8 +397,10 @@ class GiteaPlanAdapter:
                 frozenset(planned_labels),
                 managed_issue_labels,
             )
-        if self.native_payloads is not None or any(
-            repository.bundle for repository in request.repositories
+        if (
+            self.native_payloads is not None
+            or self.forward_empty_repositories
+            or any(repository.bundle for repository in request.repositories)
         ):
             self.check = PreflightCheck.BUNDLE
             self._preflight_bundles(
@@ -355,6 +457,13 @@ class GiteaPlanAdapter:
         planned = next(
             (item for item in self.request.repositories if item.repository == repository), None
         )
+        if self.request.mode == "return" and (
+            planned is None
+            or remote is None
+            or str(remote.get("id"))
+            != (planned.return_repository_id or planned.target_repository_id)
+        ):
+            raise OperationBlocked("metadata author cannot see the mapped return repository")
         if remote is None:
             if planned is None or not any(
                 member.binding_id == binding_id for team in planned.teams for member in team.members
@@ -382,23 +491,6 @@ class GiteaPlanAdapter:
                 unplanned = [label for label in labels if (repository, label) not in planned_labels]
                 client.label_ids(repository, unplanned)
         else:
-            parent_origin = str(operation.intent["parent_origin_id"])
-            try:
-                parent = self.state.get_object_mapping(parent_origin, operation.target_instance_key)
-            except KeyError:
-                if parent_origin not in planned_parents:
-                    raise OperationBlocked("comment parent is not mapped or selected") from None
-            else:
-                if (
-                    parent.target_repository_scope != repository
-                    or parent.target_issue_index is None
-                ):
-                    raise OperationBlocked("comment parent mapping points at another repository")
-                value = client.get_issue(repository, parent.target_issue_index)
-                if str(value.get("id")) != parent.target_global_id:
-                    raise OperationBlocked(
-                        "mapped parent issue no longer has the confirmed identity"
-                    )
             preflight_comment_operation(
                 self.state,
                 self.comments[binding_id],
@@ -458,26 +550,8 @@ class GiteaPlanAdapter:
                 bundle = BundleIntent(**repository.bundle.model_dump())
                 imported = self.bundles.preflight(bundle)
                 if self.request.mode == "return":
-                    remote = self.admin.find_repository(repository.repository)
-                    repository_id = next(
-                        (
-                            operation.intent["repository_id"]
-                            for operation in (
-                                self.state.get_operation(step["operation_id"])
-                                for step in plan["operations"]
-                            )
-                            if operation.operation_type == "push_git_ref"
-                            and operation.target_repository_scope == repository.repository
-                        ),
-                        None,
-                    )
-                    if (
-                        remote is None
-                        or repository_id is None
-                        or str(remote.get("id")) != str(repository_id)
-                    ):
-                        raise OperationBlocked("return repository identity does not match target")
                     refs = self.bundles._local_refs(imported.destination)
+                    confirmed_refs: dict[str, str] | None = None
                     for step in plan["operations"]:
                         operation = self.state.get_operation(step["operation_id"])
                         if (
@@ -489,6 +563,19 @@ class GiteaPlanAdapter:
                         # plan must not compare its pre-write baseline to the post-write ref
                         # and misclassify the intended result as fresh target drift.
                         if operation.status == "confirmed":
+                            if self.request.metadata or self.request.content:
+                                if confirmed_refs is None:
+                                    confirmed_refs = self.bundles.read_repository_refs(
+                                        repository.repository,
+                                        expected_repository_id=str(
+                                            operation.intent["repository_id"]
+                                        ),
+                                    )
+                                if (
+                                    confirmed_refs.get(operation.intent["ref"])
+                                    != operation.intent["new_oid"]
+                                ):
+                                    raise OperationBlocked("confirmed return ref has since changed")
                             continue
                         if refs.get(operation.intent["ref"]) != operation.intent["new_oid"]:
                             raise OperationBlocked(
@@ -500,17 +587,26 @@ class GiteaPlanAdapter:
                             repository.repository, ref.removeprefix("refs/heads/")
                         ):
                             protected_refs.add(ref)
-                        self.bundles.preflight_return_ref(
-                            repository.repository,
-                            bundle_member=operation.intent["bundle"]["member"],
-                            bundle_sha256=operation.intent["bundle"]["sha256"],
-                            bundle_size=operation.intent["bundle"]["size"],
-                            expected_repository_id=str(operation.intent["repository_id"]),
-                            ref=ref,
-                            expected_old_oid=operation.intent["old_oid"],
-                            desired_oid=str(operation.intent["new_oid"]),
-                            protected_refs=protected_refs,
-                        )
+                        try:
+                            self.bundles.preflight_return_ref(
+                                repository.repository,
+                                bundle_member=operation.intent["bundle"]["member"],
+                                bundle_sha256=operation.intent["bundle"]["sha256"],
+                                bundle_size=operation.intent["bundle"]["size"],
+                                expected_repository_id=str(operation.intent["repository_id"]),
+                                ref=ref,
+                                expected_old_oid=operation.intent["old_oid"],
+                                desired_oid=str(operation.intent["new_oid"]),
+                                protected_refs=protected_refs,
+                            )
+                        except GitReturnRefDrift as exc:
+                            self.state.mark_operation_conflict(
+                                operation.operation_id,
+                                conflict_type="git_target_drift",
+                                reason=str(exc),
+                                evidence=exc.evidence,
+                            )
+                            raise
                     continue
                 if self.content_inventory is not None and self.bundles._local_refs(
                     imported.destination
@@ -549,8 +645,6 @@ class GiteaPlanAdapter:
         if self.preflight_digest != plan["digest"] or self.request is None or self.admin is None:
             raise OperationBlocked("complete preflight is required before execution")
         if self.request.mode == "return":
-            if self.bundles is None:
-                raise OperationBlocked("return execution requires bundle preflight")
             for step in plan["operations"]:
                 operation = self.state.get_operation(step["operation_id"])
                 if operation.operation_type != "push_git_ref":
@@ -583,38 +677,40 @@ class GiteaPlanAdapter:
                 result = executor.execute(operation.operation_id, remote_write)
                 if result.status != "confirmed":
                     raise OperationBlocked("Git return operation needs local resolution")
-            return
-        for repository in self.request.repositories:
-            provision_selected_repository(
-                self.state,
-                executor,
-                self.admin,
-                replace(repository.provisioning(self.request.target_instance_key), bundle=None)
-                if self.native is not None
-                else repository.provisioning(self.request.target_instance_key),
-                bundle_pusher=self.bundles,
-                references=self.references,
-            )
-            if self.native is None:
-                self._record_git_import_observation(repository)
-        if self.native is not None:
-            for step in plan["operations"]:
-                if step["operation_type"] in NATIVE_OPERATION_TYPES:
-                    self.native.apply(self.state.get_operation(step["operation_id"]), executor)
-            # Publish ordinary refs only after referenced LFS objects are confirmed.
+        else:
             for repository in self.request.repositories:
                 provision_selected_repository(
                     self.state,
                     executor,
                     self.admin,
-                    repository.provisioning(self.request.target_instance_key),
+                    replace(repository.provisioning(self.request.target_instance_key), bundle=None)
+                    if self.native is not None
+                    else repository.provisioning(self.request.target_instance_key),
                     bundle_pusher=self.bundles,
                     references=self.references,
                 )
-                self._record_git_import_observation(repository)
+                if self.native is None:
+                    self._record_git_import_observation(repository)
+            if self.native is not None:
+                for step in plan["operations"]:
+                    if step["operation_type"] in NATIVE_OPERATION_TYPES:
+                        self.native.apply(self.state.get_operation(step["operation_id"]), executor)
+                # Publish ordinary refs only after referenced LFS objects are confirmed.
+                for repository in self.request.repositories:
+                    provision_selected_repository(
+                        self.state,
+                        executor,
+                        self.admin,
+                        repository.provisioning(self.request.target_instance_key),
+                        bundle_pusher=self.bundles,
+                        references=self.references,
+                    )
+                    self._record_git_import_observation(repository)
         # PlanService stored the dependency order, independent of input ordering.
         metadata_ids = {item.operation_id for item in self._metadata(plan)}
         content_ids = {item.operation_id for item in self._portable_content(plan)}
+        metadata_creates: list[OperationRecord] = []
+        issue_labels: dict[str, str] = {}
         for step in plan["operations"]:
             operation = self.state.get_operation(step["operation_id"])
             if operation.operation_id in content_ids:
@@ -623,6 +719,8 @@ class GiteaPlanAdapter:
                 )
                 if result.status != "confirmed":
                     raise OperationBlocked("portable content operation needs local resolution")
+                if result.operation_type == "assign_issue_labels":
+                    issue_labels[result.origin_id] = result.operation_id
                 continue
             if operation.operation_id not in metadata_ids:
                 continue
@@ -637,11 +735,26 @@ class GiteaPlanAdapter:
                 )
             if result.status != "confirmed":
                 raise OperationBlocked("metadata operation needs local resolution")
+            if result.operation_type in ("create_issue", "create_comment"):
+                metadata_creates.append(result)
+        if self.forward_metadata is not None:
+            manifest_id, digest = self.forward_metadata
+            for created in metadata_creates:
+                record_confirmed_metadata_import(
+                    self.state,
+                    forward_manifest_id=manifest_id,
+                    forward_digest=digest,
+                    operation_id=created.operation_id,
+                    label_assignment_operation_id=issue_labels.get(created.origin_id),
+                )
 
     def _record_git_import_observation(self, repository: Any) -> None:
         """Freeze the exact target refs after a confirmed forward bundle import."""
 
-        if repository.bundle is None:
+        if (
+            repository.bundle is None
+            and repository.repository not in self.forward_empty_repositories
+        ):
             return
         # Direct/manual plans have no portable forward package to reference on
         # a later return. Their operation evidence remains valid, but there is
@@ -654,12 +767,21 @@ class GiteaPlanAdapter:
         mapping = self.state.get_object_mapping(
             repository.repository_origin_id, self.request.target_instance_key
         )
-        self.bundles._verify_repository_id(repository.repository, mapping.target_global_id)
-        refs = self.bundles.check_remote(
-            repository.repository,
-            bundle=BundleIntent(**repository.bundle.model_dump()),
-            expected_empty=False,
-        )
+        if repository.bundle is None:
+            refs = self.bundles.read_repository_refs(
+                repository.repository, expected_repository_id=mapping.target_global_id
+            )
+            # A resume after B gained refs cannot synthesize an earlier empty
+            # observation. Leave existing evidence alone or require a new round.
+            if refs:
+                return
+        else:
+            self.bundles._verify_repository_id(repository.repository, mapping.target_global_id)
+            refs = self.bundles.check_remote(
+                repository.repository,
+                bundle=BundleIntent(**repository.bundle.model_dump()),
+                expected_empty=False,
+            )
         self.state.record_git_import_observation(
             forward_package_id=package_id,
             forward_package_digest=package_digest,

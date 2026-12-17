@@ -12,7 +12,7 @@ import httpx
 import pytest
 from gitferry.operations import ExecutorBusy, OperationExecutor
 from gitferry.plan_runner import PlanRunner
-from gitferry.state_store import TargetConfirmation
+from gitferry.state_store import OriginKey, TargetConfirmation
 from gitferry.transfer_plans import PlanService
 from test_transfer_plans import _plan, _store
 
@@ -20,7 +20,36 @@ from test_transfer_plans import _plan, _store
 def test_crash_after_remote_then_restart_blocks_without_second_write(tmp_path: Path) -> None:
     store, evidence = _store(tmp_path)
     service = PlanService(store)
-    plan = _plan(service, evidence)
+    parent = store.get_operation("op-1")
+    child = store.register_origin(
+        OriginKey("target", "owner/repo", "comment", "2", parent_origin_id=parent.origin_id)
+    )
+    store.prepare_operation(
+        operation_id="dependent-comment",
+        origin_id=child.id,
+        target_instance_key="target",
+        target_repository_scope="owner/repo",
+        operation_type="create_comment",
+        mapping_version=1,
+        baseline_id=None,
+        intent={"body": "Synthetic child"},
+    )
+    independent = store.register_origin(OriginKey("target", "owner/control", "issue", "3", 1))
+    store.prepare_operation(
+        operation_id="independent-issue",
+        origin_id=independent.id,
+        target_instance_key="target",
+        target_repository_scope="owner/control",
+        operation_type="create_issue",
+        mapping_version=1,
+        baseline_id=None,
+        intent={"title": "Synthetic control"},
+    )
+    graph = {
+        "operation_ids": ["op-1", "dependent-comment", "independent-issue"],
+        "dependencies": {"op-1": [], "dependent-comment": ["op-1"], "independent-issue": []},
+    }
+    plan = _plan(service, evidence, **graph)
     service.queue(plan["plan_id"], plan["digest"])
     script = """
 import os, sys, json
@@ -39,6 +68,8 @@ class Adapter:
             remote.write_text(str(count + 1))
             return TargetConfirmation(str(100 + count), 1, "2026-01-01T00:00:00Z")
         executor.execute("op-1", post)
+        executor.execute("dependent-comment", post)
+        executor.execute("independent-issue", post)
 def crash(): os._exit(91)
 runner = PlanRunner(service,lambda _: nullcontext(Adapter()),
     after_remote_hook=crash if sys.argv[4]=="crash" else None)
@@ -56,8 +87,10 @@ print(json.dumps(runner.run(sys.argv[2])))
     )
     assert json.loads(resumed.stdout)["status"] == "blocked"
     assert store.get_operation("op-1").status == "outcome_unknown"
+    assert store.get_operation("dependent-comment").status == "blocked_parent"
+    assert store.get_operation("independent-issue").status == "prepared"
     assert remote.read_text() == "1"
-    repackaged = _plan(service, evidence, round_key="another-round")
+    repackaged = _plan(service, evidence, round_key="another-round", **graph)
     service.queue(repackaged["plan_id"], repackaged["digest"])
     # No target ID is supplied to the recovering application by this harness.
     command[4] = repackaged["plan_id"]

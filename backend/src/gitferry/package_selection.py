@@ -6,12 +6,17 @@ register imported origins, create bindings, prepare operations, or contact a rem
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping
 from typing import Any
 
 from gitferry.application_package import PackageArtifact, load_package_metadata
+from gitferry.asset_return import select_asset_returns
 from gitferry.comment_operations import resolve_author_binding
 from gitferry.git_return import compare_return_refs
+from gitferry.label_assignment_return import select_assignment_returns
+from gitferry.label_return import select_label_returns
+from gitferry.release_return import release_baseline_id, release_origin_id
 from gitferry.state_codec import canonical_json, origin_id
 from gitferry.state_store import OperationBlocked, StateStore
 
@@ -64,8 +69,15 @@ def build_package_selection(
     """Build a bounded :class:`PlanRequest`-shaped selection and prerequisite report."""
 
     document = artifact.document
-    if document.get("schema_version") == 5 and document.get("mode") == "return":
-        return _build_return_selection(state, artifact, package_ref, return_baselines)
+    if document.get("schema_version") in (5, 6) and document.get("mode") == "return":
+        return _build_return_selection(
+            state,
+            artifact,
+            package_ref,
+            return_baselines,
+            author_credential_refs=author_credential_refs,
+            include_metadata=include_metadata,
+        )
     target = str(document["recipient"]["instance_key"])
     missing_bindings: list[str] = []
     missing_credentials: list[str] = []
@@ -151,7 +163,7 @@ def build_package_selection(
     objects = _manifest_objects(artifact, include_metadata)
     metadata: list[dict[str, Any]] = []
     content: list[dict[str, Any]] = []
-    portable_content = artifact.document.get("content", [])
+    portable_content = artifact.document.get("content", []) if include_metadata else []
     assignments = artifact.document.get("label_assignments", []) if include_metadata else []
     manifest_issue_origins = {
         _origin(item["origin"])
@@ -330,12 +342,16 @@ def _build_return_selection(
     artifact: PackageArtifact,
     package_ref: str,
     return_baselines: Mapping[str, Mapping[str, str]] | None = None,
+    *,
+    author_credential_refs: Mapping[str, str] | None = None,
+    include_metadata: bool = True,
 ) -> dict[str, Any]:
     """Build a conservative return request; remote ref reads happen during preflight."""
     document = artifact.document
     target = str(document["recipient"]["instance_key"])
     repositories: list[dict[str, Any]] = []
     conflicts: list[dict[str, str]] = []
+    has_git_changes = False
     for selected in document["repositories"]:
         origin = selected["origin"]
         repository = selected["repository"]
@@ -388,6 +404,7 @@ def _build_return_selection(
             # authoritative merge-base check immediately before the push.
             is_ancestor=lambda _old, _new: True,
         )
+        has_git_changes = has_git_changes or bool(plan.changes)
         conflicts.extend(
             {"ref": item.ref, "code": item.code, "reason": item.reason} for item in plan.conflicts
         )
@@ -408,6 +425,119 @@ def _build_return_selection(
             "return_comparison": comparison,
         }
         repositories.append(repository_item)
+    metadata: list[dict[str, Any]] = []
+    missing_bindings: list[str] = []
+    missing_credentials: list[str] = []
+    waiting_parents: list[str] = []
+    blocked_operations: list[str] = []
+    credential_refs: dict[str, str] = {}
+    content: list[dict[str, Any]] = []
+    if document.get("schema_version") == 6 and include_metadata:
+        (
+            metadata,
+            missing_bindings,
+            missing_credentials,
+            waiting_parents,
+            blocked_operations,
+            meta_conflicts,
+            credential_refs,
+        ) = _return_metadata_selection(
+            state,
+            artifact,
+            author_credential_refs or {},
+            target,
+        )
+        conflicts.extend(meta_conflicts)
+        content, label_conflicts, label_blocks = select_label_returns(state, document, target)
+        content.extend(select_assignment_returns(state, document))
+        conflicts.extend(label_conflicts)
+        blocked_operations.extend(label_blocks)
+        for release in document.get("return_releases", []):
+            author = release["author"]
+            try:
+                binding = resolve_author_binding(state, author, target)
+            except (KeyError, OperationBlocked):
+                missing_bindings.append(_selector(author))
+                continue
+            reference = (author_credential_refs or {}).get(binding.binding_id)
+            if reference is None:
+                missing_credentials.append(binding.binding_id)
+                continue
+            credential_refs[binding.binding_id] = reference
+            identifier = release_origin_id(release["origin"])
+            comparison = release["comparison"]
+            original = comparison["original_baseline"]
+            imported = comparison["confirmed_import"]
+            current = comparison["current"]
+            baseline_id = None
+            if original is not None:
+                baseline_id = release_baseline_id(
+                    document["forward_reference"]["package_id"], identifier
+                )
+                try:
+                    baseline = state.get_baseline(baseline_id)
+                except KeyError:
+                    conflicts.append(
+                        {
+                            "ref": identifier,
+                            "code": "baseline-unavailable",
+                            "reason": "original release baseline requires local admission",
+                        }
+                    )
+                    continue
+                if baseline.baseline != original:
+                    conflicts.append(
+                        {
+                            "ref": identifier,
+                            "code": "baseline-mismatch",
+                            "reason": "original release baseline differs from local evidence",
+                        }
+                    )
+                    continue
+                current = {
+                    key: value if value != imported[key] else original[key]
+                    for key, value in current.items()
+                }
+                if current == original:
+                    continue
+                if any(current[key] != original[key] for key in ("tag_name", "target_commitish")):
+                    conflicts.append(
+                        {
+                            "ref": identifier,
+                            "code": "release-target-changed",
+                            "reason": "an existing release cannot change its tag or target",
+                        }
+                    )
+                    continue
+            content.append(
+                {
+                    "kind": "release",
+                    "origin_id": identifier,
+                    "repository": release["origin"]["repository"],
+                    "baseline_id": baseline_id,
+                    "values": current,
+                    "author": author,
+                }
+            )
+        content.extend(select_asset_returns(document))
+    selected_portable_content = {
+        item["origin_id"]
+        for item in content
+        if item["kind"] in ("release", "attachment", "release_asset")
+    }
+    if selected_portable_content:
+        with state.read_connection() as connection:
+            blocked_operations.extend(
+                str(row["operation_id"])
+                for row in connection.execute(
+                    "SELECT operation_id,origin_id FROM operations WHERE target_instance_key=? "
+                    "AND operation_type IN ('create_release','update_release',"
+                    "'upload_attachment','upload_release_asset') "
+                    "AND status IN ('outcome_unknown','executing','conflict','failed')",
+                    (target,),
+                )
+                if row["origin_id"] in selected_portable_content
+            )
     request = {
         "version": 2,
         "mode": "return",
@@ -416,20 +546,218 @@ def _build_return_selection(
         "package_ref": package_ref,
         "package_digest": artifact.digest_sha256,
         "repositories": repositories,
-        "metadata": [],
-        "content": [],
-        "author_credential_refs": {},
+        "metadata": metadata,
+        "content": content,
+        "author_credential_refs": credential_refs if document.get("schema_version") == 6 else {},
         # Package limitations remain visible in the admission review, but they
         # are not selected content. Only an actual unsupported selection may
         # block plan execution.
         "unsupported_items": [],
     }
-    return {
+    result = {
         "request": request,
-        "missing_bindings": [],
-        "missing_credentials": [],
-        "waiting_parents": [],
-        "blocked_operations": [],
+        "missing_bindings": missing_bindings,
+        "missing_credentials": missing_credentials,
+        "waiting_parents": waiting_parents,
+        "blocked_operations": blocked_operations,
         "return_conflicts": conflicts,
         "remote_preflight_required": True,
     }
+    if document.get("schema_version") == 6:
+        result["no_changes"] = not (
+            has_git_changes
+            or metadata
+            or content
+            or missing_bindings
+            or missing_credentials
+            or waiting_parents
+            or blocked_operations
+            or conflicts
+        )
+    return result
+
+
+def _return_metadata_selection(
+    state: StateStore,
+    artifact: PackageArtifact,
+    author_credential_refs: Mapping[str, str],
+    target: str,
+) -> tuple[
+    list[dict[str, Any]],
+    list[str],
+    list[str],
+    list[str],
+    list[str],
+    list[dict[str, str]],
+    dict[str, str],
+]:
+    """Select only metadata changes grounded in the local A baseline and B import."""
+    from gitferry.comment_operations import resolve_author_binding
+
+    metadata_artifact = load_package_metadata(artifact)
+    manifest = metadata_artifact.document
+    document = artifact.document
+    sender = str(document["sender"]["instance_key"])
+    forward_package_id = str(document["forward_reference"]["package_id"])
+    issue_authors = {
+        _origin(entry["origin"]): entry["author"]
+        for entry in document["metadata"].get("issue_authors", [])
+    }
+    objects = list(manifest["objects"])
+    selected_ids = {_origin(item["origin"]) for item in objects}
+    managed_labels = {
+        _origin(row["issue_origin"]) for row in document.get("return_label_assignments", [])
+    }
+    planned_issue_ids: set[str] = set()
+    rows: list[dict[str, Any]] = []
+    conflicts: list[dict[str, str]] = []
+    missing_bindings: list[str] = []
+    missing_credentials: list[str] = []
+    waiting_parents: list[str] = []
+    blocked_operations: list[str] = []
+    credential_refs: dict[str, str] = {}
+
+    def conflict(identifier: str, reason: str) -> None:
+        conflicts.append({"ref": identifier, "code": "metadata-conflict", "reason": reason})
+
+    for item in sorted(
+        objects, key=lambda value: value["origin"]["object_type"] == "issue_comment"
+    ):
+        origin = item["origin"]
+        identifier = _origin(origin)
+        kind = "comment" if origin["object_type"] == "issue_comment" else "issue"
+        comparison = item["comparison"]
+        current = comparison["current"]
+        original = comparison["original_baseline"]
+        imported = comparison["confirmed_import"]
+
+        # Any object captured in the forward transfer has an immutable baseline
+        # and must update its existing local replica, regardless of original realm.
+        # A missing binding is not permission to recreate an object by matching text.
+        baseline_id: str | None = None
+        desired: dict[str, Any]
+        if original is not None:
+            try:
+                mapping = state.get_object_mapping(identifier, target)
+            except KeyError:
+                conflict(identifier, "forward metadata has no verified local replica")
+                continue
+            if mapping.target_repository_scope != origin["repository"]:
+                conflict(identifier, "forward metadata replica is bound to another repository")
+                continue
+            baseline_id = (
+                "capture-" + hashlib.sha256((forward_package_id + identifier).encode()).hexdigest()
+            )
+            try:
+                baseline = state.get_baseline(baseline_id)
+            except KeyError:
+                conflict(identifier, "immutable A metadata baseline is unavailable")
+                continue
+            if original is None or baseline.baseline != original:
+                conflict(identifier, "return metadata differs from immutable A baseline")
+                continue
+            if imported is None:
+                conflict(identifier, "return metadata has no confirmed B import state")
+                continue
+            changed = {key for key, value in current.items() if imported.get(key) != value}
+            if identifier in managed_labels:
+                changed.discard("labels")
+            if not changed:
+                continue
+            if kind == "issue" and "labels" in changed:
+                conflict(identifier, "issue label changes require explicit label assignments")
+                continue
+            desired = dict(original)
+            desired.update({key: current[key] for key in changed})
+        else:
+            if origin["instance_key"] != sender or imported is not None:
+                conflict(identifier, "new metadata origin is not a valid B-born object")
+                continue
+            if origin["instance_key"] == target:
+                conflict(identifier, "A-origin metadata has no immutable forward baseline")
+                continue
+            if kind == "issue" and current.get("labels"):
+                if identifier not in managed_labels:
+                    conflict(identifier, "B-born issue labels require explicit label assignments")
+                    continue
+                current = {**current, "labels": []}
+            try:
+                mapping = state.get_object_mapping(identifier, target)
+            except KeyError:
+                desired = dict(current)
+            else:
+                if mapping.target_repository_scope != origin["repository"]:
+                    conflict(identifier, "B-origin metadata replica is bound to another repository")
+                    continue
+                # The exact create intent is replay-safe in the operations layer.
+                # Do not invent a baseline merely because a prior copy exists.
+                desired = dict(current)
+
+        if kind == "comment":
+            parent = origin["parent_issue_origin"]
+            parent_id = _origin({**parent, "object_type": "issue"})
+            if parent_id not in planned_issue_ids:
+                try:
+                    parent_mapping = state.get_object_mapping(parent_id, target)
+                except KeyError:
+                    if parent_id not in waiting_parents:
+                        waiting_parents.append(parent_id)
+                    continue
+                if (
+                    parent_mapping.target_repository_scope != origin["repository"]
+                    or parent_mapping.target_issue_index is None
+                ):
+                    if parent_id not in waiting_parents:
+                        waiting_parents.append(parent_id)
+                    continue
+
+        author = item.get("author") if kind == "comment" else issue_authors.get(identifier)
+        if not isinstance(author, Mapping):
+            conflict(identifier, "metadata change has no explicit qualified author")
+            continue
+        selector = canonical_json(
+            {key: author[key] for key in ("realm_key", "login", "external_id", "ou_path")}
+        )
+        try:
+            binding = resolve_author_binding(state, author, target)
+        except (KeyError, IndexError, OperationBlocked):
+            if selector not in missing_bindings:
+                missing_bindings.append(selector)
+            continue
+        credential_ref = author_credential_refs.get(binding.binding_id)
+        if credential_ref is None:
+            if binding.binding_id not in missing_credentials:
+                missing_credentials.append(binding.binding_id)
+            continue
+        credential_refs[binding.binding_id] = credential_ref
+
+        rows.append(
+            {
+                "origin_id": identifier,
+                "repository": origin["repository"],
+                "author": dict(author),
+                "values": desired,
+                "baseline_id": baseline_id,
+            }
+        )
+        if kind == "issue":
+            planned_issue_ids.add(identifier)
+
+    with state.read_connection() as connection:
+        for row in connection.execute(
+            "SELECT operation_id,origin_id,status FROM operations WHERE target_instance_key=?",
+            (target,),
+        ):
+            if row["origin_id"] in selected_ids and row["status"] in _BLOCKED_STATUSES:
+                blocked_operations.append(str(row["operation_id"]))
+    # Keep one local credential mapping in the request only for bindings actually selected.
+    # The return-plan consumer resolves these bindings; the actual secret remains local.
+    return (
+        rows,
+        missing_bindings,
+        missing_credentials,
+        waiting_parents,
+        blocked_operations,
+        conflicts,
+        credential_refs,
+    )

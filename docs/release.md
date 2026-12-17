@@ -130,3 +130,11 @@ Starlette alongside FastAPI so its security-compatible resolution is reviewable;
 updates pip before installing GitFerry. Record the inventory, advisory database result and scan
 scope with the candidate. A Python dependency audit is not an OS-package or full-image security
 scan. A replacement image requires its own functional and upgrade evidence.
+
+## 0.5 roundtrip candidate
+
+The application candidate uses Python `0.5.0rc1` and frontend SemVer `0.5.0-rc.1`.
+The application version is independent of the inner manifest v1/v2, the v6 Git and metadata
+return package and SQLite schema 21. Run the file-only desktop roundtrip, recovery and package
+rejection tests against the retained OCI image. Record the integrated source commit, platform,
+image and offline archive digests, package inventory and checks in Issue #26.

@@ -260,13 +260,15 @@ def build_source_documents(
                 }
             )
         package["repositories"].append(selected)
-        label_origins_by_name: dict[str, dict[str, Any]] = {}
+        label_origins_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+        label_names: set[str] = set()
         if include_labels:
             for label in repository["labels"]:
                 label_origin = _origin(state, source, scope, "label", label)
-                if label["name"] in label_origins_by_name:
-                    raise MappingConflict("source label names are ambiguous within a repository")
-                label_origins_by_name[label["name"]] = label_origin
+                if label["name"] in label_names or label["global_id"] in label_origins_by_id:
+                    raise MappingConflict("source label inventory has an ambiguous name or ID")
+                label_names.add(label["name"])
+                label_origins_by_id[label["global_id"]] = (label["name"], label_origin)
                 package["content"].append(
                     {
                         "kind": "label",
@@ -310,11 +312,19 @@ def build_source_documents(
             metadata["objects"].append(_item(issue_origin, source, scope, issue, values, export_id))
             if include_labels and issue["labels"]:
                 try:
-                    assigned = [label_origins_by_name[name] for name in issue["labels"]]
+                    memberships = [
+                        (name, label_origins_by_id[native_id])
+                        for native_id, name in issue["label_native_membership"]
+                    ]
                 except KeyError:
                     raise MappingConflict(
                         "issue label assignment references an uncaptured label definition"
                     ) from None
+                if any(name != definition[0] for name, definition in memberships):
+                    raise MappingConflict(
+                        "issue label name differs from the native label inventory"
+                    )
+                assigned = [definition[1] for _, definition in memberships]
                 package["label_assignments"].append(
                     {
                         "repository": scope,

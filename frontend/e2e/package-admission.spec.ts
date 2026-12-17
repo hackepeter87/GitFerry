@@ -67,6 +67,23 @@ test("shows return baseline conflicts and blocks draft preparation", async ({ pa
   await expect(page.getByRole("button", { name: "Prepare draft for Transfer plans" })).toBeDisabled();
 });
 
+test("an empty return selection explains why no draft can be prepared", async ({ page }) => {
+  await page.route("**/api/v1/packages/pkg.synthetic/prerequisites", (route) => route.fulfill({ json: prerequisites }));
+  await page.route("**/api/v1/packages/pkg.synthetic/review", (route) => route.fulfill({ json: { digest_sha256: prerequisites.digest_sha256 } }));
+  await page.route("**/api/v1/packages/pkg.synthetic/admit", (route) => route.fulfill({ json: { status: "admitted-facts-only" } }));
+  await page.route("**/api/v1/packages/pkg.synthetic/plan-review", (route) => route.fulfill({ json: {
+    review_digest: "empty-return-review",
+    selection: { request: {}, missing_bindings: [], missing_credentials: [], waiting_parents: [], blocked_operations: [], no_changes: true },
+  } }));
+  await open(page);
+  await page.getByLabel("Locally approved target").selectOption("target.synthetic");
+  await page.getByRole("button", { name: "Load prerequisites" }).click();
+  await page.getByRole("button", { name: "Admit package locally" }).click();
+  await page.getByRole("button", { name: "Review plan selection" }).click();
+  await expect(page.getByText("There are no changes to apply in this selection.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Prepare draft for Transfer plans" })).toBeDisabled();
+});
+
 test("changed plan options invalidate the reviewed selection until explicitly reviewed again", async ({ page }) => {
   await page.route("**/api/v1/packages/pkg.synthetic/prerequisites", (route) => route.fulfill({ json: prerequisites }));
   await page.route("**/api/v1/packages/pkg.synthetic/review", (route) => route.fulfill({ json: { digest_sha256: prerequisites.digest_sha256 } }));

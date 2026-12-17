@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 from gitferry.comment_operations import execute_comment_operation, prepare_comment_operation
 from gitferry.gitea_comments import GiteaCommentClient, verify_comment_facts
+from gitferry.metadata_return import build_metadata_return
 from gitferry.operations import (
     OperationBlocked,
     OperationExecutor,
@@ -23,7 +24,6 @@ from gitferry.transport import load_transport, write_transport
 from gitferry.transport_state import (
     admit_transport,
     confirm_import_observation,
-    get_import_observation,
     record_export,
 )
 
@@ -490,6 +490,9 @@ def run_unknown(state: StateStore, index: int, *, hard_exit: bool) -> dict[str, 
     class RecordedResponse:
         authenticated_login = comments.authenticated_login
 
+        def verify_parent_issue(self, *args: Any) -> None:
+            comments.verify_parent_issue(*args)
+
         def verified_comment(self, *args: Any) -> dict[str, Any]:
             return comments.verified_comment(*args)
 
@@ -616,6 +619,9 @@ def modify_return(state: StateStore, manifest_id: str = "comments-v2-return-1") 
     changed_body = "Changed on B — Unicode retained 🚢\n\n*updated Markdown*"
     with client("comment-author") as comments:
         comments.update_comment(REPOSITORY, main_mapping.target_global_id, changed_body)
+        changed = comments.verified_comment(
+            REPOSITORY, int(issue_mapping.target_issue_index), main_mapping.target_global_id
+        )
     new_same_parent = request(
         "POST",
         f"/repos/{REPOSITORY}/issues/{issue_mapping.target_issue_index}/comments",
@@ -665,15 +671,15 @@ def modify_return(state: StateStore, manifest_id: str = "comments-v2-return-1") 
         ),
         {
             **existing_forward,
-            "replicas": [*existing_forward["replicas"], comment_replica(INSTANCE_B, main_mapping)],
+            "replicas": [
+                {
+                    **comment_replica(INSTANCE_B, main_mapping),
+                    "native_created_at": changed["created_at"],
+                }
+            ],
             "comparison": {
                 **existing_forward["comparison"],
-                "confirmed_import": get_import_observation(
-                    state,
-                    forward_manifest_id=forward.document["manifest_id"],
-                    origin_identifier=main_origin_id,
-                ),
-                "current": {"body": changed_body},
+                "current": {"body": changed["body"]},
             },
         },
         comment_item(
@@ -694,11 +700,8 @@ def modify_return(state: StateStore, manifest_id: str = "comments-v2-return-1") 
         ),
     ]
     document = header(manifest_id, INSTANCE_B, INSTANCE_A, "return")
-    document["forward_reference"] = {
-        "manifest_id": forward.document["manifest_id"],
-        "digest_sha256": forward.digest_sha256,
-    }
     document["objects"] = objects
+    document = build_metadata_return(state, forward, document)
     output = (
         RETURN_OUT
         if manifest_id == "comments-v2-return-1"

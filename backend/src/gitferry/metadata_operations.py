@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import tempfile
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, cast
+
+import httpx
 
 from gitferry.application_package import _digest, _file
 from gitferry.comment_operations import resolve_author_binding
@@ -18,9 +20,16 @@ from gitferry.gitea_metadata import (
     verify_label,
     verify_release,
 )
-from gitferry.operations import OperationExecutor
+from gitferry.operations import OperationExecutor, RemoteWriteConflict
+from gitferry.plan_diagnostics import bounded_observation
 from gitferry.state_codec import canonical_json
-from gitferry.state_store import OperationBlocked, OperationRecord, StateStore, TargetConfirmation
+from gitferry.state_store import (
+    ObjectMappingRecord,
+    OperationBlocked,
+    OperationRecord,
+    StateStore,
+    TargetConfirmation,
+)
 
 METADATA_OPERATION_TYPES = frozenset(
     {
@@ -33,6 +42,14 @@ METADATA_OPERATION_TYPES = frozenset(
         "upload_release_asset",
     }
 )
+
+
+class MetadataTargetDrift(OperationBlocked):
+    """Live evidence contradicts the selected metadata write."""
+
+    def __init__(self, reason: str, *, observation: dict[str, Any] | None = None) -> None:
+        super().__init__(reason)
+        self.observation = bounded_observation(observation) if observation is not None else None
 
 
 def label_values(value: Mapping[str, Any]) -> dict[str, str]:
@@ -100,24 +117,23 @@ def verify_release_target(
     expected: Mapping[str, Any],
     *,
     allow_missing_tag: bool = False,
-) -> None:
-    desired = client.resolve_git_target(repository, str(expected["target_commitish"]))
+    tag_oid: str | None = None,
+) -> str:
+    desired = tag_oid or client.resolve_git_target(repository, str(expected["target_commitish"]))
     actual = client.tag_target(repository, str(expected["tag_name"]))
-    if actual is None and allow_missing_tag:
-        return
-    if actual != desired:
+    if not (actual is None and allow_missing_tag) and actual != desired:
         raise MetadataTargetConflict("release Git tag points at another target")
+    return desired
 
 
-def resolve_unknown_metadata_operation(
+def verify_unknown_metadata_operation(
     state: StateStore,
     client: GiteaMetadataClient,
     operation_id: str,
     *,
     target_global_id: str,
-    evidence: str,
-) -> OperationRecord:
-    """Confirm an uncertain metadata write only after live target verification."""
+) -> TargetConfirmation:
+    """Read an operator-selected target without changing the journal."""
 
     operation = state.get_operation(operation_id)
     if operation.operation_type not in METADATA_OPERATION_TYPES:
@@ -137,6 +153,8 @@ def resolve_unknown_metadata_operation(
     scope = operation.target_repository_scope
     intent = operation.intent
     target_issue_index: int | None = None
+    observed_state: dict[str, Any] | None = None
+    native_created_at = None
     if kind in ("create_label", "update_label"):
         matches = [
             value for value in client.list_labels(scope) if str(value.get("id")) == target_global_id
@@ -144,6 +162,7 @@ def resolve_unknown_metadata_operation(
         if len(matches) != 1:
             raise OperationBlocked("selected target label is missing or ambiguous")
         verify_label(matches[0], intent["values"])
+        observed_state = dict(intent["values"])
     elif kind in ("create_release", "update_release"):
         binding = state.get_identity_binding(intent["author_binding_id"])
         if (
@@ -152,13 +171,25 @@ def resolve_unknown_metadata_operation(
         ):
             raise OperationBlocked("release reconciliation client differs from the author")
         value = client.get_release(scope, target_global_id)
-        verify_release(
+        observed_id = verify_release(
             value,
             intent["values"],
             author_login=binding.target_login,
             author_id=binding.target_account_id,
         )
-        verify_release_target(client, scope, intent["values"])
+        timestamp = value.get("created_at")
+        if observed_id != target_global_id or (
+            mapped is not None
+            and mapped.target_native_created_at is not None
+            and timestamp != mapped.target_native_created_at
+        ):
+            raise OperationBlocked("release ID or creation time differs from the verified target")
+        verified_tag = verify_release_target(
+            client, scope, intent["values"], tag_oid=intent.get("tag_oid")
+        )
+        observed_state = dict(intent["values"], tag_oid=verified_tag)
+        if isinstance(timestamp, str):
+            native_created_at = timestamp
     elif kind == "assign_issue_labels":
         issue = state.get_object_mapping(operation.origin_id, operation.target_instance_key)
         if (
@@ -167,6 +198,7 @@ def resolve_unknown_metadata_operation(
             or issue.target_global_id != target_global_id
         ):
             raise OperationBlocked("selected issue label target differs from the mapped issue")
+        _require_assignment_issue(client, scope, issue.target_issue_index, target_global_id)
         expected_ids = sorted(
             int(state.get_object_mapping(origin, operation.target_instance_key).target_global_id)
             for origin in intent["label_origin_ids"]
@@ -179,21 +211,10 @@ def resolve_unknown_metadata_operation(
         if actual_ids != expected_ids:
             raise OperationBlocked("target issue labels differ from the uncertain write")
         target_issue_index = issue.target_issue_index
+        observed_state = _label_assignment_observation(actual_ids, actual)
     else:
         parent = state.get_object_mapping(intent["parent_origin_id"], operation.target_instance_key)
-        if parent.target_repository_scope != scope:
-            raise OperationBlocked("asset parent mapping belongs to another repository")
-        parent_type = state.get_origin(intent["parent_origin_id"]).key.object_type
-        if parent_type not in ("issue", "comment", "release"):
-            raise OperationBlocked("asset parent mapping has an unsupported type")
-        parent_kind: ParentKind = (
-            "release" if kind == "upload_release_asset" else cast(ParentKind, parent_type)
-        )
-        parent_id = parent.target_global_id
-        if parent_kind == "issue":
-            if parent.target_issue_index is None:
-                raise OperationBlocked("mapped issue has no repository index")
-            parent_id = str(parent.target_issue_index)
+        parent_kind, parent_id = _asset_parent_location(state, client, operation, parent)
         matches = [
             value
             for value in client.list_assets(scope, parent_kind, parent_id)
@@ -202,21 +223,98 @@ def resolve_unknown_metadata_operation(
         if len(matches) != 1:
             raise OperationBlocked("selected target asset is missing from the expected parent")
         verify_asset(matches[0], name=intent["name"], size=intent["size"])
-        with tempfile.TemporaryDirectory() as temporary:
-            observed = Path(temporary) / "asset"
-            size, digest, _media_type = client.download_asset(
-                matches[0], observed, max_bytes=intent["size"]
-            )
+        size, digest, _media_type = client.download_asset(
+            matches[0], None, max_bytes=intent["size"]
+        )
         if (size, digest) != (intent["size"], intent["sha256"]):
             raise OperationBlocked("selected target asset bytes differ from the uncertain write")
+        observed_state = {"name": intent["name"], "size": size, "sha256": digest}
+        timestamp = matches[0].get("created_at")
+        if isinstance(timestamp, str):
+            native_created_at = timestamp
 
+    return TargetConfirmation(
+        target_global_id, target_issue_index, native_created_at, observed_state
+    )
+
+
+def resolve_unknown_metadata_operation(
+    state: StateStore,
+    client: GiteaMetadataClient,
+    operation_id: str,
+    *,
+    target_global_id: str,
+    evidence: str,
+    validate_target: Callable[[sqlite3.Connection], None] | None = None,
+) -> OperationRecord:
+    operation = state.get_operation(operation_id)
+    proof = verify_unknown_metadata_operation(
+        state, client, operation_id, target_global_id=target_global_id
+    )
     return state.resolve_unknown_operation(
         operation_id,
-        target_global_id=target_global_id,
-        target_issue_index=target_issue_index,
-        observed_intent=intent,
+        target_global_id=proof.target_global_id,
+        target_issue_index=proof.target_issue_index,
+        observed_intent=operation.intent,
         evidence=evidence,
+        observed_state=proof.observed_state,
+        target_native_created_at=proof.target_native_created_at,
+        validate_plan=validate_target,
     )
+
+
+def _require_assignment_issue(
+    client: GiteaMetadataClient, scope: str, index: int, native_id: str
+) -> None:
+    issue = client.get_issue(scope, index)
+    if str(issue.get("id")) != native_id or issue.get("number") != index:
+        raise MetadataTargetDrift("live issue identity differs from the assignment target")
+
+
+def _asset_parent_location(
+    state: StateStore,
+    client: GiteaMetadataClient,
+    operation: OperationRecord,
+    parent: ObjectMappingRecord,
+) -> tuple[ParentKind, str]:
+    scope = operation.target_repository_scope
+    if parent.target_repository_scope != scope:
+        raise MetadataTargetDrift("asset parent belongs to another repository")
+    key = state.get_origin(parent.origin_id).key
+    if key.object_type == "release":
+        release = client.get_release(scope, parent.target_global_id)
+        if str(release.get("id")) != parent.target_global_id:
+            raise MetadataTargetDrift("live release identity differs from the asset parent")
+        return "release", parent.target_global_id
+    if key.object_type == "issue":
+        if parent.target_issue_index is None:
+            raise OperationBlocked("mapped issue has no repository index")
+        _require_assignment_issue(client, scope, parent.target_issue_index, parent.target_global_id)
+        return "issue", str(parent.target_issue_index)
+    if key.object_type == "comment" and key.parent_origin_id is not None:
+        issue = state.get_object_mapping(key.parent_origin_id, operation.target_instance_key)
+        if issue.target_repository_scope != scope or issue.target_issue_index is None:
+            raise MetadataTargetDrift("comment's issue mapping differs from the asset repository")
+        _require_assignment_issue(client, scope, issue.target_issue_index, issue.target_global_id)
+        comments = client.list_issue_comments(scope, issue.target_issue_index)
+        if not any(str(comment.get("id")) == parent.target_global_id for comment in comments):
+            raise MetadataTargetDrift("live issue does not contain the mapped asset parent comment")
+        return "comment", parent.target_global_id
+    raise OperationBlocked("asset parent mapping has an unsupported type")
+
+
+def _label_assignment_observation(
+    label_ids: list[int], labels: list[dict[str, Any]]
+) -> dict[str, Any]:
+    observed: dict[str, Any] = {"label_ids": sorted(label_ids)}
+    names = [entry.get("name") for entry in labels]
+    if (
+        len(names) <= 100
+        and all(isinstance(name, str) and 0 < len(name) <= 255 for name in names)
+        and len(set(names)) == len(names)
+    ):
+        observed["labels"] = sorted(cast(str, name) for name in names)
+    return observed
 
 
 def _operation_id(
@@ -246,9 +344,16 @@ def prepare_metadata_operation(
     values: Mapping[str, Any],
     baseline_id: str | None = None,
     author: Mapping[str, Any] | None = None,
+    tag_oid: str | None = None,
 ) -> OperationRecord:
     if operation_type not in METADATA_OPERATION_TYPES:
         raise ValueError("unsupported metadata operation")
+    if tag_oid is not None and (
+        operation_type not in ("create_release", "update_release")
+        or len(tag_oid) not in (40, 64)
+        or any(character not in "0123456789abcdef" for character in tag_oid)
+    ):
+        raise ValueError("invalid pinned release tag object")
     origin = state.get_origin(origin_id)
     allowed = {
         "create_label": "label",
@@ -268,6 +373,8 @@ def prepare_metadata_operation(
         ruleset = "gitea-label-fields"
     elif operation_type in ("create_release", "update_release"):
         intent = {"values": release_values(values)}
+        if tag_oid is not None:
+            intent["tag_oid"] = tag_oid
         ruleset = "gitea-release-fields"
         if author is None:
             raise OperationBlocked("release operation requires an explicit author binding")
@@ -366,6 +473,31 @@ def prepare_metadata_operation(
     )
 
 
+def label_name_dependencies(operations: list[OperationRecord]) -> dict[str, OperationRecord]:
+    """Resolve name reuse to the exact label update that must run first."""
+    movers: dict[tuple[str, str], OperationRecord] = {}
+    desired: dict[tuple[str, str], OperationRecord] = {}
+    for operation in operations:
+        if operation.operation_type not in ("create_label", "update_label"):
+            continue
+        scope = operation.target_repository_scope
+        name = operation.intent["values"]["name"]
+        if (scope, name) in desired:
+            raise OperationBlocked("selected label operations want the same repository name")
+        desired[scope, name] = operation
+        if operation.operation_type == "update_label":
+            old_name = operation.intent["expected"]["name"]
+            if old_name != name:
+                if (scope, old_name) in movers:
+                    raise OperationBlocked(
+                        "selected label operations have ambiguous baseline names"
+                    )
+                movers[scope, old_name] = operation
+    return {
+        operation.operation_id: movers[key] for key, operation in desired.items() if key in movers
+    }
+
+
 class MetadataApplication:
     def __init__(
         self,
@@ -374,7 +506,9 @@ class MetadataApplication:
         package_root: Path,
         *,
         max_bytes: int,
+        persist_target_drift: bool = False,
     ) -> None:
+        self.persist_target_drift = persist_target_drift
         self.state = state
         self.client = client
         self.package_root = package_root
@@ -396,6 +530,34 @@ class MetadataApplication:
             result[name] = item
         return result
 
+    def _assignment_label_ids(
+        self,
+        operation: OperationRecord,
+        planned: Mapping[str, str],
+        *,
+        planned_repository: bool = False,
+    ) -> list[int]:
+        scope = operation.target_repository_scope
+        mapped_ids = []
+        for origin in operation.intent["label_origin_ids"]:
+            try:
+                mapping = self._mapping(origin, operation.target_instance_key)
+            except OperationBlocked:
+                if operation.status != "confirmed" and planned.get(origin) == scope:
+                    continue
+                raise OperationBlocked(
+                    "planned issue labels have no target mapping or create"
+                ) from None
+            if mapping.target_repository_scope != scope:
+                raise OperationBlocked("mapped label belongs to another repository")
+            mapped_ids.append(int(mapping.target_global_id))
+        if mapped_ids and (
+            planned_repository
+            or not set(mapped_ids) <= {int(item["id"]) for item in self.client.list_labels(scope)}
+        ):
+            raise MetadataTargetDrift("mapped desired label is missing from the live repository")
+        return mapped_ids
+
     def preflight(
         self,
         operation_id: str,
@@ -403,21 +565,70 @@ class MetadataApplication:
         planned_repository: bool = False,
         planned_parent_scopes: Mapping[str, str] | None = None,
         planned_label_scopes: Mapping[str, str] | None = None,
+        vacating_label_id: str | None = None,
+        planned_release_tag: bool = False,
     ) -> None:
-        planned_parent_scopes = planned_parent_scopes or {}
-        planned_label_scopes = planned_label_scopes or {}
         operation = self.state.get_operation(operation_id)
+        try:
+            self._check_preconditions(
+                operation,
+                planned_repository=planned_repository,
+                planned_parent_scopes=planned_parent_scopes or {},
+                planned_label_scopes=planned_label_scopes or {},
+                vacating_label_id=vacating_label_id,
+                planned_release_tag=planned_release_tag,
+            )
+        except MetadataTargetDrift as exc:
+            self._record_target_drift(operation, exc)
+            raise
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            missing = MetadataTargetDrift("mapped metadata target or parent is absent")
+            self._record_target_drift(operation, missing)
+            raise missing from None
+
+    def _record_target_drift(self, operation: OperationRecord, drift: MetadataTargetDrift) -> None:
+        if self.persist_target_drift and operation.status == "prepared":
+            self.state.mark_operation_conflict(
+                operation.operation_id,
+                conflict_type="metadata_target_drift",
+                reason=str(drift),
+                evidence={
+                    "repository": operation.target_repository_scope,
+                    "origin_id": operation.origin_id,
+                    "write_attempted": False,
+                    **({"observed_state": drift.observation} if drift.observation else {}),
+                },
+            )
+
+    def _check_preconditions(
+        self,
+        operation: OperationRecord,
+        *,
+        planned_repository: bool,
+        planned_parent_scopes: Mapping[str, str],
+        planned_label_scopes: Mapping[str, str],
+        vacating_label_id: str | None,
+        planned_release_tag: bool,
+    ) -> None:
         if operation.status in ("outcome_unknown", "executing", "conflict", "failed"):
             raise OperationBlocked("metadata operation requires reconciliation")
         if operation.operation_type in ("create_label", "update_label"):
             if planned_repository and operation.operation_type == "create_label":
                 return
             labels = self._labels(operation)
+            occupant = labels.get(operation.intent["values"]["name"])
+            occupied = str(occupant.get("id")) if occupant is not None else None
             if operation.operation_type == "create_label" and operation.status != "confirmed":
-                if operation.intent["values"]["name"] in labels:
-                    raise OperationBlocked("target label name already exists without this mapping")
+                if occupied is not None and occupied != vacating_label_id:
+                    raise MetadataTargetDrift(
+                        "target label name already exists without this mapping"
+                    )
                 return
             mapping = self._mapping(operation.origin_id, operation.target_instance_key)
+            if occupied not in (None, mapping.target_global_id, vacating_label_id):
+                raise MetadataTargetDrift("target label name belongs to another label")
             matches = [
                 item for item in labels.values() if str(item.get("id")) == mapping.target_global_id
             ]
@@ -427,11 +638,16 @@ class MetadataApplication:
                 else operation.intent["expected"]
             )
             if len(matches) != 1:
-                raise OperationBlocked("mapped target label is missing")
+                raise MetadataTargetDrift("mapped target label is missing")
             try:
                 verify_label(matches[0], expected)
             except MetadataTargetConflict as exc:
-                raise OperationBlocked("mapped target label differs from the baseline") from exc
+                raise MetadataTargetDrift(
+                    "mapped target label differs from the baseline",
+                    observation={
+                        key: matches[0].get(key) for key in ("name", "color", "description")
+                    },
+                ) from exc
             return
         if operation.operation_type in ("create_release", "update_release"):
             binding = self.state.get_identity_binding(operation.intent["author_binding_id"])
@@ -449,7 +665,7 @@ class MetadataApplication:
                     item.get("tag_name") == wanted["tag_name"] or item.get("name") == wanted["name"]
                     for item in releases
                 ):
-                    raise OperationBlocked(
+                    raise MetadataTargetDrift(
                         "target release tag or name already exists without this mapping"
                     )
                 try:
@@ -457,10 +673,11 @@ class MetadataApplication:
                         self.client,
                         operation.target_repository_scope,
                         wanted,
-                        allow_missing_tag=True,
+                        allow_missing_tag=planned_release_tag or "tag_oid" not in operation.intent,
+                        tag_oid=operation.intent.get("tag_oid"),
                     )
                 except MetadataTargetConflict as exc:
-                    raise OperationBlocked(
+                    raise MetadataTargetDrift(
                         "release tag target cannot be represented safely"
                     ) from exc
                 return
@@ -478,15 +695,31 @@ class MetadataApplication:
                 if any(wanted[key] != expected[key] for key in ("tag_name", "target_commitish")):
                     raise OperationBlocked("release tag target changes are not supported")
             try:
-                verify_release(
+                native_id = verify_release(
                     value,
                     expected,
                     author_login=binding.target_login,
                     author_id=binding.target_account_id,
                 )
-                verify_release_target(self.client, operation.target_repository_scope, expected)
+                if native_id != mapping.target_global_id:
+                    raise MetadataTargetConflict(
+                        "live release ID differs from the expected replica"
+                    )
+                verify_release_target(
+                    self.client,
+                    operation.target_repository_scope,
+                    expected,
+                    tag_oid=operation.intent.get("tag_oid"),
+                )
+                if (
+                    mapping.target_native_created_at is not None
+                    and value.get("created_at") != mapping.target_native_created_at
+                ):
+                    raise MetadataTargetConflict("mapped release creation time differs")
             except MetadataTargetConflict as exc:
-                raise OperationBlocked("mapped target release differs from the baseline") from exc
+                raise MetadataTargetDrift(
+                    "mapped target release differs from the baseline"
+                ) from exc
             return
         if operation.operation_type == "assign_issue_labels":
             try:
@@ -497,44 +730,28 @@ class MetadataApplication:
                     != operation.target_repository_scope
                 ):
                     raise
-                missing = []
-                for origin_id in operation.intent["label_origin_ids"]:
-                    if planned_label_scopes.get(origin_id) == operation.target_repository_scope:
-                        continue
-                    try:
-                        self._mapping(origin_id, operation.target_instance_key)
-                    except OperationBlocked:
-                        missing.append(origin_id)
-                if missing:
-                    raise OperationBlocked(
-                        "planned issue labels have no target mapping or create"
-                    ) from None
+                self._assignment_label_ids(
+                    operation, planned_label_scopes, planned_repository=planned_repository
+                )
                 return
             if (
                 issue.target_repository_scope != operation.target_repository_scope
                 or issue.target_issue_index is None
             ):
                 raise OperationBlocked("mapped issue has no repository index")
-            desired_ids: list[int] = []
-            for origin_id in operation.intent["label_origin_ids"]:
-                try:
-                    mapping = self._mapping(origin_id, operation.target_instance_key)
-                except OperationBlocked:
-                    if (
-                        operation.status != "confirmed"
-                        and planned_label_scopes.get(origin_id) == operation.target_repository_scope
-                    ):
-                        continue
-                    raise
-                if mapping.target_repository_scope != operation.target_repository_scope:
-                    raise OperationBlocked("mapped label belongs to another repository")
-                desired_ids.append(int(mapping.target_global_id))
+            desired_ids = self._assignment_label_ids(operation, planned_label_scopes)
             expected_ids: list[int] = []
             for origin_id in operation.intent["expected"]["label_origin_ids"]:
                 mapping = self._mapping(origin_id, operation.target_instance_key)
                 if mapping.target_repository_scope != operation.target_repository_scope:
                     raise OperationBlocked("baseline label belongs to another repository")
                 expected_ids.append(int(mapping.target_global_id))
+            _require_assignment_issue(
+                self.client,
+                operation.target_repository_scope,
+                issue.target_issue_index,
+                issue.target_global_id,
+            )
             current = self.client.list_issue_labels(
                 operation.target_repository_scope, issue.target_issue_index
             )
@@ -544,7 +761,7 @@ class MetadataApplication:
                 raise OperationBlocked("target issue label inventory is invalid") from None
             wanted = sorted(desired_ids if operation.status == "confirmed" else expected_ids)
             if current_ids != wanted:
-                raise OperationBlocked("mapped target issue labels differ from the baseline")
+                raise MetadataTargetDrift("mapped target issue labels differ from the baseline")
             return
         intent = operation.intent
         path = _file(self.package_root, intent["member"])
@@ -559,21 +776,7 @@ class MetadataApplication:
             ):
                 return
             raise
-        if parent.target_repository_scope != operation.target_repository_scope:
-            raise OperationBlocked("asset parent mapping belongs to another repository")
-        parent_type = self.state.get_origin(intent["parent_origin_id"]).key.object_type
-        if parent_type not in ("issue", "comment", "release"):
-            raise OperationBlocked("asset parent mapping has an unsupported type")
-        parent_kind: ParentKind = (
-            "release"
-            if operation.operation_type == "upload_release_asset"
-            else cast(ParentKind, parent_type)
-        )
-        parent_id = parent.target_global_id
-        if parent_kind == "issue":
-            if parent.target_issue_index is None:
-                raise OperationBlocked("mapped issue has no repository index")
-            parent_id = str(parent.target_issue_index)
+        parent_kind, parent_id = _asset_parent_location(self.state, self.client, operation, parent)
         assets = self.client.list_assets(operation.target_repository_scope, parent_kind, parent_id)
         if operation.status == "confirmed":
             mapping = self._mapping(operation.origin_id, operation.target_instance_key)
@@ -587,11 +790,9 @@ class MetadataApplication:
                     f"mapped target {operation.operation_type} metadata differs"
                 ) from exc
             try:
-                with tempfile.TemporaryDirectory() as temporary:
-                    observed = Path(temporary) / "asset"
-                    size, digest, _media_type = self.client.download_asset(
-                        matches[0], observed, max_bytes=self.max_bytes
-                    )
+                size, digest, _media_type = self.client.download_asset(
+                    matches[0], None, max_bytes=intent["size"]
+                )
                 if (size, digest) != (intent["size"], intent["sha256"]):
                     raise MetadataTargetConflict(
                         "mapped target asset bytes differ from the reviewed payload"
@@ -601,7 +802,7 @@ class MetadataApplication:
                     f"mapped target {operation.operation_type} bytes differ"
                 ) from exc
         elif any(item.get("name") == intent["name"] for item in assets):
-            raise OperationBlocked("target parent already has an unmapped asset with this name")
+            raise MetadataTargetDrift("target parent already has an unmapped asset with this name")
 
     def apply(self, operation_id: str, executor: OperationExecutor) -> OperationRecord:
         operation = self.state.get_operation(operation_id)
@@ -636,15 +837,21 @@ class MetadataApplication:
                 ]
                 if issue.target_issue_index is None:
                     raise OperationBlocked("mapped issue has no repository index")
-                values = self.client.replace_issue_labels(
-                    scope, issue.target_issue_index, label_ids
-                )
+                if (
+                    operation.intent["label_origin_ids"]
+                    == operation.intent["expected"]["label_origin_ids"]
+                ):
+                    values = self.client.list_issue_labels(scope, issue.target_issue_index)
+                else:
+                    values = self.client.replace_issue_labels(
+                        scope, issue.target_issue_index, label_ids
+                    )
                 if sorted(str(item.get("id")) for item in values) != sorted(map(str, label_ids)):
                     raise OperationBlocked("target issue label assignment differs")
                 return TargetConfirmation(
                     issue.target_global_id,
                     issue.target_issue_index,
-                    observed_state={"label_ids": sorted(label_ids)},
+                    observed_state=_label_assignment_observation(label_ids, values),
                 )
             if kind == "create_release":
                 binding = self.state.get_identity_binding(operation.intent["author_binding_id"])
@@ -655,7 +862,12 @@ class MetadataApplication:
                     author_login=binding.target_login,
                     author_id=binding.target_account_id,
                 )
-                verify_release_target(self.client, scope, operation.intent["values"])
+                verify_release_target(
+                    self.client,
+                    scope,
+                    operation.intent["values"],
+                    tag_oid=operation.intent.get("tag_oid"),
+                )
                 created_at = value.get("created_at")
                 return TargetConfirmation(
                     identifier,
@@ -675,25 +887,28 @@ class MetadataApplication:
                     author_login=binding.target_login,
                     author_id=binding.target_account_id,
                 )
-                verify_release_target(self.client, scope, operation.intent["values"])
+                verify_release_target(
+                    self.client,
+                    scope,
+                    operation.intent["values"],
+                    tag_oid=operation.intent.get("tag_oid"),
+                )
+                if (
+                    mapping.target_native_created_at is not None
+                    and value.get("created_at") != mapping.target_native_created_at
+                ):
+                    raise MetadataTargetConflict("updated release creation time differs")
                 return TargetConfirmation(
                     identifier, None, mapping.target_native_created_at, operation.intent["values"]
                 )
             intent = operation.intent
             parent = self._mapping(intent["parent_origin_id"], operation.target_instance_key)
-            if parent.target_repository_scope != scope:
-                raise OperationBlocked("asset parent mapping belongs to another repository")
-            parent_type = self.state.get_origin(intent["parent_origin_id"]).key.object_type
-            if parent_type not in ("issue", "comment", "release"):
-                raise OperationBlocked("asset parent mapping has an unsupported type")
-            parent_kind: ParentKind = (
-                "release" if kind == "upload_release_asset" else cast(ParentKind, parent_type)
-            )
-            parent_id = parent.target_global_id
-            if parent_kind == "issue":
-                if parent.target_issue_index is None:
-                    raise OperationBlocked("mapped issue has no repository index")
-                parent_id = str(parent.target_issue_index)
+            try:
+                parent_kind, parent_id = _asset_parent_location(
+                    self.state, self.client, operation, parent
+                )
+            except MetadataTargetDrift as exc:
+                raise RemoteWriteConflict(str(exc), conflict_type="metadata_target_drift") from exc
             value = self.client.upload_asset(
                 scope,
                 parent_kind,
@@ -703,11 +918,9 @@ class MetadataApplication:
                 intent["media_type"],
             )
             identifier = verify_asset(value, name=intent["name"], size=intent["size"])
-            with tempfile.TemporaryDirectory(dir=self.package_root.parent) as temporary:
-                observed = Path(temporary) / "asset"
-                size, digest, _media_type = self.client.download_asset(
-                    value, observed, max_bytes=self.max_bytes
-                )
+            size, digest, _media_type = self.client.download_asset(
+                value, None, max_bytes=intent["size"]
+            )
             if (size, digest) != (intent["size"], intent["sha256"]):
                 raise MetadataTargetConflict(
                     "uploaded asset bytes differ from the reviewed payload"

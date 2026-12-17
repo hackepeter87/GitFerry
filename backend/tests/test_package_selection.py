@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from gitferry.application_package import write_package
+from gitferry.application_package import inspect_package, load_package_metadata, write_package
 from gitferry.package_selection import build_package_selection
 from gitferry.state_codec import origin_id
 from gitferry.state_store import OriginKey, StateStore
 from test_application_package import selection
+from test_application_package_v6 import return_manifest, return_package, write_v6
 from test_plan_application import configured_plan
 
 
@@ -188,3 +189,120 @@ def test_return_selection_defers_existing_branch_ancestry_to_bundle_preflight(
         return_baselines={"org/repo": {"refs/heads/main": "3" * 40}},
     )
     assert {item["code"] for item in mismatched["return_conflicts"]} == {"baseline-mismatch"}
+
+
+def test_v6_return_selection_orders_b_born_issue_before_comment_and_requires_bindings(
+    tmp_path: Path,
+) -> None:
+    state = StateStore(tmp_path / "state.sqlite")
+    state.register_instance("gitea-a", "A", "https://a.invalid", "synthetic-a-install")
+    state.register_instance("gitea-b", "B", "https://b.invalid", "synthetic-b-install")
+    repository_origin = state.register_origin(
+        OriginKey("gitea-a", "synthetic/selected", "repository", "9007199254740993")
+    )
+    state.add_object_mapping(
+        repository_origin.id, "gitea-a", "synthetic/selected", "9007199254740993"
+    )
+
+    package = return_package()
+    manifest = return_manifest()
+    for item in manifest["objects"]:
+        origin = item["origin"]
+        origin["instance_key"] = "gitea-b"
+        for replica in item["replicas"]:
+            replica["instance_key"] = "gitea-b"
+        parent = origin.get("parent_issue_origin")
+        if parent is not None:
+            parent["instance_key"] = "gitea-b"
+    manifest["sender"] = {
+        "instance_key": "gitea-b",
+        "installation_marker": "synthetic-b-install",
+    }
+    manifest["recipient"].update(
+        {"instance_key": "gitea-a", "installation_marker": "synthetic-a-install"}
+    )
+    package["metadata"]["issue_authors"] = []
+    package_dir = tmp_path / "package"
+    write_v6(package_dir, manifest=manifest, package=package)
+    artifact = inspect_package(package_dir)
+
+    state.register_realm("synthetic-directory-b", "Synthetic B realm", "external")
+    selectors = [item["author"] for item in artifact.document["metadata"]["issue_authors"]] + [
+        item["author"]
+        for item in load_package_metadata(artifact).document["objects"]
+        if "author" in item
+    ]
+    for index, selector in enumerate(selectors, 51):
+        login = selector["login"]
+        state.confirm_identity_binding(
+            binding_id=login,
+            source_realm_key=selector["realm_key"],
+            source_login=login,
+            source_external_id=selector["external_id"],
+            source_ou_path=selector["ou_path"],
+            target_instance_key="gitea-a",
+            target_account_id=str(index),
+            target_login=login,
+            mapping_version=1,
+        )
+
+    selected = build_package_selection(
+        state,
+        artifact,
+        "return-v6",
+        include_metadata=True,
+        apply_members=False,
+        author_credential_refs={
+            "issue-author-b": "issue-author-credential",
+            "comment-author-b": "comment-author-credential",
+        },
+    )
+    entries = selected["request"]["metadata"]
+    assert [entry["origin_id"] for entry in entries] == [
+        origin_id("gitea-b", "synthetic/selected", "issue", "41"),
+        origin_id("gitea-b", "synthetic/selected", "comment", "42"),
+    ], selected
+    assert all(entry["baseline_id"] is None for entry in entries)
+    assert selected["request"]["version"] == 2
+    assert selected["request"]["content"] == []
+    assert selected["missing_bindings"] == selected["missing_credentials"] == []
+    assert selected["waiting_parents"] == []
+    assert selected["no_changes"] is False
+
+    labeled_manifest = return_manifest()
+    labeled_package = return_package()
+    labeled_package["package_id"] = "return-v6-labeled"
+    for item in labeled_manifest["objects"]:
+        item["origin"]["instance_key"] = labeled_package["sender"]["instance_key"]
+        for replica in item["replicas"]:
+            replica["instance_key"] = labeled_package["sender"]["instance_key"]
+        if "parent_issue_origin" in item["origin"]:
+            item["origin"]["parent_issue_origin"]["instance_key"] = labeled_package["sender"][
+                "instance_key"
+            ]
+        if item["origin"]["object_type"] == "issue":
+            item["comparison"]["current"]["labels"] = ["same-name-is-not-an-identity"]
+    labeled_manifest["sender"] = {
+        "instance_key": "gitea-b",
+        "installation_marker": "synthetic-b-install",
+    }
+    labeled_manifest["recipient"].update(
+        {"instance_key": "gitea-a", "installation_marker": "synthetic-a-install"}
+    )
+    labeled_package["metadata"]["issue_authors"] = []
+    labeled_dir = tmp_path / "labeled-package"
+    write_v6(labeled_dir, manifest=labeled_manifest, package=labeled_package)
+    labeled = build_package_selection(
+        state,
+        inspect_package(labeled_dir),
+        "return-v6-labeled",
+        include_metadata=True,
+        apply_members=False,
+        author_credential_refs={
+            "issue-author-b": "issue-author-credential",
+            "comment-author-b": "comment-author-credential",
+        },
+    )
+    assert labeled["request"]["metadata"] == []
+    assert any("B-born issue labels" in item["reason"] for item in labeled["return_conflicts"])
+    assert len(labeled["waiting_parents"]) == 1

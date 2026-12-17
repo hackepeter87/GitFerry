@@ -173,9 +173,130 @@ def _validate_v5(document: dict[str, Any]) -> None:
     _validate_return_package(document)
 
 
+def _validate_v6(document: dict[str, Any]) -> None:
+    """Validate the v6 joint return carrier without importing local authority."""
+    _validate_return_package(document)
+    from gitferry.metadata_operations import asset_values, label_values, release_values
+
+    scopes = {item["repository"] for item in document["repositories"]}
+    origins: set[tuple[str, str, str]] = set()
+    native_labels: set[tuple[str, str]] = set()
+    for label in document.get("return_labels", []):
+        origin = label["origin"]
+        key = _issue_key(origin)
+        native = (origin["repository"], label["source_native_id"])
+        if origin["repository"] not in scopes or key in origins or native in native_labels:
+            raise PackageError("return label is duplicated or outside the selected repositories")
+        origins.add(key)
+        native_labels.add(native)
+        comparison = label["comparison"]
+        original, imported = comparison["original_baseline"], comparison["confirmed_import"]
+        if (original is None) != (imported is None):
+            raise PackageError("return label needs both forward observations")
+        for value in (original, imported, comparison["current"]):
+            if value is not None and label_values(value) != value:
+                raise PackageError("return label fields are not normalized")
+
+    asset_origins: set[tuple[str, str, str, str]] = set()
+    members: set[str] = set()
+    for asset in document.get("return_assets", []):
+        origin = asset["origin"]
+        parent = asset["parent_origin"]
+        member = str(package_path(asset["file"]["path"]))
+        asset_key = (*_issue_key(origin), str(origin["object_type"]))
+        parent_types = (
+            {"release"} if asset["kind"] == "release_asset" else {"issue", "issue_comment"}
+        )
+        if (
+            origin["repository"] not in scopes
+            or origin["instance_key"] != document["sender"]["instance_key"]
+            or origin["global_id"] != asset["source_native_id"]
+            or origin["repository"] != asset["repository"]
+            or origin["object_type"] != asset["kind"]
+            or parent["repository"] != origin["repository"]
+            or parent["object_type"] not in parent_types
+            or asset_key in asset_origins
+            or member in members
+            or not member.startswith("assets/")
+        ):
+            raise PackageError("invalid returned asset origin, parent or payload member")
+        asset_origins.add(asset_key)
+        members.add(member)
+        asset_values(
+            {
+                "name": asset["name"],
+                "media_type": asset["media_type"],
+                "size": asset["file"]["size"],
+                "sha256": asset["file"]["sha256"],
+                "member": member,
+                "parent_origin_id": canonical_json(parent),
+            }
+        )
+
+    release_origins: set[tuple[str, str, str]] = set()
+    release_copies: set[tuple[str, str]] = set()
+    release_tags: set[tuple[str, str]] = set()
+    release_names: set[tuple[str, str]] = set()
+    for release in document.get("return_releases", []):
+        origin = release["origin"]
+        key = _issue_key(origin)
+        native = (origin["repository"], release["source_native_id"])
+        if origin["repository"] not in scopes or key in release_origins or native in release_copies:
+            raise PackageError("return release is duplicated or outside the selected repositories")
+        release_origins.add(key)
+        release_copies.add(native)
+        comparison = release["comparison"]
+        current = comparison["current"]
+        tag = (origin["repository"], current["tag_name"])
+        name = (origin["repository"], current["name"])
+        if tag in release_tags or name in release_names:
+            raise PackageError("multiple returned releases claim the same repository tag or name")
+        release_tags.add(tag)
+        release_names.add(name)
+        original, imported = comparison["original_baseline"], comparison["confirmed_import"]
+        if (original is None) != (imported is None):
+            raise PackageError("return release needs both forward observations")
+        for value in (original, imported, comparison["current"]):
+            if value is not None:
+                release_values(value)
+
+    assignments: set[tuple[str, str, str]] = set()
+    for assignment in document.get("return_label_assignments", []):
+        issue = assignment["issue_origin"]
+        key = _issue_key(issue)
+        if issue["repository"] not in scopes or key in assignments:
+            raise PackageError(
+                "return label assignment is duplicated or outside the selected repositories"
+            )
+        assignments.add(key)
+        comparison = assignment["comparison"]
+        original, imported = comparison["original_baseline"], comparison["confirmed_import"]
+        if (original is None) != (imported is None):
+            raise PackageError("return label assignment needs both forward observations")
+        for labels in (original, imported, comparison["current"]):
+            if labels is not None and any(
+                label["repository"] != issue["repository"] for label in labels
+            ):
+                raise PackageError("return label assignment crosses repository boundaries")
+
+    realm_keys = [realm["realm_key"] for realm in document["realms"]]
+    if len(realm_keys) != len(set(realm_keys)):
+        raise PackageError("duplicate package realm")
+    realms = set(realm_keys)
+    authors = document["metadata"]["issue_authors"]
+    author_keys = [_issue_key(item["origin"]) for item in authors]
+    if len(author_keys) != len(set(author_keys)):
+        raise PackageError("duplicate issue author relation")
+    if any(
+        item["author"]["realm_key"] not in realms
+        for item in authors + document.get("return_releases", [])
+    ):
+        raise PackageError("return author references an undeclared realm")
+
+
 def _validate(document: dict[str, Any]) -> None:
     version = document.get("schema_version")
-    if type(version) is not int or version not in (1, 2, 3, 4, 5):
+    if type(version) is not int or version not in (1, 2, 3, 4, 5, 6):
         raise PackageError("unsupported application package version")
     errors = Draft202012Validator(_schema(version), format_checker=FormatChecker()).iter_errors(
         document
@@ -185,6 +306,9 @@ def _validate(document: dict[str, Any]) -> None:
         raise PackageError("invalid or unsupported application package descriptor")
     if version == 5:
         _validate_v5(document)
+        return
+    if version == 6:
+        _validate_v6(document)
         return
     if document["sender"]["instance_key"] == document["recipient"]["instance_key"]:
         raise PackageError("package sender and recipient must be different instances")
@@ -267,7 +391,7 @@ def _contents(directory: Path, document: dict[str, Any]) -> dict[str, tuple[int,
     from gitferry.package_inventory import validate_inventory_contents
 
     files: dict[str, tuple[int, str]] = {}
-    if document["schema_version"] == 5:
+    if document["schema_version"] in (5, 6):
         for repository in document["repositories"]:
             bundle = repository["bundle"]
             if bundle is None:
@@ -279,6 +403,104 @@ def _contents(directory: Path, document: dict[str, Any]) -> dict[str, tuple[int,
             if member in files:
                 raise PackageError("return bundle paths must be distinct")
             files[member] = facts
+        if document["schema_version"] == 6:
+            reference = document["metadata"]
+            try:
+                for name in ("manifest.json", "manifest.json.sha256"):
+                    member = "metadata/" + name
+                    files[member] = _digest(_file(directory, member), limit=MAX_MANIFEST_BYTES)
+                manifest = load_transport(directory / "metadata")
+            except (OSError, ManifestValidationError) as exc:
+                raise PackageError("embedded return metadata manifest validation failed") from exc
+            data = manifest.document
+            if (
+                data["schema_version"] != 2
+                or manifest.digest_sha256 != reference["digest_sha256"]
+                or data["manifest_id"] != reference["manifest_id"]
+                or data["transfer_round_id"] != document["transfer_round_id"]
+                or data["mode"] != "return"
+                or any(
+                    data["sender"].get(key) != document["sender"].get(key)
+                    or data["recipient"].get(key) != document["recipient"].get(key)
+                    for key in ("instance_key", "installation_marker")
+                )
+            ):
+                raise PackageError("metadata transfer identity or direction disagrees with package")
+            scopes = {item["repository"] for item in document["repositories"]}
+            selected = {item["repository"] for item in data["selected_repositories"]}
+            if not selected.issubset(scopes):
+                raise PackageError("metadata selects a repository outside the package")
+            endpoints = {document["sender"]["instance_key"], document["recipient"]["instance_key"]}
+            issues_by_origin = {
+                _issue_key(item["origin"]): item
+                for item in data["objects"]
+                if item["origin"]["object_type"] == "issue"
+            }
+            for item in data["objects"]:
+                origin = item["origin"]
+                if origin["repository"] not in selected:
+                    raise PackageError("metadata object origin is outside selected repositories")
+                replicas = item["replicas"]
+                if not any(
+                    replica["instance_key"] == document["sender"]["instance_key"]
+                    for replica in replicas
+                ):
+                    raise PackageError("metadata object is missing its sender replica")
+                if any(
+                    replica["instance_key"] not in endpoints
+                    or replica["repository"] not in selected
+                    for replica in replicas
+                ):
+                    raise PackageError("metadata replica is outside the selected A/B transfer")
+                if origin["object_type"] == "issue_comment":
+                    parent = origin["parent_issue_origin"]
+                    if parent["repository"] != origin["repository"]:
+                        raise PackageError("comment parent issue repository disagrees with origin")
+                    parent_item = issues_by_origin.get(_issue_key(parent))
+                    if parent_item is None:
+                        raise PackageError("comment parent issue facts are missing")
+                    parent_locations = {
+                        (replica["instance_key"], replica["repository"], replica["issue_index"])
+                        for replica in parent_item["replicas"]
+                    }
+                    for replica in replicas:
+                        if (
+                            replica["instance_key"],
+                            replica["repository"],
+                            replica["parent_issue_index"],
+                        ) not in parent_locations:
+                            raise PackageError("comment replica disagrees with its parent issue")
+            for assignment in document.get("return_label_assignments", []):
+                issue_item = issues_by_origin.get(_issue_key(assignment["issue_origin"]))
+                if issue_item is None:
+                    raise PackageError("return label assignment is missing its selected issue")
+                if (issue_item["comparison"]["original_baseline"] is None) != (
+                    assignment["comparison"]["original_baseline"] is None
+                ):
+                    raise PackageError(
+                        "return label assignment changes its issue's forward identity"
+                    )
+            authors = {
+                _issue_key(item["origin"]): item["author"] for item in reference["issue_authors"]
+            }
+            if authors.keys() != issues_by_origin.keys():
+                raise PackageError(
+                    "every included issue needs exactly one explicit author relation"
+                )
+            realms = {item["realm_key"] for item in document["realms"]}
+            if any(item["realm_key"] not in realms for item in data["identity_claims"]):
+                raise PackageError("identity claim references an undeclared realm")
+            if any(
+                item["origin"]["object_type"] == "issue_comment"
+                and item["author"]["realm_key"] not in realms
+                for item in data["objects"]
+            ):
+                raise PackageError("comment author references an undeclared realm")
+            if data["payloads"]:
+                raise PackageError("v6 embedded metadata payloads are not supported")
+            from gitferry.package_metadata import metadata_contents
+
+            files.update(metadata_contents(directory, document))
         return files
     if document["schema_version"] >= 2:
         reference = document["inventory"]

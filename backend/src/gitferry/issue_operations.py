@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
+
+import httpx
 
 from gitferry.baselines import issue_baseline
 from gitferry.comment_operations import resolve_author_binding
 from gitferry.operations import OperationExecutor
+from gitferry.plan_diagnostics import bounded_observation
 from gitferry.state_codec import canonical_json
 from gitferry.state_store import OperationBlocked, OperationRecord, StateStore, TargetConfirmation
 
@@ -106,6 +110,8 @@ def verify_issue(
     issue_index: int | None = None,
     created_at: str | None = None,
 ) -> TargetConfirmation:
+    if value.get("pull_request") is not None:
+        raise OperationBlocked("target is a pull request, not a normal issue")
     user = value.get("user")
     if (
         not isinstance(user, Mapping)
@@ -127,7 +133,9 @@ def verify_issue(
         created_at is not None and created_at != native_created_at
     ):
         raise OperationBlocked("native issue creation time is missing or changed")
-    return TargetConfirmation(str(identifier), index, native_created_at)
+    return TargetConfirmation(
+        str(identifier), index, native_created_at, bounded_observation(issue_values(value))
+    )
 
 
 def preflight_issue_operation(
@@ -156,7 +164,15 @@ def preflight_issue_operation(
     except KeyError:
         if operation.operation_type == "create_issue" and operation.status != "confirmed":
             return
-        raise OperationBlocked("mapped issue is missing") from None
+        reason = "mapped issue is missing"
+        if operation.status == "prepared":
+            state.mark_operation_conflict(
+                operation_id,
+                conflict_type="issue_target_drift",
+                reason=reason,
+                evidence={"write_attempted": False},
+            )
+        raise OperationBlocked(reason) from None
     if operation.operation_type == "create_issue" and operation.status != "confirmed":
         raise OperationBlocked("an existing issue copy cannot be created again")
     if (
@@ -169,11 +185,24 @@ def preflight_issue_operation(
         if operation.status == "confirmed"
         else operation.intent["expected"]
     )
-    value = client.get_issue(operation.target_repository_scope, mapping.target_issue_index)
+    try:
+        value = client.get_issue(operation.target_repository_scope, mapping.target_issue_index)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 404:
+            raise
+        reason = "mapped target issue is absent"
+        if operation.status == "prepared":
+            state.mark_operation_conflict(
+                operation_id,
+                conflict_type="issue_target_drift",
+                reason=reason,
+                evidence={"target_global_id": mapping.target_global_id},
+            )
+        raise OperationBlocked(reason) from None
     if not check_labels:
         expected = {**expected, "labels": issue_values(value)["labels"]}
     try:
-        verify_issue(
+        confirmation = verify_issue(
             value,
             account_id=binding.target_account_id,
             login=binding.target_login,
@@ -184,13 +213,27 @@ def preflight_issue_operation(
         )
     except OperationBlocked as exc:
         if operation.status != "confirmed":
+            evidence: dict[str, Any] = {"target_global_id": mapping.target_global_id}
+            author = value.get("user")
+            if (
+                str(value.get("id")) == mapping.target_global_id
+                and value.get("number") == mapping.target_issue_index
+                and value.get("pull_request") is None
+                and (
+                    mapping.target_native_created_at is None
+                    or value.get("created_at") == mapping.target_native_created_at
+                )
+                and isinstance(author, Mapping)
+                and str(author.get("id")) == str(binding.target_account_id)
+                and author.get("login") == binding.target_login
+            ):
+                evidence["observed_state"] = bounded_observation(issue_values(value))
             state.mark_operation_conflict(
-                operation_id,
-                conflict_type="issue_target_drift",
-                reason=str(exc),
-                evidence={"target_global_id": mapping.target_global_id},
+                operation_id, conflict_type="issue_target_drift", reason=str(exc), evidence=evidence
             )
         raise
+    if operation.status == "prepared" and confirmation.observed_state is not None:
+        state.record_operation_observation(operation_id, confirmation.observed_state)
 
 
 def execute_issue_operation(
@@ -229,3 +272,81 @@ def execute_issue_operation(
         )
 
     return executor.execute(operation_id, write)
+
+
+def verify_unknown_issue_operation(
+    state: StateStore,
+    client: IssueClient,
+    operation_id: str,
+    *,
+    target_global_id: str,
+    target_issue_index: int,
+) -> TargetConfirmation:
+    """Verify an operator-selected native issue without changing the journal."""
+    operation = state.get_operation(operation_id)
+    if operation.status != "outcome_unknown" or operation.operation_type not in (
+        "create_issue",
+        "update_issue",
+    ):
+        raise OperationBlocked("issue operation is not awaiting reconciliation")
+    binding = state.get_identity_binding(str(operation.intent["author_binding_id"]))
+    if (
+        binding.target_instance_key != operation.target_instance_key
+        or binding.target_login != client.authenticated_login
+    ):
+        raise OperationBlocked("reconciliation client is not the mapped issue author")
+    if target_issue_index < 1:
+        raise OperationBlocked("issue reconciliation needs a positive repository index")
+    native_created_at = None
+    if operation.operation_type == "update_issue":
+        mapping = state.get_object_mapping(operation.origin_id, operation.target_instance_key)
+        if (
+            mapping.target_repository_scope != operation.target_repository_scope
+            or mapping.target_global_id != target_global_id
+            or mapping.target_issue_index != target_issue_index
+        ):
+            raise OperationBlocked("selected issue contradicts the immutable target mapping")
+        native_created_at = mapping.target_native_created_at
+        if not native_created_at:
+            raise OperationBlocked("mapped issue has no recorded native creation time")
+    elif state.get_origin(operation.origin_id).key.object_type != "issue":
+        raise OperationBlocked("issue operation has no verified issue origin")
+    value = client.get_issue(operation.target_repository_scope, target_issue_index)
+    return verify_issue(
+        value,
+        account_id=binding.target_account_id,
+        login=binding.target_login,
+        expected=operation.intent["values"],
+        global_id=target_global_id,
+        issue_index=target_issue_index,
+        created_at=native_created_at,
+    )
+
+
+def resolve_unknown_issue_operation(
+    state: StateStore,
+    client: IssueClient,
+    operation_id: str,
+    *,
+    target_global_id: str,
+    target_issue_index: int,
+    validate_target: Callable[[sqlite3.Connection], None] | None = None,
+) -> OperationRecord:
+    operation = state.get_operation(operation_id)
+    proof = verify_unknown_issue_operation(
+        state,
+        client,
+        operation_id,
+        target_global_id=target_global_id,
+        target_issue_index=target_issue_index,
+    )
+    return state.resolve_unknown_operation(
+        operation_id,
+        target_global_id=proof.target_global_id,
+        target_issue_index=proof.target_issue_index,
+        target_native_created_at=proof.target_native_created_at,
+        observed_intent=operation.intent,
+        observed_state=proof.observed_state,
+        evidence="operator-selected issue verified in its mapped repository",
+        validate_plan=validate_target,
+    )

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+from zipfile import ZipFile
 
 from browser_tunnel import browser_tunnel
 from connection_profile_probe import certificate
@@ -94,6 +95,16 @@ ASSERTIONS = frozenset(
         "git_return_lost_response_requires_exact_recovery",
         "git_return_replay_restart_no_duplicate",
         "git_return_control_and_network_isolation",
+        "git_joint_return_v6_file_only",
+        "git_joint_return_desktop_unknown_resolution",
+        "git_joint_return_desktop_package_rejections",
+        "git_joint_return_metadata_identity_and_parent",
+        "git_joint_return_git_ref_and_control",
+        "git_joint_return_replay_no_duplicate",
+        "git_joint_return_label_definitions",
+        "git_joint_return_issue_label_origins",
+        "git_joint_return_release_origins",
+        "git_joint_return_asset_parents_and_bytes",
     }
 )
 
@@ -199,7 +210,12 @@ def _git_return_worker(
 
 
 def _run_browser(
-    archive: Path, phase: str, base_url: str, *, evidence_name: str | None = None
+    archive: Path,
+    phase: str,
+    base_url: str,
+    *,
+    evidence_name: str | None = None,
+    operator_evidence: Path | None = None,
 ) -> dict[str, Any]:
     evidence_name = evidence_name or phase
     evidence = WORK / f"browser-{evidence_name}.json"
@@ -210,6 +226,7 @@ def _run_browser(
         "GITFERRY_INTEGRATION_APP_URL": base_url,
         "GITFERRY_INTEGRATION_BROWSER_OUTPUT": str(WORK / ("browser-" + evidence_name)),
         "GITFERRY_INTEGRATION_SOURCE_DOWNLOAD": str(archive),
+        "GITFERRY_INTEGRATION_OPERATOR_EVIDENCE": str(operator_evidence or ""),
     }
     with (WORK / f"browser-{evidence_name}.log").open("wb") as log:
         result = subprocess.run(  # noqa: S603
@@ -233,6 +250,77 @@ def _run_browser(
     if value.get("status") != "passed":
         raise ProbeFailure("missing first-import browser evidence: " + phase)
     return value
+
+
+def _return_archive_variants(archive: Path) -> dict[str, Path]:
+    variants = {
+        name: PACKAGE / f"joint-return-{name}.zip"
+        for name in ("corrupt", "stale", "wrong-installation")
+    }
+
+    def descriptor(document: dict[str, Any], name: str, sidecar: str) -> dict[str, bytes]:
+        data = (json.dumps(document, sort_keys=True) + "\n").encode()
+        return {name: data, sidecar: (hashlib.sha256(data).hexdigest() + "\n").encode()}
+
+    with ZipFile(archive) as original:
+        document = json.loads(original.read("package.json"))
+        repository = document["repositories"][0]
+        bundle = repository["bundle"]["path"]
+        refs = repository["comparison"]
+        old_main = refs["original_baseline"]["refs/heads/main"]
+        desired_main = refs["desired"]["refs/heads/main"]
+        if old_main == desired_main:
+            raise ProbeFailure("return fixture must contain a distinct main commit")
+        # A structurally intact archive claims a later commit as the original baseline.
+        refs["original_baseline"]["refs/heads/main"] = desired_main
+        document["package_id"] += "-stale"
+        stale = descriptor(document, "package.json", "package.sha256")
+
+        # The same registration key can designate a replacement installation.
+        document = json.loads(original.read("package.json"))
+        manifest_path = "metadata/manifest.json"
+        manifest = json.loads(original.read(manifest_path))
+        for data in (document, manifest):
+            data["recipient"]["installation_marker"] += "-replaced"
+        document["package_id"] += "-replacement"
+        metadata = descriptor(manifest, manifest_path, manifest_path + ".sha256")
+        document["metadata"]["digest_sha256"] = hashlib.sha256(metadata[manifest_path]).hexdigest()
+
+        bundle_bytes = original.read(bundle)
+        replacements = {
+            "corrupt": {bundle: bytes([bundle_bytes[0] ^ 1]) + bundle_bytes[1:]},
+            "stale": stale,
+            "wrong-installation": {
+                **metadata,
+                **descriptor(document, "package.json", "package.sha256"),
+            },
+        }
+        for case, path in variants.items():
+            with ZipFile(path, "w") as variant:
+                replacements_for_case = replacements[case]
+                for name in original.namelist():
+                    content = (
+                        replacements_for_case[name]
+                        if name in replacements_for_case
+                        else original.read(name)
+                    )
+                    variant.writestr(name, content)
+    return variants
+
+
+def _check_desktop_rejection(case: str, archive: Path, url: str, *, side: str) -> dict[str, Any]:
+    service = f"gitferry-{side}"
+    action = f"admission-snapshot-{side}"
+    before = _git_return_worker(service, action)
+    evidence = _run_browser(archive, f"return-reject-{case}", url)
+    after = _git_return_worker(service, action)
+    return {
+        **evidence,
+        "context": side,
+        "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "facts_unchanged": before["facts"] == after["facts"],
+        "no_remote_writes": before["remote_calls"] == after["remote_calls"],
+    }
 
 
 def run_source_export_probe() -> dict[str, Any]:
@@ -363,19 +451,132 @@ def run_source_export_probe() -> dict[str, Any]:
     docker_copy("gitferry-b:/state/package-admission/git-return-real.zip", return_archive)
     docker_copy(return_archive, "gitferry-a:/state/source-export/git-return-real.zip")
     return_drift = _git_return_worker("gitferry-a", "drift-a")
+    drift_evidence = WORK / "return-drift-operator.json"
+    drift_evidence.write_text(json.dumps(return_drift), encoding="utf-8")
+    drift_snapshot = _git_return_worker("gitferry-a", "admission-snapshot-a")
+    _worker("start-browser-drift")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            desktop_drift = _run_browser(
+                return_archive, "return-drift", base_url, operator_evidence=drift_evidence
+            )
+    finally:
+        _worker("stop-browser")
+    desktop_drift["no_remote_writes"] = (
+        drift_snapshot["remote_calls"]
+        == _git_return_worker("gitferry-a", "admission-snapshot-a")["remote_calls"]
+    )
     return_protected = _git_return_worker("gitferry-a", "protected-a")
     return_crash = _git_return_worker("gitferry-a", "crash-a", expected_exit_code=42)
     return_recovery = _git_return_worker("gitferry-a", "recover-a")
     return_replay = _git_return_worker("gitferry-a", "replay-a")
+    joint_source = _git_return_worker("gitferry-b", "prepare-joint-b")
+    joint_archive = PACKAGE / "joint-return-real.zip"
+    _target_worker("start-browser")
+    try:
+        with browser_tunnel(COMPOSE) as base_url:
+            joint_export = _run_browser(joint_archive, "return-export", base_url)
+            wrong_recipient = _check_desktop_rejection(
+                "wrong-recipient", joint_archive, base_url, side="b"
+            )
+    finally:
+        _target_worker("stop-browser")
+    digest = hashlib.sha256(joint_archive.read_bytes()).hexdigest()
+    if digest != joint_export["archive_sha256"]:
+        raise ProbeFailure("return browser did not download the verified archive bytes")
+    docker_copy(joint_archive, "gitferry-a:/state/source-export/joint-return-real.zip")
+    prepared_a = _git_return_worker("gitferry-a", "prepare-joint-a")
+
+    def a_side_writes() -> list[dict[str, Any]]:
+        output = docker_service_exec(
+            "gitferry-a", ["cat", "/state/source-export/remote-events.jsonl"]
+        ).stdout
+        return [json.loads(line) for line in output.splitlines()]
+
+    before_issue_post = len(a_side_writes())
+    _worker("start-browser-return-fault")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            joint_browser = _run_browser(joint_archive, "return-import", base_url)
+    finally:
+        _worker("stop-browser")
+    operator = _git_return_worker("gitferry-a", "observe-interrupted-joint-a")
+    operator_path = WORK / "joint-return-local-operator.json"
+    operator_path.write_text(json.dumps(operator))
+    writes_before_reconciliation = a_side_writes()
+    _worker("start-browser")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            joint_recovery = _run_browser(
+                joint_archive, "return-recover", base_url, operator_evidence=operator_path
+            )
+            joint_recovery_read_only = a_side_writes() == writes_before_reconciliation
+            joint_resume = _run_browser(
+                joint_archive, "return-resume", base_url, operator_evidence=operator_path
+            )
+    finally:
+        _worker("stop-browser")
+    marked_issue_posts = [
+        event
+        for event in a_side_writes()[before_issue_post:]
+        if event["method"] == "POST" and event["path"] == f"/api/v1/repos/{REPOSITORY}/issues"
+    ]
+    joint_fault_writes = marked_issue_posts == [
+        {
+            "method": "POST",
+            "path": f"/api/v1/repos/{REPOSITORY}/issues",
+            "status": 201,
+        }
+    ]
+    writes_before_restart = docker_service_exec(
+        "gitferry-a", ["cat", "/state/source-export/remote-events.jsonl"]
+    ).stdout
+    _worker("start-browser")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            joint_restart = _run_browser(joint_archive, "return-restart", base_url)
+    finally:
+        _worker("stop-browser")
+    writes_after_restart = docker_service_exec(
+        "gitferry-a", ["cat", "/state/source-export/remote-events.jsonl"]
+    ).stdout
+    joint_no_remote_writes_after_restart = writes_before_restart == writes_after_restart
+    joint_apply = _git_return_worker("gitferry-a", "verify-joint-a")
+    joint_replay = _git_return_worker("gitferry-a", "replay-joint-a")
+    variants = _return_archive_variants(joint_archive)
+    _worker("start-browser")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            package_rejections = {
+                case: _check_desktop_rejection(case, variant, base_url, side="a")
+                for case, variant in variants.items()
+            }
+    finally:
+        _worker("stop-browser")
+    package_rejections["wrong-recipient"] = wrong_recipient
     (WORK / "git-return-evidence.json").write_text(
         json.dumps(
             {
                 "export": return_export,
                 "drift": return_drift,
+                "desktop_drift": desktop_drift,
                 "protected": return_protected,
                 "crash": return_crash,
                 "recovery": return_recovery,
                 "replay": return_replay,
+                "joint_source": joint_source,
+                "joint_export": joint_export,
+                "joint_browser": joint_browser,
+                "joint_recovery": joint_recovery,
+                "joint_recovery_read_only": joint_recovery_read_only,
+                "joint_resume": joint_resume,
+                "joint_fault_issue_posts": marked_issue_posts,
+                "joint_blocked_child_count": operator["blocked_child_count"],
+                "joint_restart": joint_restart,
+                "joint_no_remote_writes_after_restart": joint_no_remote_writes_after_restart,
+                "joint_apply": joint_apply,
+                "joint_replay": joint_replay,
+                "desktop_package_rejections": package_rejections,
             },
             sort_keys=True,
             indent=2,
@@ -428,6 +629,7 @@ def run_source_export_probe() -> dict[str, Any]:
         "comment_author_id",
         "target_author_ids",
         "comment_issue_url",
+        "confirmed_metadata_observations",
         "issue_url",
         "issue_html_url",
         "bundle_refs",
@@ -577,8 +779,9 @@ def run_source_export_probe() -> dict[str, Any]:
     )
     assertions["guided_browser_inventory_bound_export"] = (
         source_browser.get("inventory_reviewed") is True
-        and source_browser.get("inventory_request_version") == 3
-        and captured["job"]["request"].get("version") == 3
+        and source_browser.get("inventory_request_version") == 4
+        and captured["job"]["request"].get("version") == 4
+        and captured["job"]["request"].get("include_labels") is True
     )
     assertions["guided_browser_target_collision"] = (
         collision_browser["collision_blocked"]
@@ -651,6 +854,7 @@ def run_source_export_probe() -> dict[str, Any]:
         return_drift["status"] == "blocked"
         and return_drift["no_push"]
         and return_drift["cleanup_restored"]
+        and return_drift["persisted_after_live_ref_restored"]
     )
     assertions["git_return_protected_ref_blocks_before_push"] = (
         return_protected["status"] == "blocked" and return_protected["no_push"]
@@ -659,6 +863,9 @@ def run_source_export_probe() -> dict[str, Any]:
         return_crash["status"] == "expected_crash"
         and return_crash["returncode"] == 42
         and return_recovery["restart_status"] == "outcome_unknown"
+        and return_recovery["preview_kept_unknown"]
+        and return_recovery["stale_proof_rejected"]
+        and return_recovery["preview_ref_and_object"]
         and return_recovery["status"] == "confirmed"
         and return_recovery["wrong_target_rejected"]
     )
@@ -673,6 +880,112 @@ def run_source_export_probe() -> dict[str, Any]:
         and return_drift["target_unreachable"]
         and return_drift["control_unchanged"]
         and return_protected["control_unchanged"]
+    )
+    assertions["git_joint_return_v6_file_only"] = (
+        joint_export["downloaded"]
+        and joint_export["request_version"] == 6
+        and joint_archive.is_file()
+        and joint_apply["status"] == "confirmed"
+        and joint_apply["package_digest"] == joint_export["package_digest"]
+        and prepared_a["package_digest"] == joint_apply["package_digest"]
+        and joint_source["source_unreachable"]
+        and joint_apply["target_unreachable"]
+        and joint_browser["blocked_without_bindings"]
+        and joint_resume["confirmed"]
+        and joint_apply["plan_id"]
+        == joint_browser["plan_id"]
+        == joint_recovery["plan_id"]
+        == joint_resume["plan_id"]
+        == joint_restart["plan_id"]
+        and joint_restart["read_only"]
+        and joint_no_remote_writes_after_restart
+        and all(
+            browser_evidence["secure_session"] and browser_evidence["keyboard_interactions"] > 0
+            for browser_evidence in (
+                joint_export,
+                joint_browser,
+                joint_recovery,
+                joint_resume,
+                joint_restart,
+            )
+        )
+    )
+    assertions["git_joint_return_desktop_unknown_resolution"] = (
+        joint_fault_writes
+        and operator["verified_create_response"]
+        and joint_browser["outcome_unknown"]
+        and joint_browser["blocked_parent"]
+        and operator["blocked_child_count"] > 0
+        and operator["plan_id"] == joint_browser["plan_id"]
+        and joint_recovery["unknown_after_restart"]
+        and joint_recovery["wrong_candidate_rejected"]
+        and joint_recovery["target_verified_before_confirmation"]
+        and joint_recovery["issue_confirmed"]
+        and joint_recovery_read_only
+        and joint_resume["confirmed"]
+    )
+    assertions["git_joint_return_desktop_package_rejections"] = all(
+        entry["secure_session"]
+        and entry["keyboard_interactions"] > 0
+        and entry["no_draft_action"]
+        and entry["received_sha256"] == entry["archive_sha256"]
+        and entry["facts_unchanged"]
+        and entry["no_remote_writes"]
+        for entry in package_rejections.values()
+    )
+    assertions["git_joint_return_metadata_identity_and_parent"] = (
+        joint_apply["existing_issue_preserved"]
+        and joint_apply["issue_author"] == "issue-author"
+        and joint_apply["issue_body"] == joint_apply["expected_issue_body"]
+        and joint_apply["existing_comment_preserved"]
+        and joint_apply["new_issue_child_verified"]
+        and joint_apply["new_issue_id"] == joint_source["new_issue_id"]
+        and joint_apply["new_issue_title"] == joint_source["new_issue_title"]
+        and joint_apply["new_issue_body"] == joint_source["new_issue_body"]
+        and joint_apply["new_child_id"] == joint_source["new_child_id"]
+        and joint_apply["new_issue_origin_created_at"]
+        == joint_source["new_issue_origin_created_at"]
+        and joint_apply["new_child_origin_created_at"]
+        == joint_source["new_child_origin_created_at"]
+        and joint_apply["new_comment_matches"] == 1
+        and joint_apply["new_comment_id_matches_mapping"]
+        and joint_apply["new_comment_origin_instance"] == "target"
+        and joint_apply["new_comment_parent_origin_instance"] == "source"
+        and joint_apply["new_comment_author"] == "comment-author"
+        and str(joint_apply["new_comment_issue_url"]).endswith(
+            f"/issues/{joint_apply['new_comment_parent_index']}"
+        )
+    )
+    assertions["git_joint_return_git_ref_and_control"] = (
+        joint_apply["joint_branch_oid"] == joint_source["branch_oid"]
+        and joint_apply["joint_branch_oid"] == joint_apply["expected_joint_branch_oid"]
+        and joint_apply["control_unchanged"]
+    )
+    assertions["git_joint_return_label_definitions"] = (
+        joint_apply["label_update_preserved_id"]
+        and joint_apply["label_update_applied"]
+        and joint_apply["new_label_mapped_verified"]
+        and joint_apply["new_label_b_origin_id"] == joint_source["new_label_id"]
+        and joint_apply["label_count_increased_once"]
+        and joint_apply["control_labels_unchanged"]
+    )
+    assertions["git_joint_return_issue_label_origins"] = (
+        joint_apply["original_assignment_verified"] and joint_apply["returned_assignment_verified"]
+    )
+    assertions["git_joint_return_release_origins"] = (
+        joint_apply["release_identity_and_content_verified"]
+        and joint_apply["release_b_origin"] == joint_source["new_release_id"]
+    )
+    assertions["git_joint_return_asset_parents_and_bytes"] = joint_apply["asset_checks"] == {
+        "offline-issue.png": True,
+        "offline-comment.png": True,
+        "offline-release.bin": True,
+    }
+    assertions["git_joint_return_replay_no_duplicate"] = (
+        joint_replay["status"] == "confirmed"
+        and joint_replay["same_plan"]
+        and joint_replay["no_local_duplicates"]
+        and joint_replay["no_remote_duplicates"]
     )
     from directory_identity_recovery_probe import run as run_identity_recovery
 
@@ -757,6 +1070,20 @@ def run_source_export_probe() -> dict[str, Any]:
         "status": "passed",
         "native_payloads": target_package["native_payloads"],
         "source_browser": source_browser,
+        "desktop_return_package_rejections": package_rejections,
+        "desktop_return_drift": desktop_drift,
+        "desktop_return_recovery": {
+            "issue_post": marked_issue_posts[0],
+            "verified_create_response": operator["verified_create_response"],
+            "blocked_children": operator["blocked_child_count"],
+            "unknown_after_restart": joint_recovery["unknown_after_restart"],
+            "wrong_candidate_rejected": joint_recovery["wrong_candidate_rejected"],
+            "verified_before_confirmation": joint_recovery["target_verified_before_confirmation"],
+            "issue_confirmed": joint_recovery["issue_confirmed"],
+            "no_remote_writes_during_confirmation": joint_recovery_read_only,
+            "plan_confirmed": joint_resume["confirmed"],
+            "read_only_after_restart": joint_no_remote_writes_after_restart,
+        },
         "identity_recovery": identity_recovery,
         "ad_identity_recovery": ad_identity,
         "assertions": assertions,

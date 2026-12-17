@@ -12,10 +12,16 @@ from gitferry.application_package import PackageArtifact, load_package_metadata
 from gitferry.comment_operations import resolve_author_binding
 from gitferry.connection_probe import LocalReferences
 from gitferry.connection_profiles import normalize_url
-from gitferry.package_admission import PackageAdmissionConflict, PackageAdmissions, _authority
+from gitferry.package_admission import (
+    PackageAdmissionConflict,
+    PackageAdmissions,
+    PackageRecipientMismatch,
+    _authority,
+)
 from gitferry.package_selection import _selector
 from gitferry.state_store import BindingConflict, OperationBlocked
 from gitferry.target_accounts import check_target_account
+from gitferry.transport import ManifestConflict
 from gitferry.transport_state import _check_endpoint
 
 Reference = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")]
@@ -72,15 +78,20 @@ def _identities(artifact: PackageArtifact) -> list[dict[str, Any]]:
             item["roles"].append(role)
 
     for repository in artifact.document["repositories"]:
-        for team in repository["teams"]:
+        for team in repository.get("teams", []):
             for member in team.get("members", []):
                 add(member, "member")
-    if artifact.document["metadata"] is not None:
+    if artifact.document.get("metadata") is not None:
         for item in artifact.document["metadata"].get("issue_authors", []):
             add(item["author"], "author")
         for item in load_package_metadata(artifact).document["objects"]:
             if item["origin"]["object_type"] == "issue_comment":
                 add(item["author"], "author")
+    for item in artifact.document.get("content", []):
+        if item["kind"] == "release":
+            add(item["author"], "author")
+    for item in artifact.document.get("return_releases", []):
+        add(item["author"], "author")
     return [identities[key] for key in sorted(identities)]
 
 
@@ -92,7 +103,7 @@ class PackageDecisions:
     def _artifact(self, package_ref: str, request: TargetRequest) -> PackageArtifact:
         artifact = self.admissions.artifact(package_ref)
         if artifact.document["recipient"]["instance_key"] != request.target_instance_key:
-            raise PackageAdmissionConflict("package recipient differs from selected target")
+            raise PackageRecipientMismatch("package recipient differs from selected target")
         if (
             isinstance(request, DecisionRequest)
             and artifact.digest_sha256 != request.expected_digest
@@ -106,7 +117,12 @@ class PackageDecisions:
     def _authority(
         connection: sqlite3.Connection, artifact: PackageArtifact, request: TargetRequest
     ) -> str:
-        _check_endpoint(connection, artifact.document["recipient"], role="recipient")
+        try:
+            _check_endpoint(connection, artifact.document["recipient"], role="recipient")
+        except ManifestConflict as exc:
+            raise PackageRecipientMismatch(
+                "package recipient does not match local registration"
+            ) from exc
         return _authority(connection, request.target_instance_key, request.profile_revision)
 
     def prerequisites(self, package_ref: str, request: TargetRequest) -> dict[str, Any]:
@@ -122,7 +138,7 @@ class PackageDecisions:
                 raise PackageAdmissionConflict("sender conflicts with existing registration")
             sender["registered"] = True
         realms = []
-        for proposal in document["realms"]:
+        for proposal in document.get("realms", []):
             realm = {
                 **proposal,
                 "registered": False,
@@ -160,7 +176,7 @@ class PackageDecisions:
             "bundle_bytes": sum(
                 (item.get("bundle") or {}).get("size", 0) for item in document["repositories"]
             ),
-            "metadata_present": document["metadata"] is not None,
+            "metadata_present": document.get("metadata") is not None,
             "limitations": document["limitations"],
         }
 

@@ -1029,3 +1029,65 @@ This evidence qualifies only ordinary branch/tag ref return. It does not qualify
 deletion, force updates, LFS/wiki return, protected-branch rule migration, general exactly-once, or
 the metadata return workflow. Exact commit, CI run, review and artifact identifiers belong to issue
 #22, PR #73 and their Actions artifacts rather than this product document.
+
+
+## Bounded joint metadata return
+
+The source-export probe carries Git refs and selected metadata in one v6 archive between the
+isolated Gitea 28.4.0 instances. The desktop on B selects the admitted forward receipt and
+downloads the return archive. The desktop on A uploads those exact bytes, displays missing
+bindings, confirms the explicit local authors, reviews prerequisites and starts the plan.
+
+Independent target readback verifies an existing issue and comment on A, a new B comment on
+its mapped A parent and a new B issue with a distinct B comment of identical text. It checks
+the issue and parent identities and distinguishes original B timestamps from A's native values.
+It verifies the label rename and name reuse, the returned release and tag, and new issue,
+comment and release files by mapped parent, native ID and byte digest. A fresh browser opens
+the same plan after the application process restarts, with no writes to Gitea or duplicate
+objects on replay. The excluded repository and its labels remain unchanged.
+
+The desktop probe rolls back the local confirmation after GitFerry receives and journals the
+verified response for the B-born issue on A. The plan retains an unresolved issue and an
+unsent dependent comment after restarting GitFerry. The
+operator first supplies the ID and issue number of an unrelated A issue and receives HTTP 409.
+The operator then supplies the independently identified new issue. The browser displays the
+live author and content proof before confirmation. The proxy log stays unchanged through
+confirmation. A separate resume step writes the dependent objects, and the final Gitea readback
+shows one issue POST and the expected parent and child mappings.
+
+The same desktop integration checks three classes of return-package rejection before any target
+write:
+
+- A ZIP with a modified Git bundle of the original size fails upload validation with HTTP 422.
+- A structurally valid archive with a different original Git baseline fails local package
+  review with HTTP 409. It cannot replace the original baseline.
+- The exact A-addressed archive passes archive validation when uploaded on B. Selecting the
+  approved B connection is rejected with HTTP 409 when loading prerequisites. The same
+  rejection applies on A when the package names A's registration key with a different
+  installation marker.
+
+Each failure is announced in the desktop interface and prevents preparing a transfer plan.
+The test compares local receipts, bindings, origins, replicas, baselines, plans and journal
+entries before and after each attempt and checks the archive digest from the persisted upload
+receipt. The Gitea proxy records no new write in these attempts.
+
+Deletion, asset replacement and native historical creation-time restoration for new replicas
+remain outside this proof.
+
+
+The desktop also reopens the blocked plan from a separate A-side state snapshot after a real
+selected Git ref drift. It displays the original baseline, the package's desired object ID,
+and the saved live target observation as distinct values. Starting the plan is disabled, and
+inspection sends no Gitea write.
+
+## Native create recovery matrix
+
+The application-plan probe injects process exit after a successful Gitea write and drops
+successful POST responses before GitFerry can read them. It covers issues, comments, labels,
+releases, issue attachments and release files on the pinned Gitea 28.4.0 fixture.
+For each case, the harness checks the native endpoint, one accepted POST, one new native ID,
+the unresolved journal after restart, refusal to run a new plan round, and explicit verification
+of the intended target. After a process exit with a durably verified response, the matching
+object can be confirmed through the authenticated plan API, then replayed without further
+writes. When the response is lost, the operation stays unknown even if the operator presents
+a matching object. The report preserves each fault mode and outcome separately.

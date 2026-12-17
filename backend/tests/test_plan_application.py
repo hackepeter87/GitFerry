@@ -111,8 +111,11 @@ def test_comment_before_issue_uses_existing_journal_and_stable_plan(tmp_path: Pa
     assert "token" not in json.dumps(plan)
 
 
-def test_return_plan_uses_existing_repository_mapping_without_provisioning(tmp_path: Path) -> None:
-    state, _ = configured_plan(tmp_path)
+@pytest.mark.parametrize("with_metadata", [False, True])
+def test_return_plan_uses_existing_repository_mapping_without_provisioning(
+    tmp_path: Path, with_metadata: bool
+) -> None:
+    state, initial = configured_plan(tmp_path)
     origin = state.register_origin(OriginKey("source", "org/repo", "repository", "41"))
     state.add_object_mapping(origin.id, "target", "org/repo", "84")
     request = {
@@ -139,8 +142,30 @@ def test_return_plan_uses_existing_repository_mapping_without_provisioning(tmp_p
         ],
     }
 
-    plan = prepare_transfer_plan(state, request)
-    assert [step["operation_type"] for step in plan["operations"]] == ["push_git_ref"]
+    if with_metadata:
+        request.update(
+            metadata=initial["metadata"],
+            author_credential_refs=initial["author_credential_refs"],
+        )
+        with pytest.raises(PlanConflict, match="through local package review"):
+            prepare_transfer_plan(state, request)
+        with state.read_connection() as connection:
+            assert connection.execute("SELECT COUNT(*) FROM operations").fetchone()[0] == 0
+    plan = prepare_transfer_plan(state, request, reviewed_metadata_return=with_metadata)
+    operations = {step["operation_type"]: step["operation_id"] for step in plan["operations"]}
+    if with_metadata:
+        assert list(operations) == ["push_git_ref", "create_issue", "create_comment"]
+        graph = plan["document"]["dependencies"]
+        assert graph[operations["create_issue"]] == [operations["push_git_ref"]]
+        assert set(graph[operations["create_comment"]]) == {
+            operations["push_git_ref"],
+            operations["create_issue"],
+        }
+        request["metadata"][0]["repository"] = "other/repo"
+        with pytest.raises(PlanConflict, match="unselected repository"):
+            prepare_transfer_plan(state, request)
+    else:
+        assert list(operations) == ["push_git_ref"]
     assert plan["document"]["inventory"]["request"]["mode"] == "return"
 
 

@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from gitferry.connection_probe import approve_connection
 from gitferry.connection_profiles import ConnectionProfile, ProfileService
-from gitferry.state_store import OriginKey, StateStore
+from gitferry.state_store import OperationBlocked, OriginKey, StateStore
 from gitferry.transfer_plans import PlanConflict, PlanService
 
 
@@ -214,3 +214,111 @@ def test_inconsistent_stored_projection_is_rejected(tmp_path: Path, column: str)
             connection.execute("UPDATE plan_steps SET snapshot_json='{}'")
     with pytest.raises(PlanConflict):
         service.get(plan["plan_id"])
+
+
+def test_git_drift_blocks_same_ref_after_restart_but_leaves_other_refs_available(tmp_path):
+    store, evidence = _store(tmp_path)
+    origin = store.register_origin(OriginKey("target", "owner/repo", "repository", "99"))
+
+    def prepare(operation_id, ref):
+        store.prepare_operation(
+            operation_id=operation_id,
+            origin_id=origin.id,
+            target_instance_key="target",
+            target_repository_scope="owner/repo",
+            operation_type="push_git_ref",
+            mapping_version=1,
+            baseline_id=None,
+            intent={"ref": ref, "old_oid": "1" * 40, "new_oid": "2" * 40},
+        )
+
+    prepare("first", "refs/heads/primary")
+    store.mark_operation_conflict(
+        "first",
+        conflict_type="git_target_drift",
+        reason="selected Git ref changed",
+        evidence={"observed_state": {"ref": "refs/heads/primary", "object_id": "3" * 40}},
+    )
+    prepare("same-ref", "refs/heads/primary")
+    prepare("other-ref", "refs/heads/separate")
+    reopened = PlanService(StateStore(store.path))
+    expected = {"same-ref": "blocked", "other-ref": "preflighting"}
+    for operation, status in expected.items():
+        plan = _plan(
+            reopened,
+            evidence,
+            operation_ids=[operation],
+            dependencies={operation: []},
+            round_key=operation,
+        )
+        reopened.queue(plan["plan_id"], plan["digest"])
+        assert reopened.begin(plan["plan_id"])["status"] == status
+
+
+@pytest.mark.parametrize(
+    "original_outcome", ["cancelled", "blocked", "interrupted", "interrupted-then-cancelled"]
+)
+def test_repackaging_retains_actual_dependency_halts_only(
+    tmp_path: Path, original_outcome: str
+) -> None:
+    store, evidence = _store(tmp_path)
+    repository = store.register_origin(OriginKey("target", "owner/repo", "repository", "99"))
+    store.add_object_mapping(repository.id, "target", "owner/repo", "99")
+    store.prepare_operation(
+        operation_id="ref",
+        origin_id=repository.id,
+        target_instance_key="target",
+        target_repository_scope="owner/repo",
+        operation_type="push_git_ref",
+        mapping_version=1,
+        baseline_id=None,
+        intent={"ref": "refs/heads/main", "old_oid": "1" * 40, "new_oid": "2" * 40},
+    )
+    service = PlanService(store)
+    original = _plan(
+        service,
+        evidence,
+        operation_ids=["ref", "op-1"],
+        dependencies={"ref": [], "op-1": ["ref"]},
+    )
+    service.queue(original["plan_id"], original["digest"])
+    if original_outcome == "cancelled":
+        assert service.cancel(original["plan_id"])["status"] == "cancelled"
+        reopened = StateStore(store.path)
+        _plan(PlanService(reopened), evidence, round_key="repackaged-after-cancellation")
+        reopened.start_executor_session("replacement")
+        assert reopened.claim_operation("op-1", "replacement").status == "executing"
+        return
+    if original_outcome.startswith("interrupted"):
+        service.begin(original["plan_id"])
+        service.finish(original["plan_id"], "running")
+        store.start_executor_session("interrupted")
+        store.claim_operation("ref", "interrupted")
+        reopened = StateStore(store.path)
+        reopened.start_executor_session("replacement", recover_abandoned=True)
+        assert reopened.get_operation("ref").status == "outcome_unknown"
+        assert reopened.get_operation("op-1").status == "prepared"
+        recovered = PlanService(reopened)
+        _plan(recovered, evidence, round_key="repackaged-before-recovering-original")
+        if original_outcome == "interrupted-then-cancelled":
+            recovered.cancel(original["plan_id"])
+            assert recovered.begin(original["plan_id"])["status"] == "cancelled"
+            assert reopened.get_operation("op-1").status == "blocked_parent"
+            with pytest.raises(OperationBlocked, match="previous plan dependency ref"):
+                reopened.unblock_operation_on_mappings("op-1", (repository.id,))
+            return
+        with pytest.raises(OperationBlocked, match="previous plan dependency ref"):
+            reopened.claim_operation("op-1", "replacement")
+        assert reopened.get_operation("op-1").status == "prepared"
+        return
+    store.mark_operation_conflict(
+        "ref", conflict_type="git_target_drift", reason="ref moved", evidence={}
+    )
+    assert service.begin(original["plan_id"])["status"] == "blocked"
+    assert store.get_operation("op-1").status == "blocked_parent"
+
+    reopened = StateStore(store.path)
+    _plan(PlanService(reopened), evidence, round_key="repackaged-without-ref")
+    with pytest.raises(OperationBlocked, match="previous plan dependency ref"):
+        reopened.unblock_operation_on_mappings("op-1", (repository.id,))
+    assert reopened.get_operation("op-1").status == "blocked_parent"

@@ -6,18 +6,21 @@ import ssl
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 from gitferry import gitea_plan_adapter as adapter_module
+from gitferry import package_selection
 from gitferry.connection_probe import LocalReferences
 from gitferry.gitea_plan_adapter import GiteaPlanAdapter
+from gitferry.package_admission import PackageAdmissions
 from gitferry.plan_application import prepare_transfer_plan
 from gitferry.plan_diagnostics import PreflightCheck
 from gitferry.plan_runner import PlanRunner
 from gitferry.runtime import RuntimePaths
-from gitferry.state_store import OperationBlocked, StateStore
+from gitferry.state_store import OperationBlocked, OriginKey, StateStore
 from gitferry.transfer_plans import PlanService
 from test_plan_application import configured_plan
 
@@ -148,6 +151,80 @@ def test_fixed_adapter_creates_native_authors_and_replays_same_objects(
     moved["metadata"][0]["repository"] = "other/repo"
     with pytest.raises(OperationBlocked, match="explicit baseline"):
         prepare_transfer_plan(state, moved)
+
+
+@pytest.mark.parametrize(
+    ("repository_id", "alter_selection"), [("8", False), ("88", False), ("8", True)]
+)
+def test_joint_return_adapter_writes_metadata_only_to_the_live_mapped_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repository_id: str, alter_selection: bool
+) -> None:
+    state, request = configured_plan(tmp_path)
+    origin = state.register_origin(OriginKey("source", "org/repo", "repository", "45"))
+    state.add_object_mapping(origin.id, "target", "org/repo", repository_id)
+    request.update(
+        version=2,
+        mode="return",
+        package_ref="joint-return",
+        package_digest="d" * 64,
+        repositories=[
+            {
+                "repository_origin_id": origin.id,
+                "repository": "org/repo",
+                "target_repository_id": repository_id,
+                "comparison": {
+                    "ruleset": "git-refs",
+                    "ruleset_version": 1,
+                    "original_baseline": {},
+                    "confirmed_import": {},
+                    "desired": {},
+                },
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        PackageAdmissions,
+        "verify_receipt",
+        lambda *args, **kwargs: SimpleNamespace(
+            document={
+                "schema_version": 6,
+                "mode": "return",
+                "package_id": "joint-return",
+                "repositories": request["repositories"],
+            },
+            directory=tmp_path,
+            digest_sha256="d" * 64,
+        ),
+    )
+    monkeypatch.setattr(adapter_module, "read_inventory", lambda *args: None)
+    reviewed = deepcopy(request)
+    monkeypatch.setattr(
+        package_selection,
+        "build_package_selection",
+        lambda *args, **kwargs: {
+            "request": reviewed,
+            "missing_bindings": [],
+            "missing_credentials": [],
+            "waiting_parents": [],
+            "blocked_operations": [],
+            "return_conflicts": [],
+        },
+    )
+    if alter_selection:
+        request["metadata"][0]["values"]["body"] = "Not in the admitted return package"
+    runner, remote = runner_for(state, tmp_path, monkeypatch)
+    plan = prepare_transfer_plan(state, request, reviewed_metadata_return=True)
+    runner.service.queue(plan["plan_id"], plan["digest"])
+    result = runner.run(plan["plan_id"])
+    if repository_id == "8" and not alter_selection:
+        assert result["status"] == "confirmed", result
+        assert remote.writes == [
+            "/api/v1/repos/org/repo/issues",
+            "/api/v1/repos/org/repo/issues/9/comments",
+        ]
+    else:
+        assert result["status"] == "blocked"
+        assert remote.writes == []
 
 
 @pytest.mark.parametrize("failure", ["wrong-author", "unsupported", "missing-credential"])

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 from gitferry.gitea_comments import (
@@ -12,16 +13,22 @@ from gitferry.gitea_comments import (
     verify_comment_facts,
 )
 from gitferry.operations import OperationExecutor
+from gitferry.plan_diagnostics import bounded_observation
 from gitferry.state_store import (
     IdentityBindingRecord,
     OperationBlocked,
     OperationRecord,
     StateStore,
+    TargetConfirmation,
 )
 
 
 class CommentClient(Protocol):
     authenticated_login: str
+
+    def verify_parent_issue(
+        self, repository: str, issue_index: int, issue_global_id: str
+    ) -> None: ...
 
     def verified_comment(
         self, repository: str, issue_index: int, comment_global_id: str
@@ -105,7 +112,10 @@ def prepare_comment_operation(
             )
         return operation
     if operation.status == "blocked_parent":
-        return state.unblock_parent_operation(operation_id, origin.key.parent_origin_id)
+        try:
+            return state.unblock_parent_operation(operation_id, origin.key.parent_origin_id)
+        except OperationBlocked:
+            return operation
     return operation
 
 
@@ -137,12 +147,16 @@ def preflight_comment_operation(
         ):
             return
         raise OperationBlocked("comment parent has no confirmed target mapping") from None
+    current: dict[str, Any] | None = None
     try:
         if (
             parent.target_repository_scope != operation.target_repository_scope
             or parent.target_issue_index is None
         ):
             raise CommentTargetConflict("parent mapping points at another repository")
+        client.verify_parent_issue(
+            operation.target_repository_scope, parent.target_issue_index, parent.target_global_id
+        )
         try:
             mapping = state.get_object_mapping(operation.origin_id, operation.target_instance_key)
         except KeyError:
@@ -170,16 +184,30 @@ def preflight_comment_operation(
             expected_created_at=mapping.target_native_created_at,
         )
     except CommentTargetConflict as exc:
-        if operation.status != "confirmed":
+        if operation.status == "prepared":
+            evidence: dict[str, Any] = {"expected_parent_origin": parent_origin}
+            if current is not None:
+                author = current.get("user")
+                if (
+                    isinstance(author, Mapping)
+                    and str(author.get("id")) == str(binding.target_account_id)
+                    and author.get("login") == binding.target_login
+                    and isinstance(current.get("body"), str)
+                ):
+                    evidence["observed_state"] = bounded_observation({"body": current["body"]})
             state.mark_operation_conflict(
                 operation_id,
                 conflict_type="comment_target_drift",
                 reason=str(exc),
-                evidence={"expected_parent_origin": parent_origin},
+                evidence=evidence,
             )
         raise OperationBlocked(
             "comment target differs from its expected parent or baseline"
         ) from None
+    if operation.status == "prepared":
+        state.record_operation_observation(
+            operation_id, bounded_observation({"body": current["body"]})
+        )
 
 
 def execute_comment_operation(
@@ -250,16 +278,19 @@ def execute_comment_operation(
     return executor.execute(operation_id, create)
 
 
-def resolve_unknown_comment_operation(
+def verify_unknown_comment_operation(
     state: StateStore,
     client: CommentClient,
     operation_id: str,
     *,
     target_comment_id: str,
-) -> OperationRecord:
+) -> TargetConfirmation:
     operation = state.get_operation(operation_id)
-    if operation.status != "outcome_unknown" or operation.operation_type != "create_comment":
-        raise OperationBlocked("comment operation is not an unknown create awaiting resolution")
+    if operation.status != "outcome_unknown" or operation.operation_type not in (
+        "create_comment",
+        "update_comment",
+    ):
+        raise OperationBlocked("comment operation is not awaiting reconciliation")
     binding = state.get_identity_binding(str(operation.intent["author_binding_id"]))
     if (
         client.authenticated_login != binding.target_login
@@ -274,6 +305,21 @@ def resolve_unknown_comment_operation(
         or parent.target_repository_scope != operation.target_repository_scope
     ):
         raise OperationBlocked("expected parent issue has no matching target mapping")
+    expected_created_at = None
+    if operation.operation_type == "update_comment":
+        mapping = state.get_object_mapping(operation.origin_id, operation.target_instance_key)
+        if (
+            mapping.target_repository_scope != operation.target_repository_scope
+            or mapping.target_global_id != target_comment_id
+            or mapping.target_issue_index != parent.target_issue_index
+        ):
+            raise OperationBlocked("selected comment contradicts the immutable target mapping")
+        expected_created_at = mapping.target_native_created_at
+        if not expected_created_at:
+            raise OperationBlocked("mapped comment has no recorded native creation time")
+    client.verify_parent_issue(
+        operation.target_repository_scope, parent.target_issue_index, parent.target_global_id
+    )
     comment = client.verified_comment(
         operation.target_repository_scope, parent.target_issue_index, target_comment_id
     )
@@ -283,11 +329,33 @@ def resolve_unknown_comment_operation(
         expected_body=str(operation.intent["body"]),
         expected_author_login=binding.target_login,
         expected_author_id=binding.target_account_id,
+        expected_created_at=expected_created_at,
+    )
+    confirmation = confirmation_from_comment(comment, parent.target_issue_index)
+    if confirmation.target_global_id != target_comment_id:
+        raise OperationBlocked("live comment ID differs from the selected target")
+    return confirmation
+
+
+def resolve_unknown_comment_operation(
+    state: StateStore,
+    client: CommentClient,
+    operation_id: str,
+    *,
+    target_comment_id: str,
+    validate_target: Callable[[sqlite3.Connection], None] | None = None,
+) -> OperationRecord:
+    operation = state.get_operation(operation_id)
+    proof = verify_unknown_comment_operation(
+        state, client, operation_id, target_comment_id=target_comment_id
     )
     return state.resolve_unknown_operation(
         operation_id,
-        target_global_id=target_comment_id,
-        target_issue_index=parent.target_issue_index,
+        target_global_id=proof.target_global_id,
+        target_issue_index=proof.target_issue_index,
         observed_intent=operation.intent,
+        observed_state=proof.observed_state,
         evidence="operator-selected comment verified through complete expected-issue listing",
+        target_native_created_at=proof.target_native_created_at,
+        validate_plan=validate_target,
     )

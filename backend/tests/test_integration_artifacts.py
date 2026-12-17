@@ -49,6 +49,17 @@ def test_staging_allowlist_redacts_secrets_and_excludes_payloads(tmp_path: Path)
         "  - cookie: session=browser-secret; gitferry_csrf=also-hidden\nfailed\n",
         encoding="utf-8",
     )
+    worker_failure = {
+        "mode": "apply-joint-a",
+        "exit_code": 1,
+        "exception_type": "HTTPStatusError",
+        "http_status": 403,
+        "frames": [{"file": "git_return_worker.py", "function": "apply_joint_return", "line": 850}],
+    }
+    (results / "work/git-return-worker-failure.json").write_text(
+        json.dumps({**worker_failure, "message": "hidden-worker-credential"}),
+        encoding="utf-8",
+    )
     (results / "work/application-plan-tls/trusted.key").parent.mkdir()
     (results / "work/application-plan-tls/trusted.key").write_text("PRIVATE", encoding="utf-8")
     (results / "package.zip").write_bytes(b"payload")
@@ -80,6 +91,8 @@ def test_staging_allowlist_redacts_secrets_and_excludes_payloads(tmp_path: Path)
         (output / "integration-results/gitea-upgrade-report.json").read_text(encoding="utf-8")
     )
     assert upgrade["status"] == "passed"
+    worker_path = output / "integration-results/work/git-return-worker-failure.json"
+    assert json.loads(worker_path.read_text(encoding="utf-8")) == worker_failure
 
 
 def test_staging_fails_without_results(tmp_path: Path) -> None:

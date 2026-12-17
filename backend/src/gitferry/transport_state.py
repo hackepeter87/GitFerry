@@ -481,6 +481,93 @@ def confirm_import_observation(
         )
 
 
+def record_confirmed_metadata_import(
+    state: StateStore,
+    *,
+    forward_manifest_id: str,
+    forward_digest: str,
+    operation_id: str,
+    label_assignment_operation_id: str | None = None,
+) -> None:
+    """Freeze journal-verified first-import values, even after the replica has changed."""
+    operation = state.get_operation(operation_id)
+    if operation.status != "confirmed" or operation.operation_type not in (
+        "create_issue",
+        "create_comment",
+    ):
+        raise ManifestConflict("metadata import observation requires a confirmed create")
+    with state.read_connection() as connection:
+        row = connection.execute(
+            "SELECT object.facts_json FROM transport_manifests AS manifest "
+            "JOIN transport_manifest_objects AS object USING (manifest_id) "
+            "WHERE manifest.manifest_id = ? AND manifest.digest_sha256 = ? "
+            "AND manifest.direction = 'received' AND manifest.mode = 'forward' "
+            "AND manifest.recipient_instance_key = ? AND object.origin_id = ?",
+            (
+                forward_manifest_id,
+                forward_digest,
+                operation.target_instance_key,
+                operation.origin_id,
+            ),
+        ).fetchone()
+    if row is None:
+        raise ManifestConflict("confirmed create has no matching received forward facts")
+    comparison = json.loads(row["facts_json"])["comparison"]
+    if operation.operation_type == "create_issue":
+        ruleset = "gitea-issue-selected-fields"
+        observed = dict(operation.intent["values"])
+        if label_assignment_operation_id is not None:
+            assignment = state.get_operation(label_assignment_operation_id)
+            if (
+                assignment.status != "confirmed"
+                or assignment.operation_type != "assign_issue_labels"
+                or assignment.origin_id != operation.origin_id
+                or assignment.target_instance_key != operation.target_instance_key
+                or assignment.target_repository_scope != operation.target_repository_scope
+                or assignment.target_global_id != operation.target_global_id
+                or assignment.target_issue_index != operation.target_issue_index
+            ):
+                raise ManifestConflict("issue label assignment is not confirmed for this replica")
+            events = state.operation_evidence(assignment.operation_id)["events"]
+            names = next(
+                (
+                    (event["evidence"] or {}).get("observed_state", {}).get("labels")
+                    for event in reversed(events)
+                    if event["to"] == "confirmed"
+                ),
+                None,
+            )
+            # Old confirmations may only contain label IDs. A later name lookup
+            # cannot establish what was present at import time.
+            if names is None:
+                return
+            observed["labels"] = names
+    else:
+        if label_assignment_operation_id is not None:
+            raise ManifestConflict("normal issue comments have no label assignment")
+        ruleset = "gitea-issue-comment-body"
+        observed = {"body": operation.intent["body"]}
+    if comparison["ruleset"] != ruleset or comparison["ruleset_version"] != 1:
+        raise ManifestConflict("confirmed create uses a different comparison ruleset")
+    mapping = state.get_object_mapping(operation.origin_id, operation.target_instance_key)
+    if (
+        mapping.target_repository_scope != operation.target_repository_scope
+        or mapping.target_global_id != operation.target_global_id
+        or mapping.target_issue_index != operation.target_issue_index
+    ):
+        raise ManifestConflict("confirmed create does not match the local replica")
+    if mapping.target_native_created_at is None:
+        # A legacy, manually confirmed create lacks native readback evidence.
+        return
+    confirm_import_observation(
+        state,
+        forward_manifest_id=forward_manifest_id,
+        origin_identifier=operation.origin_id,
+        observed=observed,
+        target_native_created_at=mapping.target_native_created_at,
+    )
+
+
 def get_import_observation(
     state: StateStore, *, forward_manifest_id: str, origin_identifier: str
 ) -> dict[str, Any]:

@@ -6,7 +6,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -89,6 +89,16 @@ _MAPPING_PRESERVING_OPERATION_TYPES = frozenset(
         "update_label",
         "assign_issue_labels",
         "update_release",
+    }
+)
+RECEIPT_REQUIRED_CREATES = frozenset(
+    {
+        "create_issue",
+        "create_comment",
+        "create_label",
+        "create_release",
+        "upload_attachment",
+        "upload_release_asset",
     }
 )
 
@@ -1055,6 +1065,7 @@ class StateStore:
                 raise OperationBlocked(
                     f"operation {operation_id} cannot be claimed from status {status}"
                 )
+            self._require_plan_dependencies(connection, operation_id)
             now = _now()
             connection.execute(
                 "UPDATE operations SET status = 'executing', executor_id = ?, updated_at = ? "
@@ -1076,44 +1087,127 @@ class StateStore:
             connection.close()
         return self.get_operation(operation_id)
 
-    def block_operation_on_parent(self, operation_id: str, reason: str) -> OperationRecord:
-        """Persist that no child POST was attempted because its parent is unresolved."""
-
-        _require_text(reason, "reason")
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                "SELECT status FROM operations WHERE operation_id = ?", (operation_id,)
-            ).fetchone()
-            if row is None:
-                raise KeyError(f"unknown operation: {operation_id}")
-            if row["status"] == "blocked_parent":
-                connection.commit()
-                return self.get_operation(operation_id)
-            if row["status"] != "prepared":
-                raise OperationBlocked(
-                    f"operation {operation_id} cannot be parent-blocked from {row['status']}"
+    @staticmethod
+    def _require_plan_dependencies(connection: sqlite3.Connection, operation_id: str) -> None:
+        """A reissued step retains constraints that actually halted it."""
+        events = connection.execute(
+            "SELECT evidence_json FROM operation_events WHERE operation_id=? AND "
+            "to_status='blocked_parent' AND reason IN "
+            "('planned dependency requires reconciliation', "
+            "'planned parent operation is not confirmed')",
+            (operation_id,),
+        ).fetchall()
+        dependencies = {
+            dependency
+            for event in events
+            if event["evidence_json"] is not None
+            for dependency in _decode_object(event["evidence_json"])["dependency_operation_ids"]
+        }
+        if any(event["evidence_json"] is None for event in events):
+            # Older journals recorded the halt but did not include its dependency IDs.
+            plans = connection.execute(
+                "SELECT p.document_json FROM transfer_plans AS p "
+                "JOIN plan_steps AS s USING(plan_id) "
+                "WHERE s.operation_id=? AND EXISTS (SELECT 1 FROM plan_events AS e "
+                "WHERE e.plan_id=p.plan_id AND e.to_status IN ('blocked','failed'))",
+                (operation_id,),
+            ).fetchall()
+            dependencies.update(
+                dependency
+                for plan in plans
+                for dependency in _decode_object(plan["document_json"])["dependencies"].get(
+                    operation_id, []
                 )
-            timestamp = _now()
-            connection.execute(
-                "UPDATE operations SET status = 'blocked_parent', error_reason = ?, "
-                "updated_at = ? WHERE operation_id = ?",
-                (reason, timestamp, operation_id),
             )
-            connection.execute(
-                "INSERT INTO operation_events "
-                "(operation_id, from_status, to_status, reason, created_at) "
-                "VALUES (?, 'prepared', 'blocked_parent', ?, ?)",
-                (operation_id, reason, timestamp),
+        # A previous runner can stop after its parent write but before it journals
+        # the child halt. Consider active graphs during that recovery window.
+        dependencies.update(
+            row["operation_id"]
+            for row in connection.execute(
+                "SELECT parent.operation_id FROM transfer_plans AS p "
+                "JOIN plan_steps AS s USING(plan_id) "
+                "JOIN json_each(p.document_json, '$.dependencies') AS d ON d.key=s.operation_id "
+                "JOIN json_each(d.value) AS edge "
+                "JOIN operations AS parent ON parent.operation_id=edge.value "
+                "WHERE s.operation_id=? AND p.status IN ('preflighting','running') "
+                "AND parent.status IN "
+                "('executing','outcome_unknown','conflict','failed','blocked_parent')",
+                (operation_id,),
             )
-            connection.commit()
-        except Exception:
-            if connection.in_transaction:
-                connection.rollback()
-            raise
-        finally:
-            connection.close()
+        )
+        for dependency in sorted(dependencies):
+            parent = connection.execute(
+                "SELECT status FROM operations WHERE operation_id=?", (dependency,)
+            ).fetchone()
+            if parent is None or parent["status"] != "confirmed":
+                raise OperationBlocked(f"previous plan dependency {dependency} is not confirmed")
+
+    @staticmethod
+    def _block_prepared_operation(
+        connection: sqlite3.Connection,
+        operation_id: str,
+        reason: str,
+        *,
+        dependency_operation_ids: tuple[str, ...] = (),
+    ) -> None:
+        row = connection.execute(
+            "SELECT status FROM operations WHERE operation_id = ?", (operation_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown operation: {operation_id}")
+        encoded = (
+            _canonical_json({"dependency_operation_ids": dependency_operation_ids})
+            if dependency_operation_ids
+            else None
+        )
+        if row["status"] == "blocked_parent":
+            if (
+                encoded
+                and connection.execute(
+                    "SELECT 1 FROM operation_events WHERE operation_id=? "
+                    "AND to_status='blocked_parent' AND reason=? AND evidence_json=?",
+                    (operation_id, reason, encoded),
+                ).fetchone()
+                is None
+            ):
+                connection.execute(
+                    "INSERT INTO operation_events "
+                    "(operation_id, from_status, to_status, reason, created_at, evidence_json) "
+                    "VALUES (?, 'blocked_parent', 'blocked_parent', ?, ?, ?)",
+                    (operation_id, reason, _now(), encoded),
+                )
+            return
+        if row["status"] != "prepared":
+            raise OperationBlocked(
+                f"operation {operation_id} cannot be parent-blocked from {row['status']}"
+            )
+        timestamp = _now()
+        connection.execute(
+            "UPDATE operations SET status = 'blocked_parent', error_reason = ?, "
+            "updated_at = ? WHERE operation_id = ?",
+            (reason, timestamp, operation_id),
+        )
+        connection.execute(
+            "INSERT INTO operation_events "
+            "(operation_id, from_status, to_status, reason, created_at, evidence_json) "
+            "VALUES (?, 'prepared', 'blocked_parent', ?, ?, ?)",
+            (
+                operation_id,
+                reason,
+                timestamp,
+                encoded,
+            ),
+        )
+
+    def block_operation_on_parent(
+        self, operation_id: str, reason: str, *, dependency_operation_ids: tuple[str, ...] = ()
+    ) -> OperationRecord:
+        """Persist that no child POST was attempted because its parent is unresolved."""
+        _require_text(reason, "reason")
+        with self.transaction() as connection:
+            self._block_prepared_operation(
+                connection, operation_id, reason, dependency_operation_ids=dependency_operation_ids
+            )
         return self.get_operation(operation_id)
 
     def unblock_parent_operation(self, operation_id: str, parent_origin_id: str) -> OperationRecord:
@@ -1129,6 +1223,7 @@ class StateStore:
                 raise KeyError(f"unknown operation: {operation_id}")
             if operation["status"] != "blocked_parent":
                 raise OperationBlocked(f"operation {operation_id} is not blocked on a parent")
+            self._require_plan_dependencies(connection, operation_id)
             origin = connection.execute(
                 "SELECT parent_origin_id FROM object_origins WHERE origin_id = ?",
                 (operation["origin_id"],),
@@ -1181,6 +1276,7 @@ class StateStore:
                 raise KeyError(f"unknown operation: {operation_id}")
             if operation["status"] != "blocked_parent":
                 raise OperationBlocked(f"operation {operation_id} is not blocked on a parent")
+            self._require_plan_dependencies(connection, operation_id)
             for parent_origin_id in parent_origin_ids:
                 mapping = connection.execute(
                     "SELECT 1 FROM object_mappings WHERE origin_id = ? AND target_instance_key = ?",
@@ -1330,6 +1426,124 @@ class StateStore:
             connection.close()
         return self.get_operation(operation_id)
 
+    def record_verified_create_response(
+        self, operation_id: str, target: TargetConfirmation
+    ) -> None:
+        """Save the identity from this operation's verified response before finalization."""
+        _require_text(target.target_global_id, "target_global_id")
+        proof = _canonical_json(
+            {
+                "target_global_id": target.target_global_id,
+                "target_issue_index": target.target_issue_index,
+                "target_native_created_at": target.target_native_created_at,
+            }
+        )
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT operation_type,status FROM operations WHERE operation_id=?",
+                (operation_id,),
+            ).fetchone()
+            if (
+                row is None
+                or row["status"] != "executing"
+                or row["operation_type"] not in RECEIPT_REQUIRED_CREATES
+            ):
+                raise OperationBlocked("operation cannot record a verified create response")
+            changed = connection.execute(
+                "UPDATE operation_events SET evidence_json=? WHERE event_id=("
+                "SELECT max(event_id) FROM operation_events WHERE operation_id=? "
+                "AND from_status='prepared' AND to_status='executing') AND evidence_json IS NULL",
+                (proof, operation_id),
+            )
+            if changed.rowcount != 1:
+                raise OperationBlocked("operation has no unrecorded execution event")
+
+    @staticmethod
+    def _create_receipt(connection: sqlite3.Connection, operation_id: str) -> dict[str, Any] | None:
+        event = connection.execute(
+            "SELECT evidence_json FROM operation_events WHERE operation_id=? "
+            "AND from_status='prepared' AND to_status='executing' ORDER BY event_id DESC LIMIT 1",
+            (operation_id,),
+        ).fetchone()
+        return _decode_object(event["evidence_json"]) if event and event["evidence_json"] else None
+
+    def has_verified_create_response(self, operation_id: str) -> bool:
+        with self.read_connection() as connection:
+            return self._create_receipt(connection, operation_id) is not None
+
+    @staticmethod
+    def _require_create_receipt(
+        connection: sqlite3.Connection,
+        operation: sqlite3.Row,
+        target_global_id: str,
+        target_issue_index: int | None,
+        target_native_created_at: str | None,
+    ) -> None:
+        if operation["operation_type"] not in RECEIPT_REQUIRED_CREATES:
+            return
+        proof = StateStore._create_receipt(connection, operation["operation_id"])
+        if proof is None:
+            raise OperationBlocked("no verified response identifies the created remote object")
+        if proof != {
+            "target_global_id": target_global_id,
+            "target_issue_index": target_issue_index,
+            "target_native_created_at": target_native_created_at,
+        }:
+            raise MappingConflict("live object differs from the verified create response")
+
+    @staticmethod
+    def _check_reconciliation_mapping(
+        connection: sqlite3.Connection,
+        operation: sqlite3.Row,
+        target_global_id: str,
+        target_issue_index: int | None,
+    ) -> None:
+        origin_id = operation["origin_id"]
+        target = operation["target_instance_key"]
+        scope = operation["target_repository_scope"]
+        existing = connection.execute(
+            "SELECT target_repository_scope, target_global_id, target_issue_index "
+            "FROM object_mappings WHERE origin_id=? AND target_instance_key=?",
+            (origin_id, target),
+        ).fetchone()
+        if operation["operation_type"] in _MAPPING_PRESERVING_OPERATION_TYPES:
+            if existing is None or tuple(existing) != (scope, target_global_id, target_issue_index):
+                raise MappingConflict("reconciliation does not match the immutable target mapping")
+            return
+        assigned = connection.execute(
+            "SELECT 1 FROM object_mappings AS m JOIN object_origins AS o "
+            "ON o.object_type=m.target_object_type WHERE o.origin_id=? "
+            "AND m.target_instance_key=? AND m.target_repository_scope=? "
+            "AND m.target_global_id=?",
+            (origin_id, target, scope, target_global_id),
+        ).fetchone()
+        if existing is not None or assigned is not None:
+            raise MappingConflict("reconciliation target already has an object mapping")
+
+    def check_reconciliation_target(
+        self,
+        operation_id: str,
+        target_global_id: str,
+        target_issue_index: int | None,
+        target_native_created_at: str | None = None,
+    ) -> None:
+        with self.read_connection() as connection:
+            operation = connection.execute(
+                "SELECT * FROM operations WHERE operation_id=?", (operation_id,)
+            ).fetchone()
+            if operation is None or operation["status"] != "outcome_unknown":
+                raise OperationBlocked("operation is not awaiting reconciliation")
+            self._require_create_receipt(
+                connection,
+                operation,
+                target_global_id,
+                target_issue_index,
+                target_native_created_at,
+            )
+            self._check_reconciliation_mapping(
+                connection, operation, target_global_id, target_issue_index
+            )
+
     def resolve_unknown_operation(
         self,
         operation_id: str,
@@ -1339,6 +1553,8 @@ class StateStore:
         observed_intent: Mapping[str, Any],
         evidence: str,
         observed_state: dict[str, Any] | None = None,
+        target_native_created_at: str | None = None,
+        validate_plan: Callable[[sqlite3.Connection], None] | None = None,
     ) -> OperationRecord:
         if not target_global_id:
             raise ValueError("a stable target global id is required for reconciliation")
@@ -1349,6 +1565,8 @@ class StateStore:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            if validate_plan is not None:
+                validate_plan(connection)
             operation = connection.execute(
                 "SELECT * FROM operations WHERE operation_id = ?", (operation_id,)
             ).fetchone()
@@ -1361,20 +1579,17 @@ class StateStore:
                     "observed target content does not exactly match the persisted intent"
                 )
             now = _now()
-            if operation["operation_type"] in _MAPPING_PRESERVING_OPERATION_TYPES:
-                mapping = connection.execute(
-                    "SELECT * FROM object_mappings WHERE origin_id = ? AND target_instance_key = ?",
-                    (operation["origin_id"], operation["target_instance_key"]),
-                ).fetchone()
-                if mapping is None or (
-                    mapping["target_repository_scope"] != operation["target_repository_scope"]
-                    or mapping["target_global_id"] != target_global_id
-                    or mapping["target_issue_index"] != target_issue_index
-                ):
-                    raise MappingConflict(
-                        "reconciliation does not match the immutable target mapping"
-                    )
-            else:
+            self._require_create_receipt(
+                connection,
+                operation,
+                target_global_id,
+                target_issue_index,
+                target_native_created_at,
+            )
+            self._check_reconciliation_mapping(
+                connection, operation, target_global_id, target_issue_index
+            )
+            if operation["operation_type"] not in _MAPPING_PRESERVING_OPERATION_TYPES:
                 origin = connection.execute(
                     "SELECT object_type FROM object_origins WHERE origin_id = ?",
                     (operation["origin_id"],),
@@ -1382,8 +1597,8 @@ class StateStore:
                 connection.execute(
                     "INSERT INTO object_mappings "
                     "(origin_id, target_instance_key, target_repository_scope, target_object_type, "
-                    "target_global_id, target_issue_index, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "target_global_id, target_issue_index, target_native_created_at, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         operation["origin_id"],
                         operation["target_instance_key"],
@@ -1391,6 +1606,7 @@ class StateStore:
                         origin["object_type"],
                         target_global_id,
                         target_issue_index,
+                        target_native_created_at,
                         now,
                     ),
                 )
@@ -1570,6 +1786,29 @@ class StateStore:
             return {"events": events, "conflicts": conflicts}
         finally:
             connection.close()
+
+    def record_operation_observation(self, operation_id: str, observed: dict[str, Any]) -> None:
+        """Store preflight facts separately from intent and the immutable baseline."""
+        encoded = _confirmation_evidence(observed)
+        with self.transaction() as connection:
+            operation = connection.execute(
+                "SELECT status FROM operations WHERE operation_id=?", (operation_id,)
+            ).fetchone()
+            if operation is None or operation["status"] != "prepared":
+                return
+            previous = connection.execute(
+                "SELECT evidence_json FROM operation_events WHERE operation_id=? "
+                "AND reason='verified preflight observation' ORDER BY event_id DESC LIMIT 1",
+                (operation_id,),
+            ).fetchone()
+            if previous is not None and previous["evidence_json"] == encoded:
+                return
+            connection.execute(
+                "INSERT INTO operation_events "
+                "(operation_id, from_status, to_status, reason, evidence_json, created_at) "
+                "VALUES (?, 'prepared', 'prepared', 'verified preflight observation', ?, ?)",
+                (operation_id, encoded, _now()),
+            )
 
     def get_operation(self, operation_id: str) -> OperationRecord:
         row = self._one("SELECT * FROM operations WHERE operation_id = ?", (operation_id,))

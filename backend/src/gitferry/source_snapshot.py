@@ -217,7 +217,7 @@ class _SnapshotReader:
             self.limitations.append("administrative owner teams are excluded")
             return None
         if any(
-            key not in {"repo.code", "repo.issues"} and value != "none"
+            key not in {"repo.code", "repo.issues", "repo.releases"} and value != "none"
             for key, value in units.items()
         ):
             self.limitations.append(
@@ -229,6 +229,7 @@ class _SnapshotReader:
         if (
             effective not in {"read", "write"}
             or units.get("repo.issues") != effective
+            or units.get("repo.releases") not in {None, "none", effective}
             or (permission not in {"none", effective})
         ):
             self.limitations.append("teams with unsupported or split permissions are excluded")
@@ -350,6 +351,16 @@ class _SnapshotReader:
                         "comments": [],
                         "attachments": [],
                     }
+                    if include_labels:
+                        label_ids = [
+                            (str(_id(label.get("id"), "issue label")), label["name"])
+                            for label in issue_labels
+                        ]
+                        if len({identifier for identifier, _ in label_ids}) != len(label_ids):
+                            raise SourceSnapshotError(
+                                "issue label membership repeats a native identifier"
+                            )
+                        issue["label_native_membership"] = sorted(label_ids)
                     if include_attachments:
                         for raw_asset in self._page(
                             f"/repos/{owner}/{name}/issues/{index}/assets", metadata=True

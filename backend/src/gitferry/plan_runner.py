@@ -63,10 +63,15 @@ class _PlanExecutor(OperationExecutor):
         parents = plan["document"]["dependencies"].get(operation_id, [])
         parent_operations = [self.state.get_operation(parent) for parent in parents]
         current = self.state.get_operation(operation_id)
-        if any(parent.status != "confirmed" for parent in parent_operations):
-            if current.status == "prepared":
+        halted = tuple(
+            parent.operation_id for parent in parent_operations if parent.status != "confirmed"
+        )
+        if halted:
+            if current.status in {"prepared", "blocked_parent"}:
                 self.state.block_operation_on_parent(
-                    operation_id, "planned parent operation is not confirmed"
+                    operation_id,
+                    "planned parent operation is not confirmed",
+                    dependency_operation_ids=halted,
                 )
             raise OperationBlocked("planned parent operation is not confirmed")
         if current.status == "blocked_parent" and parent_operations:

@@ -18,7 +18,14 @@ from gitferry.application_package import (
     PackageArtifact,
     PackageError,
     inspect_package,
+    load_package_metadata,
     write_package,
+)
+from gitferry.asset_return import (
+    build_asset_returns,
+    download_asset_member,
+    native_assets,
+    selected_asset_kinds,
 )
 from gitferry.connection_probe import ConnectionUnavailable, LocalReferences, probe_connection
 from gitferry.connection_profiles import ProfileConflict, ProfileService, _identifier
@@ -26,9 +33,13 @@ from gitferry.content_inventory import InventoryDocument, InventoryError, export
 from gitferry.gitea_bundles import GiteaBundleError, GiteaBundlePusher
 from gitferry.gitea_provisioning import ProvisioningTargetConflict, _repository_segments
 from gitferry.inventory_jobs import InventoryJobs
+from gitferry.label_assignment_return import build_assignment_returns, issue_origin_id
+from gitferry.label_return import build_label_return, forward_selects_labels
+from gitferry.metadata_return import build_metadata_return
 from gitferry.operations import OperationExecutor
 from gitferry.package_archive import _rename_noreplace, _sync_directory
 from gitferry.provisioning import BundleIntent
+from gitferry.release_return import build_release_returns, forward_selects_releases
 from gitferry.runtime import RuntimePaths
 from gitferry.source_catalog import _SourceReferences
 from gitferry.source_export_state import record_source_capture
@@ -36,7 +47,7 @@ from gitferry.source_package import build_return_package, build_source_documents
 from gitferry.source_snapshot import SourceSnapshotError, capture_source
 from gitferry.state_codec import canonical_json, now, origin_id
 from gitferry.state_store import StateStore
-from gitferry.transport import write_transport
+from gitferry.transport import ManifestConflict, write_transport
 
 
 class SourceExportConflict(RuntimeError):
@@ -51,7 +62,7 @@ class _Selection(BaseModel):
 
 class _Request(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    version: Literal[1, 2, 3, 4, 5]
+    version: Literal[1, 2, 3, 4, 5, 6]
     mode: Literal["first-import", "return"] = "first-import"
     forward_package_id: str | None = None
     forward_package_digest: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
@@ -76,16 +87,31 @@ def parse_export_request(value: Mapping[str, Any]) -> dict[str, Any]:
         request = _Request.model_validate(value).model_dump()
         if type(value.get("version")) is not int:
             raise ValueError("version must be an integer")
-        if request["version"] == 5:
+        if request["version"] in (5, 6):
             if request["mode"] != "return":
-                raise ValueError("version five is reserved for return packages")
+                raise ValueError("versions five and six are reserved for return packages")
             _identifier(request["forward_package_id"])
             if request["forward_package_digest"] is None:
                 raise ValueError("return export requires the forward package digest")
-            if request["include_metadata"] or request["include_members"]:
-                raise ValueError("return export currently supports Git refs only")
+            if request["version"] == 6 and (
+                request["inventory_id"] is not None or request["inventory_digest"] is not None
+            ):
+                raise ValueError("joint return uses the forward receipt rather than an inventory")
+            if request["include_metadata"] != (request["version"] == 6) or any(
+                request[key]
+                for key in (
+                    "include_members",
+                    "include_lfs",
+                    "include_wiki",
+                    "include_labels",
+                    "include_attachments",
+                    "include_releases",
+                    "include_release_assets",
+                )
+            ):
+                raise ValueError("return selection does not match the supported package version")
         elif request["mode"] != "first-import":
-            raise ValueError("return mode requires version five")
+            raise ValueError("return mode requires version five or six")
         if request["version"] < 5:
             # Preserve the byte- and shape-compatible v1-v4 request contract.
             # Return-only fields were introduced with application package v5 and
@@ -239,7 +265,7 @@ class SourceExports:
     def _inventory(
         self, request: dict[str, Any], *, reobserve: bool = False
     ) -> InventoryDocument | None:
-        if request["version"] in (1, 5):
+        if request["version"] in (1, 5, 6):
             return None  # Existing bounded exports remain explicit legacy selections.
         try:
             service = InventoryJobs(self.state, self.references)
@@ -385,7 +411,7 @@ class SourceExports:
             raise SourceExportConflict("source connection evidence changed")
         token = references.token(profile.credential_ref)
         context, _ = references.tls(profile.ca_ref)
-        if request["version"] == 5:
+        if request["version"] in (5, 6):
             return self._capture_return(
                 job, work, profile.base_url, evidence["login"], token, context
             )
@@ -516,18 +542,7 @@ class SourceExports:
             if request["version"] == 4:
                 from gitferry.gitea_metadata import GiteaMetadataClient
 
-                native_assets: dict[tuple[str, str, str], dict[str, Any]] = {}
-                for repository in snapshot["repositories"]:
-                    scope = repository["repository"]
-                    for issue in repository["issues"]:
-                        for asset in issue["attachments"]:
-                            native_assets[(scope, "attachment", asset["global_id"])] = asset
-                        for comment in issue["comments"]:
-                            for asset in comment["attachments"]:
-                                native_assets[(scope, "attachment", asset["global_id"])] = asset
-                    for release in repository["releases"]:
-                        for asset in release["assets"]:
-                            native_assets[(scope, "release_asset", asset["global_id"])] = asset
+                asset_sources = native_assets(snapshot)
                 (directory / "assets").mkdir(mode=0o700, exist_ok=True)
                 content_client = GiteaMetadataClient(
                     profile.base_url,
@@ -539,22 +554,10 @@ class SourceExports:
                     for item in package["content"]:
                         if item["kind"] not in ("attachment", "release_asset"):
                             continue
-                        source_asset = native_assets[
-                            (item["repository"], item["kind"], item["source_native_id"])
-                        ]
-                        destination = directory / item["file"]["path"]
-                        size, digest, media_type = content_client.download_asset(
-                            {
-                                "uuid": source_asset["uuid"],
-                                "size": source_asset["size"],
-                                "browser_download_url": source_asset["download_url"],
-                            },
-                            destination,
-                            max_bytes=remaining_bytes,
+                        key = (item["repository"], item["kind"], item["source_native_id"])
+                        remaining_bytes -= download_asset_member(
+                            content_client, asset_sources[key], directory, item, remaining_bytes
                         )
-                        remaining_bytes -= size
-                        item["file"].update(size=size, sha256=digest)
-                        item["media_type"] = media_type.split(";", 1)[0]
             observed = capture_source(profile.base_url, token, context, selections, **options)
             if canonical_json(observed) != canonical_json(snapshot):
                 raise SourceExportConflict("selected source data changed while capturing")
@@ -611,7 +614,7 @@ class SourceExports:
         token: str,
         context: ssl.SSLContext,
     ) -> PackageArtifact:
-        """Build v5 only from the admitted forward package and immutable local observations."""
+        """Build return facts from admitted forward bytes, local evidence and a live B capture."""
 
         from gitferry.package_admission import PackageAdmissions
         from gitferry.package_inventory import expected_git_refs, read_inventory
@@ -645,6 +648,9 @@ class SourceExports:
             or forward.document["recipient"]["instance_key"] != request["source_instance_key"]
         ):
             raise SourceExportConflict("return export direction differs from the forward package")
+        # A Git-only return stays byte-compatible with the v5 contract.
+        joint = request.get("version") == 6
+        forward_metadata = load_package_metadata(forward) if joint else None
 
         forward_by_scope = {
             selected["repository"]: selected for selected in forward.document["repositories"]
@@ -749,10 +755,144 @@ class SourceExports:
             forward_package_digest=forward_digest,
             repositories=repositories,
             limitations=[
-                "Git return carries selected ordinary refs only; "
-                "LFS and wiki return are not yet supported."
+                "Git return carries selected ordinary refs only; LFS and wiki return are not yet "
+                "supported."
             ],
         )
+        if forward_metadata is not None:
+            include_labels = forward_selects_labels(forward)
+            include_releases = forward_selects_releases(forward)
+            asset_kinds = selected_asset_kinds(forward)
+            options: dict[str, Any] = {
+                "include_metadata": True,
+                "include_members": False,
+                "include_labels": include_labels,
+                "include_releases": include_releases,
+                "include_attachments": "attachment" in asset_kinds,
+                "include_release_assets": "release_asset" in asset_kinds,
+            }
+            snapshot = capture_source(
+                base_url,
+                token,
+                context,
+                request["repositories"],
+                **options,
+            )
+            carrier, captured = build_source_documents(
+                self.state,
+                snapshot,
+                export_id=job["export_id"],
+                created_at=job["created_at"],
+                source=request["source_instance_key"],
+                recipient=request["recipient_instance_key"],
+                include_metadata=True,
+                include_labels=include_labels,
+                include_releases=include_releases,
+                include_attachments=options["include_attachments"],
+                include_release_assets=options["include_release_assets"],
+            )
+            if captured is None:
+                raise SourceExportConflict("selected metadata capture is unavailable")
+            try:
+                returned_assignments = build_assignment_returns(
+                    self.state, forward, forward_metadata, carrier, captured
+                )
+                returned = build_metadata_return(
+                    self.state,
+                    forward_metadata,
+                    captured,
+                    include_parent_facts=True,
+                    include_origins=frozenset(
+                        issue_origin_id(row["issue_origin"]) for row in returned_assignments
+                    ),
+                )
+                returned_labels = build_label_return(self.state, forward, carrier)
+                returned_releases = build_release_returns(self.state, forward, carrier)
+                returned_assets = []
+                if asset_kinds:
+                    from gitferry.gitea_metadata import GiteaMetadataClient
+
+                    content_client = GiteaMetadataClient(
+                        base_url, username=login, token=token, verify=context
+                    )
+                    with content_client:
+                        returned_assets = build_asset_returns(
+                            self.state,
+                            forward,
+                            carrier,
+                            snapshot,
+                            content_client,
+                            directory,
+                            remaining_bytes,
+                        )
+                    observed = capture_source(
+                        base_url, token, context, request["repositories"], **options
+                    )
+                    if canonical_json(observed) != canonical_json(snapshot):
+                        raise SourceExportConflict(
+                            "selected data changed while capturing return assets"
+                        )
+            except (KeyError, ManifestConflict, PackageError, ValueError) as exc:
+                raise SourceExportConflict(
+                    "return metadata conflicts with the forward copy"
+                ) from exc
+            included_issues = {
+                (
+                    item["origin"]["instance_key"],
+                    item["origin"]["repository"],
+                    item["origin"]["global_id"],
+                )
+                for item in returned["objects"]
+                if item["origin"]["object_type"] == "issue"
+            }
+            descriptor = carrier["metadata"]
+            descriptor["issue_authors"] = [
+                entry
+                for entry in descriptor["issue_authors"]
+                if (
+                    entry["origin"]["instance_key"],
+                    entry["origin"]["repository"],
+                    entry["origin"]["global_id"],
+                )
+                in included_issues
+            ]
+            selected_authors = [item["author"] for item in descriptor["issue_authors"]] + [
+                item["author"]
+                for item in returned["objects"]
+                if item["origin"]["object_type"] == "issue_comment"
+            ]
+            selected_authors.extend(item["author"] for item in returned_releases)
+            author_keys = {
+                (author["realm_key"], author["login"], author["external_id"], author["ou_path"])
+                for author in selected_authors
+            }
+            returned["identity_claims"] = [
+                claim
+                for claim in returned["identity_claims"]
+                if (claim["realm_key"], claim["login"], claim["external_id"], claim["ou_path"])
+                in author_keys
+            ]
+            metadata = write_transport(directory / "metadata", returned)
+            descriptor["digest_sha256"] = metadata.digest_sha256
+            realm_keys = {key[0] for key in author_keys}
+            package.update(
+                schema_version=6,
+                metadata=descriptor,
+                realms=[realm for realm in carrier["realms"] if realm["realm_key"] in realm_keys],
+            )
+            if returned_labels:
+                package["return_labels"] = returned_labels
+            if returned_assignments:
+                package["return_label_assignments"] = returned_assignments
+            if returned_releases:
+                package["return_releases"] = returned_releases
+            if returned_assets:
+                package["return_assets"] = returned_assets
+            package["limitations"].append(
+                "Joint return covers issues, normal comments, selected labels, releases and new "
+                "assets. Original creation times remain separate from native target times. "
+                "Existing binary replacements are unsupported."
+            )
         return write_package(directory, package)
 
 

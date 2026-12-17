@@ -26,7 +26,7 @@ def test_frontend_build_uses_immutable_node_image_and_locked_dependencies() -> N
     content = DOCKERFILE.read_text(encoding="utf-8")
 
     assert re.search(
-        r"^FROM node:24\.14\.0-bookworm-slim@sha256:[0-9a-f]{64} AS frontend-build$",
+        r"^FROM node:24\.24\.0-bookworm-slim@sha256:[0-9a-f]{64} AS frontend-build$",
         content,
         re.MULTILINE,
     )
