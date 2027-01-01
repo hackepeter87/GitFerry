@@ -128,6 +128,31 @@ def test_package_conflicts_are_sanitized(tmp_path: Path, monkeypatch) -> None:
     assert "secret synthetic path" not in response.text
 
 
+def test_stale_package_plan_review_has_safe_re_review_error(tmp_path: Path, monkeypatch) -> None:
+    from gitferry.package_admission import PackagePlanReviewStale
+
+    client, csrf, service = _client(tmp_path, monkeypatch)
+
+    def stale(package_ref: str, **kwargs: object) -> dict[str, object]:
+        raise PackagePlanReviewStale("private synthetic detail")
+
+    service.prepare_plan = stale  # type: ignore[method-assign]
+    with client:
+        response = client.post(
+            "/api/v1/packages/p/prepare-plan",
+            json={
+                "target_instance_key": "t",
+                "profile_revision": 1,
+                "expected_review_digest": "stale-review",
+            },
+            headers={"x-gitferry-csrf": csrf},
+        )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "package_plan_review_stale"
+    assert "Review the package again" in response.json()["error"]["message"]
+    assert "private synthetic detail" not in response.text
+
+
 def test_authenticated_real_admission_does_not_create_operations_or_approve_authors(
     tmp_path: Path, monkeypatch
 ) -> None:

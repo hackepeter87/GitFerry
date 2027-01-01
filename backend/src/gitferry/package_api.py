@@ -18,6 +18,7 @@ from gitferry.auth_api import (
 from gitferry.package_admission import (
     PackageAdmissionConflict,
     PackageAdmissions,
+    PackagePlanReviewStale,
     ReturnBaselineMismatch,
 )
 from gitferry.plan_api import _json_body
@@ -178,6 +179,13 @@ async def _run(
             "return_baseline_mismatch",
             "The return package baseline differs from the original local export. "
             "Verify the original transfer before requesting a corrected return package.",
+        ) from None
+    except PackagePlanReviewStale:
+        raise AuthBoundaryError(
+            409,
+            "package_plan_review_stale",
+            "The package selection or target connection changed. Review the package again "
+            "before preparing a plan. Refresh this page if the target connection changed.",
         ) from None
     except (
         PackageAdmissionConflict,

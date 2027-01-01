@@ -95,6 +95,21 @@ review and acceptance outcome in the delivery issue/PR and Actions artifacts. Th
 records below describe their original scopes; they do not approve later changed code or accept
 the complete 0.2 milestone.
 
+## Desktop return review
+
+At 1024×768 and 1440×900, use a synthetic blocked Git plan and an unresolved metadata operation.
+Use Tab and Enter to open the comparison, verify the baseline and recorded target value, and
+check that Start is disabled for drift. Open reconciliation with Enter, tab to the labeled
+target ID, and exercise both an invalid candidate and the verified candidate. Check visible
+focus, that only verified evidence enables confirmation, and that confirmation returns focus
+to the plan heading and updates the accessible status region.
+
+The real return probe also checks package provenance, the read-only Git observation before
+execution, the original issue/comment PATCH endpoints, the persisted reconciliation timestamp,
+and reuse of the confirmed plan through package review. Record the browser, viewport, fixture
+scope and results in the delivery issue. A synthetic browser fixture is evidence for keyboard
+and presentation behavior. Use the real Gitea report for writes, authorization and durability.
+
 ## Current primary qualification (Issue #68)
 
 Local run `d2c6c4314b7b46bb` passed the report-gated integration suite from fresh scoped volumes

@@ -253,6 +253,50 @@ def test_all_selected_prerequisites_checked_before_first_write(
     assert remote.writes == []
 
 
+def test_successful_git_return_preflight_records_safe_ref_observation(
+    tmp_path: Path,
+) -> None:
+    state, _ = configured_plan(tmp_path)
+    origin = state.register_origin(OriginKey("source", "org/repo", "repository", "synthetic-repo"))
+    operation = state.prepare_operation(
+        operation_id="synthetic-git-ref-preflight",
+        origin_id=origin.id,
+        target_instance_key="target",
+        target_repository_scope="org/repo",
+        operation_type="push_git_ref",
+        mapping_version=1,
+        baseline_id=None,
+        intent={
+            "ref": "refs/heads/main",
+            "old_oid": "a" * 40,
+            "new_oid": "b" * 40,
+            "repository_id": "8",
+            "bundle": {"member": "bundle", "sha256": "c" * 64, "size": 1},
+        },
+    )
+    adapter = object.__new__(GiteaPlanAdapter)
+    adapter.state = state
+    adapter.bundles = SimpleNamespace(
+        preflight_return_ref=lambda *args, **kwargs: {
+            "refs/heads/main": "a" * 40,
+            "refs/tags/v1": "d" * 40,
+        }
+    )
+
+    adapter._preflight_return_ref(operation, "org/repo", set())
+
+    with state.read_connection() as connection:
+        row = connection.execute(
+            "SELECT evidence_json FROM operation_events WHERE operation_id=? "
+            "AND reason='verified preflight observation'",
+            (operation.operation_id,),
+        ).fetchone()
+    assert json.loads(row[0]) == {
+        "observed_state": {"ref": "refs/heads/main", "object_id": "a" * 40}
+    }
+    assert state.get_operation(operation.operation_id).intent["old_oid"] == "a" * 40
+
+
 @pytest.mark.parametrize("check", list(PreflightCheck))
 def test_preflight_diagnostics_are_closed_and_never_include_remote_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check: PreflightCheck

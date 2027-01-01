@@ -538,12 +538,29 @@ def run_source_export_probe() -> dict[str, Any]:
     try:
         with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
             joint_restart = _run_browser(joint_archive, "return-restart", base_url)
+            joint_browser_replay = _run_browser(joint_archive, "return-replay", base_url)
     finally:
         _worker("stop-browser")
     writes_after_restart = docker_service_exec(
         "gitferry-a", ["cat", "/state/source-export/remote-events.jsonl"]
     ).stdout
     joint_no_remote_writes_after_restart = writes_before_restart == writes_after_restart
+    issue_api = f"/api/v1/repos/{REPOSITORY}/issues/"
+    issue_patches = [
+        event
+        for event in a_side_writes()[before_issue_post:]
+        if event["method"] == "PATCH" and event["path"].startswith(issue_api)
+    ]
+    edited_paths = {event["path"] for event in issue_patches}
+    joint_patched_once = (
+        len(issue_patches) == 2
+        and edited_paths
+        == {
+            f"{issue_api}{prepared_a['mapped_issue_index']}",
+            f"{issue_api}comments/{prepared_a['mapped_comment_id']}",
+        }
+        and all(event["status"] in {200, 201} for event in issue_patches)
+    )
     joint_apply = _git_return_worker("gitferry-a", "verify-joint-a")
     joint_replay = _git_return_worker("gitferry-a", "replay-joint-a")
     variants = _return_archive_variants(joint_archive)
@@ -577,7 +594,9 @@ def run_source_export_probe() -> dict[str, Any]:
                 "joint_fault_issue_posts": marked_issue_posts,
                 "joint_blocked_child_count": operator["blocked_child_count"],
                 "joint_restart": joint_restart,
+                "joint_browser_replay": joint_browser_replay,
                 "joint_no_remote_writes_after_restart": joint_no_remote_writes_after_restart,
+                "joint_issue_and_comment_patches": issue_patches,
                 "joint_apply": joint_apply,
                 "joint_replay": joint_replay,
                 "desktop_package_rejections": package_rejections,
@@ -905,12 +924,17 @@ def run_source_export_probe() -> dict[str, Any]:
         and joint_source["source_unreachable"]
         and joint_apply["target_unreachable"]
         and joint_browser["blocked_without_bindings"]
+        and joint_browser["forward_reference_reviewed"]
+        and joint_browser["git_observation_reviewed_before_start"]
+        and joint_browser_replay["same_confirmed_plan"]
         and joint_resume["confirmed"]
+        and joint_resume["announced_confirmation"]
         and joint_apply["plan_id"]
         == joint_browser["plan_id"]
         == joint_recovery["plan_id"]
         == joint_resume["plan_id"]
         == joint_restart["plan_id"]
+        == joint_browser_replay["plan_id"]
         and joint_restart["read_only"]
         and joint_no_remote_writes_after_restart
         and all(
@@ -921,6 +945,7 @@ def run_source_export_probe() -> dict[str, Any]:
                 joint_recovery,
                 joint_resume,
                 joint_restart,
+                joint_browser_replay,
             )
         )
     )
@@ -931,6 +956,7 @@ def run_source_export_probe() -> dict[str, Any]:
     )
     assertions["git_joint_return_desktop_unknown_resolution"] = (
         joint_fault_writes
+        and joint_patched_once
         and operator["verified_create_response"]
         and joint_browser["outcome_unknown"]
         and joint_browser["blocked_parent"]
@@ -1119,6 +1145,15 @@ def run_source_export_probe() -> dict[str, Any]:
             ),
             "no_remote_writes_during_confirmation": joint_recovery_read_only,
             "plan_confirmed": joint_resume["confirmed"],
+            "forward_reference_reviewed": joint_browser["forward_reference_reviewed"],
+            "git_observation_reviewed_before_start": joint_browser[
+                "git_observation_reviewed_before_start"
+            ],
+            "announced_confirmation": joint_resume["announced_confirmation"],
+            "browser_replay_confirmed_without_writes": (
+                joint_browser_replay["same_confirmed_plan"] and joint_no_remote_writes_after_restart
+            ),
+            "issue_and_comment_patched_once": joint_patched_once,
             "read_only_after_restart": joint_no_remote_writes_after_restart,
         },
         "identity_recovery": identity_recovery,
