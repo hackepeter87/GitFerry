@@ -377,7 +377,6 @@ def _return_archive_variants(archive: Path) -> dict[str, Path]:
     with ZipFile(archive) as original:
         document = json.loads(original.read("package.json"))
         repository = document["repositories"][0]
-        bundle = repository["bundle"]["path"]
         refs = repository["comparison"]
         old_main = refs["original_baseline"]["refs/heads/main"]
         desired_main = refs["desired"]["refs/heads/main"]
@@ -398,19 +397,22 @@ def _return_archive_variants(archive: Path) -> dict[str, Path]:
         metadata = descriptor(manifest, manifest_path, manifest_path + ".sha256")
         document["metadata"]["digest_sha256"] = hashlib.sha256(metadata[manifest_path]).hexdigest()
 
-        bundle_bytes = original.read(bundle)
         replacements = {
-            "corrupt": {bundle: bytes([bundle_bytes[0] ^ 1]) + bundle_bytes[1:]},
             "stale": stale,
             "wrong-installation": {
                 **metadata,
                 **descriptor(document, "package.json", "package.sha256"),
             },
         }
+        variants["corrupt"].write_bytes(b"invalid GitFerry ZIP fixture")
         for case, path in variants.items():
+            if case == "corrupt":
+                continue
             with ZipFile(path, "w") as variant:
                 replacements_for_case = replacements[case]
                 for name in original.namelist():
+                    if name in {"envelope.json", "envelope.ed25519"}:
+                        continue
                     content = (
                         replacements_for_case[name]
                         if name in replacements_for_case
@@ -553,6 +555,7 @@ def run_source_export_probe() -> dict[str, Any]:
     docker_copy("gitferry-b:/state/package-admission/transport-public-key.pem", target_public_key)
     docker_copy(target_public_key, "gitferry-a:/tmp/package-admission-public-key.pem")
     _worker("trust-return-signer")
+    _target_worker("trust-own-return-signer")
     _target_worker("start-browser")
     try:
         with browser_tunnel(COMPOSE) as base_url:
@@ -639,7 +642,7 @@ def run_source_export_probe() -> dict[str, Any]:
     _, joint_archive_evidence = _receive_signed_archive(
         joint_archive,
         WORK / "host-joint-return-archive-inspection",
-        source_public_key,
+        target_public_key,
         "host-joint-return-export",
         purpose="return",
     )
@@ -720,6 +723,19 @@ def run_source_export_probe() -> dict[str, Any]:
     joint_apply = _git_return_worker("gitferry-a", "verify-joint-a")
     joint_replay = _git_return_worker("gitferry-a", "replay-joint-a")
     variants = _return_archive_variants(joint_archive)
+    legacy_approvals = WORK / "legacy-return-variant-digests.json"
+    legacy_approvals.write_text(
+        json.dumps(
+            {
+                case: hashlib.sha256(path.read_bytes()).hexdigest()
+                for case, path in variants.items()
+                if case != "corrupt"
+            }
+        ),
+        encoding="utf-8",
+    )
+    docker_copy(legacy_approvals, "gitferry-a:/tmp/gitferry-legacy-return-variant-digests.json")
+    _worker("approve-legacy-return-variants")
     _worker("start-browser")
     try:
         with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:

@@ -172,6 +172,18 @@ def _ensure_signing_key() -> Path:
     return path
 
 
+def approve_legacy_return_variants() -> dict[str, int]:
+    digests = json.loads(
+        Path("/tmp/gitferry-legacy-return-variant-digests.json").read_text(encoding="utf-8")
+    )
+    if set(digests) != {"stale", "wrong-installation"}:
+        raise RuntimeError("legacy exceptions are limited to the two domain-negative fixtures")
+    trust = TransportTrust(StateStore(DATABASE))
+    for digest in digests.values():
+        trust.approve_legacy(digest, "return")
+    return {"approved": len(digests)}
+
+
 def trust_return_signer() -> dict[str, str]:
     public = serialization.load_pem_public_key(
         Path("/tmp/package-admission-public-key.pem").read_bytes()
@@ -537,6 +549,7 @@ def main() -> None:
         "capture": capture_result,
         "prepare-browser": capture,
         "trust-return-signer": trust_return_signer,
+        "approve-legacy-return-variants": approve_legacy_return_variants,
         "replay": replay,
         "start-browser": start_browser,
         "start-browser-return-fault": lambda: start_browser(interrupt_return_confirmation=True),

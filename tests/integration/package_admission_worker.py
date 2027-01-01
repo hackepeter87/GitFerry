@@ -671,6 +671,14 @@ def prepare_browser() -> dict[str, Any]:
     }
 
 
+def trust_own_return_signer() -> dict[str, str]:
+    public = serialization.load_pem_public_key((ROOT / "transport-public-key.pem").read_bytes())
+    if not isinstance(public, Ed25519PublicKey):
+        raise RuntimeError("local return signer public key is invalid")
+    key_id = TransportTrust(StateStore(DATABASE)).trust_signer(public, "return")
+    return {"status": "approved", "purpose": "return", "key_id": key_id}
+
+
 def serve_browser() -> None:
     os.environ.update(
         {
@@ -1212,6 +1220,7 @@ def main() -> None:
         "initial": initial,
         "replay": replay,
         "prepare-browser": prepare_browser,
+        "trust-own-return-signer": trust_own_return_signer,
         "start-browser": start_browser,
         "stop-browser": stop_browser,
         "browser-upload": browser_upload_evidence,
