@@ -29,6 +29,44 @@ def test_runtime_probe_fails_when_installed_python_cannot_load_sqlite(tmp_path: 
     assert result.returncode == 42
 
 
+def test_runtime_probe_distinguishes_bun_from_its_node_compatibility_alias(
+    tmp_path: Path,
+) -> None:
+    node = tmp_path / "node"
+    node.write_text("#!/bin/sh\ncase \"$1\" in -p) printf '1.5.0\\n';; *) exit 42;; esac\n")
+    node.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    bun = tmp_path / "bun"
+    bun.write_text(
+        "#!/bin/sh\ncase \"$1\" in --version) printf '1.5.0\\n';; "
+        "--revision) printf '1.5.0+synthetic\\n';; *) exit 43;; esac\n"
+    )
+    bun.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    module = runpy.run_path(str(SCRIPT))
+    result = subprocess.run(  # noqa: S603 - runs the checked-in probe with synthetic commands
+        ["/bin/sh", "-c", module["PROBE_SCRIPT"]],
+        env={"PATH": str(tmp_path)},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    versions, _ = module["parse_probe"](result.stdout)
+    assert versions["bun"] == "1.5.0"
+    assert versions["bun_revision"] == "1.5.0+synthetic"
+    assert versions["node"] == "not-installed"
+    assert versions["node_openssl"] == "not-installed"
+
+
+def test_runtime_probe_fails_when_node_alias_cannot_be_identified(tmp_path: Path) -> None:
+    node = tmp_path / "node"
+    node.write_text("#!/bin/sh\nprintf 'partial response\\n'; exit 41\n")
+    node.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    probe = runpy.run_path(str(SCRIPT))["PROBE_SCRIPT"]
+    result = subprocess.run(  # noqa: S603 - runs the checked-in probe with a synthetic command
+        ["/bin/sh", "-c", probe], env={"PATH": str(tmp_path)}, check=False, capture_output=True
+    )
+    assert result.returncode == 41
+
+
 def test_default_candidates_match_the_dockerfile_base_tags() -> None:
     dockerfile = DOCKERFILE.read_text(encoding="utf-8")
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
@@ -130,6 +168,8 @@ elif args[:1] == ["run"]:
 os_version=3.25.1
 node=not-installed
 node_openssl=not-installed
+bun=not-installed
+bun_revision=not-installed
 python=Python 3.13.18
 python_openssl=OpenSSL 3.5.10
 python_sqlite=3.54.1
@@ -147,6 +187,8 @@ __PACKAGES_END__""")
 os_version=12
 node=v24.14.0
 node_openssl=3.5.2
+bun=not-installed
+bun_revision=not-installed
 python=Python 3.13.9
 python_openssl=OpenSSL 3.5.2
 python_sqlite=3.46.1

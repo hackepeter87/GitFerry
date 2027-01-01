@@ -22,16 +22,21 @@ def test_runtime_image_contract_is_non_root_persistent_and_health_checked() -> N
     assert "STOPSIGNAL SIGTERM" in content
 
 
-def test_frontend_build_uses_immutable_node_image_and_locked_dependencies() -> None:
+def test_frontend_build_uses_immutable_bun_image_and_locked_dependencies() -> None:
     content = DOCKERFILE.read_text(encoding="utf-8")
 
     assert re.search(
-        r"^FROM node:24\.24\.0-bookworm-slim@sha256:[0-9a-f]{64} AS frontend-build$",
+        r"^FROM oven/bun:1\.5\.0-alpine@sha256:[0-9a-f]{64} AS frontend-build$",
         content,
         re.MULTILINE,
     )
-    assert "RUN npm ci --ignore-scripts" in content
-    assert "RUN npm run build" in content
+    frontend_stage, _ = content.split("\nFROM python:", 1)
+    assert "COPY frontend/package.json frontend/package-lock.json ./" in frontend_stage
+    assert "RUN bun install --frozen-lockfile --ignore-scripts" in frontend_stage
+    assert "RUN bun run --bun build" in frontend_stage
+    assert frontend_stage.index("RUN apk upgrade --no-cache") < frontend_stage.index(
+        "RUN bun install"
+    )
 
 
 def test_runtime_image_contract_binds_version_revision_and_license() -> None:
