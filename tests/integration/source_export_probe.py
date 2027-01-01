@@ -907,7 +907,7 @@ def run_source_export_probe() -> dict[str, Any]:
             and return_replay["transport_trust"]["purpose"] == "return"
             and return_replay["transport_trust"]["key_id"] == return_archive_evidence["key_id"]
             and joint_archive_evidence["purpose"] == "return"
-            and joint_archive_evidence["archive_sha256"] == digest,
+            and joint_archive_evidence["archive_sha256"] == digest
         ),
         "signed_archive_rejections_before_domain_facts": (
             tampered_rejected and unapproved_rejected and wrong_purpose_rejected
