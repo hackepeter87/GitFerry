@@ -16,6 +16,7 @@ import platform
 import random
 import resource
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -47,13 +48,14 @@ def _git(repo: Path, *args: str) -> None:
 
 
 def _allocated_bytes(path: Path) -> int:
-    if not path.exists():
+    try:
+        metadata = path.lstat()
+        total = metadata.st_blocks * 512
+        if stat.S_ISDIR(metadata.st_mode):
+            total += sum(_allocated_bytes(child) for child in path.iterdir())
+    except FileNotFoundError:
+        # The isolated verifier may rename or unlink a part during this sample.
         return 0
-    if path.is_file() or path.is_symlink():
-        return path.lstat().st_blocks * 512
-    total = path.lstat().st_blocks * 512
-    for child in path.iterdir():
-        total += _allocated_bytes(child)
     return total
 
 
