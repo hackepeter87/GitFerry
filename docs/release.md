@@ -147,3 +147,35 @@ The application version is independent of the inner manifest v1/v2, the v6 Git a
 return package and SQLite schema 21. Run the file-only desktop roundtrip, recovery and package
 rejection tests against the retained OCI image. Record the integrated source commit, platform,
 image and offline archive digests, package inventory and checks in Issue #26.
+
+### Opt-in image for a host without getrandom
+
+GitFerry's standard Alpine Git can fail to create temporary files on Linux kernels
+where `getrandom()` returns `ENOSYS`. An opt-in overlay builds the same upstream Git
+release with its `/dev/urandom` backend. It replaces Git and the associated HTTP(S)
+helper while retaining the base image's application version, paths and non-root
+runtime. The base must be an already identified and verified GitFerry OCI image
+with Alpine Git 2.56.1. Use a candidate archive and verify its recorded SHA-256
+before loading it. If the base comes from a registry, use its immutable digest.
+The overlay requires a Docker build frontend supporting `ADD --checksum`.
+
+From the repository root, build this on a current Linux Docker host for the NAS's
+architecture. The example uses a previously loaded, verified local ARM64 archive retagged as
+`gitferry:verified-local`.
+
+```sh
+docker build --platform linux/arm64 \
+  --build-arg GITFERRY_BASE_IMAGE=gitferry:verified-local \
+  -f containers/gitferry-legacy.Dockerfile -t gitferry:legacy-local .
+docker image save -o gitferry-legacy-local.tar gitferry:legacy-local
+```
+
+Record the new image and archive digests. The overlay has its own acceptance
+evidence. To check a pair of existing local images, run the disposable
+`tests/legacy-host/run.sh STOCK_IMAGE COMPATIBILITY_IMAGE` probe. It installs lab
+tools in temporary containers and uses synthetic repositories, loopback HTTPS and
+a temporary state store. Its injected syscall error and reported kernel version
+are a regression test. Actual hardware, DSM and container-engine compatibility
+require a test on the intended host. Use the compatibility image after a normal
+host boot with its kernel random device available. Keep TLS verification enabled.
+Check the Gitea server separately if it also runs Git on the older NAS.

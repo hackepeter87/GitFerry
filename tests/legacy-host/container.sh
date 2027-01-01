@@ -1,0 +1,37 @@
+#!/bin/sh
+set -eu
+
+# Install tooling in the disposable container only, then require identical runtime package revisions.
+apk list --installed --manifest | sort >/tmp/packages-before
+apk add --no-cache gcc musl-dev strace curl openssl >/dev/null
+apk list --installed --manifest | sort >/tmp/packages-after
+comm -23 /tmp/packages-before /tmp/packages-after >/tmp/package-replacements
+if [ -s /tmp/package-replacements ]; then
+  echo "Existing runtime packages were replaced while adding test tooling" >&2
+  cat /tmp/package-replacements >&2
+  exit 1
+fi
+cc -shared -fPIC -O2 /lab/legacy-uname.c -o /tmp/legacy-uname.so -ldl
+chmod a+r /tmp/legacy-uname.so
+
+case "$1" in
+stock)
+  if su -s /bin/sh -c 'cd /tmp; LD_PRELOAD=/tmp/legacy-uname.so strace -f -qq       -e trace=getrandom,openat -e inject=getrandom:error=ENOSYS -o stock-trace.log       /bin/sh -ec "git init -q stock; touch stock/a; git -C stock add a"' gitferry >/tmp/stock.log 2>&1; then
+    echo "Expected the stock Git to fail under injected ENOSYS" >&2
+    exit 1
+  fi
+  grep 'unable to get random bytes for temporary file' /tmp/stock.log
+  grep -q -E 'getrandom.*ENOSYS.*INJECTED' /tmp/stock-trace.log
+  ;;
+compat)
+  su -s /bin/sh -c '/bin/sh /lab/smoke.sh' gitferry
+  su -s /bin/sh -c 'cd /tmp; git init -q compat; touch compat/a; \
+      LD_PRELOAD=/tmp/legacy-uname.so strace -f -qq -e trace=getrandom,openat \
+      -e inject=getrandom:error=ENOSYS -o /tmp/git-add-trace.log git -C compat add a' gitferry
+  grep -q '"/dev/urandom"' /tmp/git-add-trace.log
+  su -s /bin/sh -c 'GITFERRY_LEGACY_PROBE=injected LD_PRELOAD=/tmp/legacy-uname.so       strace -f -qq -e trace=getrandom,openat -e inject=getrandom:error=ENOSYS       -o /tmp/native-trace.log /bin/sh /lab/smoke.sh' gitferry
+  grep -q -E 'getrandom.*ENOSYS.*INJECTED' /tmp/native-trace.log
+  grep -q '"/dev/urandom"' /tmp/native-trace.log
+  ;;
+*) exit 2 ;;
+esac
