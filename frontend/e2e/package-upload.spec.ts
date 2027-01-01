@@ -80,14 +80,25 @@ test("shows cancellation and restarts validation from the retained archive", asy
   expect(resumed).toBe(true);
 });
 
-test("can stop the exact cancelled upload while resumed validation is pending", async ({ page }) => {
+test("enables Stop only after the cancelled upload detail reports validation", async ({ page }) => {
   const cancelled = { ...ready, upload_id: "upload-cancelled", status: "failed", summary: null, error_code: "upload-cancelled" };
   let releaseResume!: () => void;
   const heldResume = new Promise<void>((resolve) => { releaseResume = resolve; });
+  let releaseValidationRead!: () => void;
+  const heldValidationRead = new Promise<void>((resolve) => { releaseValidationRead = resolve; });
   let markResumeStarted!: () => void;
   const resumeStarted = new Promise<void>((resolve) => { markResumeStarted = resolve; });
+  let markValidationReadStarted!: () => void;
+  const validationReadStarted = new Promise<void>((resolve) => { markValidationReadStarted = resolve; });
   let stoppedId = "";
-  await page.route("**/api/v1/package-uploads/upload-cancelled", (route) => route.fulfill({ json: cancelled }));
+  let detailReads = 0;
+  await page.route("**/api/v1/package-uploads/upload-cancelled", async (route) => {
+    detailReads++;
+    if (detailReads === 1) return route.fulfill({ json: cancelled });
+    markValidationReadStarted();
+    await heldValidationRead;
+    await route.fulfill({ json: { ...cancelled, status: "validating", error_code: null } });
+  });
   await page.route("**/api/v1/package-uploads/upload-cancelled/resume", async (route) => {
     markResumeStarted();
     await heldResume;
@@ -101,11 +112,20 @@ test("can stop the exact cancelled upload while resumed validation is pending", 
   await page.getByRole("button", { name: /upload-cancelled/ }).click();
   await page.getByRole("button", { name: "Restart validation" }).click();
   await resumeStarted;
+  await validationReadStarted;
+  await expect(page.getByText("Validation is starting…", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Stop validation" })).toHaveCount(0);
+  releaseValidationRead();
+  await expect(page.getByRole("button", { name: "Stop validation" })).toBeVisible();
   await page.getByRole("button", { name: "Stop validation" }).click();
   await expect(page.getByText("Validation cancelled. The confirmed archive is retained; restart validation to continue.", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Stopping…" })).toBeDisabled();
   expect(stoppedId).toBe("upload-cancelled");
   releaseResume();
+  await page.waitForResponse((response) => response.url().endsWith("/upload-cancelled/resume"));
   await expect(page.getByRole("button", { name: "Stop validation" })).toHaveCount(0);
+  await page.waitForTimeout(600);
+  expect(detailReads).toBe(2);
 });
 
 test("does not offer Stop while rechecking an already ready upload", async ({ page }) => {
@@ -113,7 +133,8 @@ test("does not offer Stop while rechecking an already ready upload", async ({ pa
   const heldResume = new Promise<void>((resolve) => { releaseResume = resolve; });
   let markResumeStarted!: () => void;
   const resumeStarted = new Promise<void>((resolve) => { markResumeStarted = resolve; });
-  await page.route("**/api/v1/package-uploads/upload-01234567-89ab-cdef-0123-456789abcdef", (route) => route.fulfill({ json: ready }));
+  let detailReads = 0;
+  await page.route("**/api/v1/package-uploads/upload-01234567-89ab-cdef-0123-456789abcdef", (route) => { detailReads++; return route.fulfill({ json: ready }); });
   await page.route("**/api/v1/package-uploads/upload-01234567-89ab-cdef-0123-456789abcdef/resume", async (route) => {
     markResumeStarted();
     await heldResume;
@@ -126,6 +147,7 @@ test("does not offer Stop while rechecking an already ready upload", async ({ pa
   await expect(page.getByRole("button", { name: "Stop validation" })).toHaveCount(0);
   releaseResume();
   await expect(page.getByText("Package validation completed.")).toBeVisible();
+  expect(detailReads).toBe(1);
 });
 
 
