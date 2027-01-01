@@ -426,6 +426,66 @@ def test_mount_guard_refusal_preserves_stale_extraction_child(tmp_path, monkeypa
     assert child.is_dir()
 
 
+@pytest.mark.parametrize("phase", ["before", "during", "after"])
+def test_trusted_proof_crash_recovers_owned_staging_and_keeps_unowned_evidence(
+    tmp_path, phase
+) -> None:
+    from gitferry.package_trust import TransportTrust
+
+    service, data = setup(tmp_path)
+    receive(service, data, "proof-recheck")
+    archive_digest = hashlib.sha256(data).hexdigest()
+    TransportTrust(service.state).approve_legacy(archive_digest, "provision")
+    upload_directory = service.paths.work_directory / ".uploads/proof-recheck"
+    unowned = upload_directory / "archive-proof-unowned"
+    unowned.mkdir()
+    unowned_sentinel = unowned / "keep"
+    unowned_sentinel.write_text("synthetic proof evidence")
+
+    program = """
+import os, sys
+from pathlib import Path
+from gitferry import package_archive, package_uploads
+from gitferry.package_uploads import PackageUploads
+from gitferry.runtime import RuntimePaths
+from gitferry.state_store import StateStore
+root=Path(sys.argv[1]); phase=sys.argv[2]; db=root/'state.sqlite3'
+service=PackageUploads(StateStore(db),RuntimePaths(db,root/'packages',root/'work'),require_trust=True)
+if phase=='before':
+    prepare=PackageUploads._prepare_extraction_parent
+    def crash_after_prepare(self,upload_id,**kwargs):
+        value=prepare(self,upload_id,**kwargs)
+        if kwargs.get('purpose')=='proof': os._exit(97)
+        return value
+    PackageUploads._prepare_extraction_parent=crash_after_prepare
+elif phase=='during':
+    package_archive._extract_member=lambda *_args: os._exit(97)
+else:
+    receive=package_uploads.receive_package_archive
+    def crash_after_receive(*args,**kwargs):
+        receive(*args,**kwargs)
+        os._exit(97)
+    package_uploads.receive_package_archive=crash_after_receive
+service.resume('proof-recheck')
+"""
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", program, str(tmp_path), phase],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 97, result.stderr
+
+    proof_parents = list(upload_directory.glob(".gitferry-proof-proof-recheck-*"))
+    assert len(proof_parents) == 1
+    service.require_trust = True
+    result = service.resume("proof-recheck")
+    assert result["status"] == "ready"
+    assert result["summary"]["transport_trust"]["status"] == "legacy"
+    assert [item.name for item in proof_parents[0].iterdir()] == [".owner"]
+    assert unowned_sentinel.read_text() == "synthetic proof evidence"
+
+
 def api(tmp_path: Path) -> tuple[TestClient, PackageUploads, bytes, dict[str, str]]:
     service, data = setup(tmp_path)
     auth = AuthService(service.state)

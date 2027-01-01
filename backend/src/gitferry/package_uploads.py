@@ -341,8 +341,16 @@ class PackageUploads:
             raise UploadConflict("local state identity is unavailable")
         return metadata.st_dev, metadata.st_ino
 
-    def _prepare_extraction_parent(self, upload_id: str) -> Path | None:
-        """Enroll one private package-volume parent and remove only its stale children."""
+    def _prepare_extraction_parent(
+        self,
+        upload_id: str,
+        *,
+        root: Path | None = None,
+        purpose: str = "package",
+    ) -> Path | None:
+        """Enroll one private staging parent and remove only its stale children."""
+        if purpose not in {"package", "proof"}:
+            raise ValueError("unsupported extraction staging purpose")
         with self.state.read_connection() as connection:
             receipt = connection.execute(
                 "SELECT staging_token,staging_db_device,staging_db_inode "
@@ -366,7 +374,7 @@ class PackageUploads:
         ):
             raise UploadConflict("upload extraction ownership is unproven")
 
-        root = self.paths.package_directory
+        root = root or self.paths.package_directory
         root_info = root.lstat()
         if (
             not stat.S_ISDIR(root_info.st_mode)
@@ -374,7 +382,8 @@ class PackageUploads:
             or root_info.st_mode & 0o022
         ):
             raise UploadConflict("package extraction storage is not private")
-        parent = root / f".gitferry-extract-{upload_id}-{token}"
+        parent_prefix = ".gitferry-extract-" if purpose == "package" else ".gitferry-proof-"
+        parent = root / f"{parent_prefix}{upload_id}-{token}"
         try:
             parent.mkdir(mode=0o700)
             _sync_directory(root)
@@ -421,7 +430,7 @@ class PackageUploads:
             os.close(directory_fd)
 
         children = []
-        child_prefix = f".{upload_id}."
+        child_prefix = f".{upload_id}." if purpose == "package" else f".{upload_id}.proof."
         with os.scandir(parent) as entries:
             for entry in entries:
                 if entry.name == marker_name:
@@ -830,6 +839,11 @@ class PackageUploads:
                 raise UploadConflict("package storage is unavailable")
             validate_data_mount(self.paths, root)
             destination = root / upload_id
+            proof_parent = (
+                self._prepare_extraction_parent(upload_id, root=directory, purpose="proof")
+                if self.require_trust
+                else None
+            )
 
             def remember(
                 artifact: PackageArtifact, evidence: ArchiveEvidence | None = None
@@ -871,19 +885,36 @@ class PackageUploads:
                                 )
                             remember(artifact, evidence)
 
-                        with tempfile.TemporaryDirectory(
-                            prefix="archive-proof-", dir=directory
-                        ) as proof_work:
+                        def verify_proof(proof_work: Path, staging_parent: Path | None) -> None:
                             receive_package_archive(
                                 archive,
-                                Path(proof_work) / "verified",
+                                proof_work / "verified",
                                 max_bytes=self.max_bytes,
                                 policy=archive_policy(self.state),
                                 before_trusted_publish=adopt,
                                 before_extract=self._extraction_capacity_callback(
                                     "work", "archive-proof-expansion"
                                 ),
+                                staging_parent=staging_parent,
                             )
+
+                        if proof_parent is None:
+                            with tempfile.TemporaryDirectory(
+                                prefix="archive-proof-", dir=directory
+                            ) as proof_work:
+                                verify_proof(Path(proof_work), None)
+                        else:
+                            proof_work = Path(
+                                tempfile.mkdtemp(prefix=f".{upload_id}.proof.", dir=proof_parent)
+                            )
+                            try:
+                                staging_parent = proof_work / ".extract"
+                                staging_parent.mkdir(mode=0o700)
+                                _sync_directory(proof_work)
+                                verify_proof(proof_work, staging_parent)
+                            finally:
+                                refuse_mounted_subtree(proof_work)
+                                shutil.rmtree(proof_work)
             else:
                 extraction_parent = self._prepare_extraction_parent(upload_id)
                 artifact = receive_package_archive(
