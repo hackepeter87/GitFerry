@@ -743,9 +743,15 @@ test("return-recover verifies a native candidate after restart and confirms loca
   await expect(operation.getByText("Confirmed", { exact: true })).toBeVisible();
 
   await expect(plans.getByText("Waiting for parent — not sent").first()).toBeVisible();
+  await activate(page, operation.getByText("Origin and comparison", { exact: true }));
+  await expect(operation.getByText("Confirmed by explicit reconciliation")).toBeVisible();
+  const auditTime = await operation.locator(
+    'dt:has-text("Confirmed by explicit reconciliation") + dd time',
+  ).getAttribute("datetime");
+  expect(auditTime).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   record({
     plan_id: candidate.plan_id, unknown_after_restart: true, wrong_candidate_rejected: true,
-    target_verified_before_confirmation: true, issue_confirmed: true,
+    target_verified_before_confirmation: true, issue_confirmed: true, reconciliation_recorded_at: auditTime,
   });
 });
 
@@ -791,6 +797,13 @@ test("return-restart reopens durable comparison and results on A without writing
   const row = page.locator(".plan-row").filter({ hasText: selected.round_key });
   await activate(page, row);
   await expect(page.locator(".plan-detail-heading")).toContainText("Confirmed");
+  const reconciledIssue = page.locator(".operation-list > li").filter({ hasText: "create issue" });
+  await activate(page, reconciledIssue.getByText("Origin and comparison", { exact: true }));
+  await expect(reconciledIssue.getByText("Confirmed by explicit reconciliation")).toBeVisible();
+  const auditTime = await reconciledIssue.locator(
+    'dt:has-text("Confirmed by explicit reconciliation") + dd time',
+  ).getAttribute("datetime");
+  expect(auditTime).toMatch(/^\d{4}-\d{2}-\d{2}T/);
   const change = page.locator(".operation-list > li").filter({ hasText: "update issue" });
   await activate(page, change.getByText("Origin and comparison", { exact: true }));
   await expect(change.getByText("Original baseline", { exact: true })).toBeVisible();
@@ -799,5 +812,5 @@ test("return-restart reopens durable comparison and results on A without writing
   await activate(page, row);
   await expect(page.locator(".plan-detail-heading")).toContainText("Confirmed");
   expect(mutations).toEqual([]);
-  record({ read_only: true, plan_id: selected.plan_id });
+  record({ read_only: true, plan_id: selected.plan_id, reconciliation_recorded_at: auditTime });
 });

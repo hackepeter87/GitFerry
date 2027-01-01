@@ -138,6 +138,9 @@ A confirmed plan is a no-op on replay. A new plan ID cannot bypass unknown or co
 journal work for the same origin and target. If Gitea may have accepted a write before local
 confirmation, recovery leaves it `outcome_unknown`; it does not repeat the POST. A dependent
 comment that was never sent remains `blocked_parent`. These statuses are not successful imports.
+After explicit reconciliation, the operation comparison shows the recorded confirmation time
+from the local audit event. It remains visible after a reload or process restart.
+
 Use the existing explicit reconciliation mechanism; comment resolution verifies the expected
 repository, parent, native author ID/login and body. Requeueing does not resolve uncertainty.
 Cancellation does not roll back confirmed writes. No API or CLI plan command can mark unexecuted

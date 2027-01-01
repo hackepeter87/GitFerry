@@ -643,6 +643,7 @@ export interface OperationReview {
   target: { instance: string; repository: string; global_id: string; issue_index: number | null } | null;
   parent: { origin_id: string; origin_global_id: string; target_global_id: string | null } | null;
   observation: { facts: Record<string, unknown>; created_at: string } | null;
+  reconciliation: { created_at: string } | null;
 }
 
 export function getOperationEvidence(planId: string, operationId: string): Promise<OperationReview> {
