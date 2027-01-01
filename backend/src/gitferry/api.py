@@ -39,6 +39,7 @@ from gitferry.runtime import RuntimeStatus, initialize_runtime
 from gitferry.source_export_api import create_source_export_router
 from gitferry.source_export_jobs import SourceExportJobs
 from gitferry.state_migrations import SCHEMA_VERSION
+from gitferry.storage_capacity import preflight_capacity
 from gitferry.transfer_plans import PlanService
 from gitferry.transport_trust_api import create_transport_trust_router
 
@@ -84,6 +85,7 @@ def create_app(
                     application.state.runtime.store,
                     application.state.runtime.paths,
                     require_trust=True,
+                    capacity_check=preflight_capacity,
                 )
                 application.state.inventory_jobs = InventoryJobs(application.state.runtime.store)
                 application.state.plan_worker = BackgroundPlanWorker(

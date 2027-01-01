@@ -1,0 +1,249 @@
+"""Deterministic, read-only capacity preflight for managed storage roots."""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+MAX_CAPACITY_BYTES = (1 << 63) - 1
+DEFAULT_SAFETY_MARGIN_BYTES = 256 * 1024 * 1024
+DEFAULT_SAFETY_MARGIN_PERCENT = 10
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+
+
+class CapacityPreflightError(ValueError):
+    """Capacity inputs or trusted managed storage roots are invalid."""
+
+
+class CapacityShortfallError(RuntimeError):
+    """A preflight report shows that an operation cannot fit its requested volumes."""
+
+    def __init__(self, report: CapacityReport) -> None:
+        self.report = report
+        super().__init__(capacity_shortfall_message(report))
+
+
+@dataclass(frozen=True)
+class CapacityDemand:
+    """Expected temporary or retained growth at one managed runtime path."""
+
+    stage: str
+    label: str
+    path: Path
+    bytes: int
+
+
+@dataclass(frozen=True)
+class CapacityShortfall:
+    """A label-only summary of one volume whose reserve cannot be met."""
+
+    volume: str
+    labels: tuple[str, ...]
+    requested_bytes: int
+    available_bytes: int
+    shortfall_bytes: int
+
+
+@dataclass(frozen=True)
+class FilesystemCapacity:
+    """Label-only per-volume expected growth and conservative available bytes."""
+
+    volume: str
+    labels: tuple[str, ...]
+    expected_growth_bytes: int
+    safety_margin_bytes: int
+    reserved_bytes: int
+    requested_bytes: int
+    available_bytes: int
+
+
+@dataclass(frozen=True)
+class CapacityReport:
+    """A read-only capacity estimate; paths and host device ids are omitted."""
+
+    filesystems: tuple[FilesystemCapacity, ...]
+    shortfalls: tuple[CapacityShortfall, ...]
+
+    @property
+    def fits(self) -> bool:
+        return not self.shortfalls
+
+
+def preflight_capacity(
+    demands: Sequence[CapacityDemand],
+    managed_roots: Mapping[str, Path],
+    reserved_bytes_by_device: Mapping[int, int] | None = None,
+) -> CapacityReport:
+    """Check bounded growth against conservative free space without mutating paths.
+
+    `managed_roots` is a caller-owned mapping from stage names to already provisioned,
+    private directories. Optional reservations are supplied by an existing scheduler or
+    quota adapter, keyed by `st_dev`; this function does not persist reservations. The
+    result is a snapshot: a scheduler must serialize admission and reserve or recheck
+    capacity before starting work, then release its reservation when work ends.
+    """
+    if not isinstance(demands, Sequence) or isinstance(demands, (str, bytes)) or not demands:
+        raise CapacityPreflightError("at least one named capacity demand is required")
+    if not isinstance(managed_roots, Mapping) or not managed_roots:
+        raise CapacityPreflightError("managed storage roots are required")
+
+    roots: dict[str, Path] = {}
+    for stage, root in managed_roots.items():
+        _validate_name(stage, "managed root stage")
+        if not isinstance(root, Path):
+            raise CapacityPreflightError("managed storage roots must be Path values")
+        roots[stage] = _private_directory(root, "managed storage root")
+
+    seen: set[tuple[str, str]] = set()
+    grouped: dict[int, list[tuple[CapacityDemand, int]]] = defaultdict(list)
+    for demand in demands:
+        if not isinstance(demand, CapacityDemand):
+            raise CapacityPreflightError("capacity demands must use CapacityDemand values")
+        _validate_name(demand.stage, "capacity demand stage")
+        _validate_name(demand.label, "capacity demand label")
+        identity = (demand.stage, demand.label)
+        if identity in seen:
+            raise CapacityPreflightError("capacity demand labels must be unique per stage")
+        seen.add(identity)
+        if demand.stage not in roots:
+            raise CapacityPreflightError("capacity demand has no supplied managed root")
+        _bounded_int(demand.bytes, "capacity demand bytes")
+        if not isinstance(demand.path, Path):
+            raise CapacityPreflightError("capacity demand paths must be Path values")
+        path, metadata = _existing_directory(demand.path, "capacity demand path")
+        try:
+            path.relative_to(roots[demand.stage])
+        except ValueError:
+            raise CapacityPreflightError(
+                "capacity demand path is outside its supplied managed root"
+            ) from None
+        volume_available = _available_bytes(path)
+        grouped[metadata.st_dev].append((demand, volume_available))
+
+    reservations = reserved_bytes_by_device or {}
+    if not isinstance(reservations, Mapping):
+        raise CapacityPreflightError("device reservations must be a mapping")
+    for device, amount in reservations.items():
+        _bounded_int(device, "filesystem device id")
+        _bounded_int(amount, "reserved bytes")
+        if device not in grouped and amount:
+            raise CapacityPreflightError("reservation refers to an unrequested filesystem")
+
+    filesystems: list[FilesystemCapacity] = []
+    shortfalls: list[CapacityShortfall] = []
+    for index, (device, items) in enumerate(sorted(grouped.items()), start=1):
+        volume = f"volume-{index}"
+        expected = _sum_bounded((item.bytes for item, _ in items), "expected growth bytes")
+        margin = max(
+            DEFAULT_SAFETY_MARGIN_BYTES,
+            (expected * DEFAULT_SAFETY_MARGIN_PERCENT + 99) // 100,
+        )
+        requested = _sum_bounded((expected, margin), "requested bytes")
+        raw_available = min(available for _, available in items)
+        reserved = reservations.get(device, 0)
+        available = max(0, raw_available - reserved)
+        labels = tuple(sorted(f"{item.stage}:{item.label}" for item, _ in items))
+        filesystems.append(
+            FilesystemCapacity(
+                volume=volume,
+                labels=labels,
+                expected_growth_bytes=expected,
+                safety_margin_bytes=margin,
+                reserved_bytes=reserved,
+                requested_bytes=requested,
+                available_bytes=available,
+            )
+        )
+        if requested > available:
+            shortfalls.append(
+                CapacityShortfall(
+                    volume=volume,
+                    labels=labels,
+                    requested_bytes=requested,
+                    available_bytes=available,
+                    shortfall_bytes=requested - available,
+                )
+            )
+    return CapacityReport(tuple(filesystems), tuple(shortfalls))
+
+
+def capacity_shortfall_message(report: CapacityReport) -> str:
+    """Format bounded, path-free values suitable for an authenticated HTTP error."""
+    details = []
+    for shortfall in report.shortfalls[:4]:
+        labels = ", ".join(shortfall.labels[:4]) or "storage"
+        details.append(
+            f"{labels}: requested {shortfall.requested_bytes} bytes, "
+            f"available {shortfall.available_bytes} bytes, "
+            f"shortfall {shortfall.shortfall_bytes} bytes"
+        )
+    return ("Insufficient local storage: " + "; ".join(details))[:1000]
+
+
+def _validate_name(value: object, description: str) -> None:
+    if not isinstance(value, str) or not _NAME.fullmatch(value):
+        raise CapacityPreflightError(f"invalid {description}")
+
+
+def _bounded_int(value: object, description: str) -> int:
+    if type(value) is not int or value < 0 or value > MAX_CAPACITY_BYTES:
+        raise CapacityPreflightError(f"invalid {description}")
+    return value
+
+
+def _sum_bounded(values: Iterable[int], description: str) -> int:
+    total = 0
+    for value in values:
+        if total > MAX_CAPACITY_BYTES - value:
+            raise CapacityPreflightError(f"{description} exceeds supported bounds")
+        total += value
+    return total
+
+
+def _private_directory(path: Path, description: str) -> Path:
+    resolved, metadata = _existing_directory(path, description)
+    if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+        raise CapacityPreflightError(f"{description} must be privately owned by this runtime")
+    if not metadata.st_mode & stat.S_IWUSR or not os.access(resolved, os.W_OK):
+        raise CapacityPreflightError(f"{description} is not writable")
+    _available_bytes(resolved)
+    return resolved
+
+
+def _existing_directory(path: Path, description: str) -> tuple[Path, os.stat_result]:
+    if not isinstance(path, Path):
+        raise CapacityPreflightError(f"{description} must be a Path")
+    try:
+        if path.is_symlink():
+            raise CapacityPreflightError(f"{description} must not be a symbolic link")
+        resolved = path.resolve(strict=True)
+        metadata = resolved.stat()
+    except CapacityPreflightError:
+        raise
+    except OSError as error:
+        raise CapacityPreflightError(f"{description} is unavailable") from error
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise CapacityPreflightError(f"{description} must be an existing directory")
+    return resolved, metadata
+
+
+def _available_bytes(path: Path) -> int:
+    try:
+        values = os.statvfs(path)
+    except OSError as error:
+        raise CapacityPreflightError("storage volume capacity is unavailable") from error
+    readonly_flag = getattr(os, "ST_RDONLY", 1)
+    if values.f_flag & readonly_flag:
+        raise CapacityPreflightError("storage volume is read-only")
+    blocks_available = _bounded_int(values.f_bavail, "available filesystem blocks")
+    fragment_size = _bounded_int(values.f_frsize, "filesystem fragment size")
+    if fragment_size == 0:
+        raise CapacityPreflightError("filesystem fragment size is unavailable")
+    if blocks_available and fragment_size > MAX_CAPACITY_BYTES // blocks_available:
+        raise CapacityPreflightError("available filesystem bytes exceed supported bounds")
+    return blocks_available * fragment_size

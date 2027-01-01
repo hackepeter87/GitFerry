@@ -14,8 +14,14 @@ from gitferry.auth import AuthService
 from gitferry.operations import ExecutorBusy, OperationExecutor
 from gitferry.package_archive import write_package_archive
 from gitferry.package_uploads import PackageUploads, UploadConflict, UploadLimit
-from gitferry.runtime import RuntimePaths
+from gitferry.runtime import RuntimeContext, RuntimePaths
 from gitferry.state_store import StateStore
+from gitferry.storage_capacity import (
+    CapacityReport,
+    CapacityShortfall,
+    CapacityShortfallError,
+    preflight_capacity,
+)
 from test_application_package import with_metadata
 
 
@@ -28,6 +34,8 @@ def setup(tmp_path: Path, *, limit: int = 1024**2) -> tuple[PackageUploads, byte
     paths = RuntimePaths(tmp_path / "state.sqlite3", tmp_path / "packages", tmp_path / "work")
     paths.package_directory.mkdir()
     paths.work_directory.mkdir()
+    paths.package_directory.chmod(0o700)
+    paths.work_directory.chmod(0o700)
     return PackageUploads(
         StateStore(paths.state_database), paths, max_bytes=limit
     ), archive.read_bytes()
@@ -271,3 +279,188 @@ def test_receive_timeout_releases_executor_and_preserves_failed_receipt(tmp_path
     assert not (service.paths.package_directory / "stalled").exists()
     with OperationExecutor(service.state, "after-timeout"):
         assert all(value == 0 for value in counts(service).values())
+
+
+def test_api_capacity_shortfall_is_507_before_request_body_is_read(tmp_path) -> None:
+    import asyncio
+
+    import httpx
+
+    client, service, data, headers = api(tmp_path)
+    observed_demands = []
+
+    def reject(demands, _roots):
+        observed_demands.extend(demands)
+        labels = tuple(f"{item.stage}:{item.label}" for item in demands)
+        requested = sum(item.bytes for item in demands) + 10
+        return CapacityReport(
+            (),
+            (CapacityShortfall("volume-1", labels, requested, 2, requested - 2),),
+        )
+
+    service.capacity_check = reject
+    body_started = False
+
+    async def body():
+        nonlocal body_started
+        body_started = True
+        yield data
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app),
+            base_url="https://testserver",
+            cookies=client.cookies,
+        ) as asynchronous:
+            return await asynchronous.put(
+                "/api/v1/package-uploads/capacity-blocked", content=body(), headers=headers
+            )
+
+    response = asyncio.run(run())
+    assert response.status_code == 507
+    message = response.json()["error"]["message"]
+    assert "work:incoming-archive" in message
+    assert "requested" in message and "available 2 bytes" in message
+    assert "shortfall" in message and str(tmp_path) not in message
+    assert not body_started
+    assert [item.label for item in observed_demands] == [
+        "incoming-archive",
+        "package-expansion",
+    ]
+    assert service.list() == []
+    with OperationExecutor(service.state, "after-capacity-reject"):
+        pass
+
+
+def test_actual_extraction_growth_is_rechecked_and_replay_does_not_double_count(
+    tmp_path,
+) -> None:
+    service, data = setup(tmp_path)
+    calls = []
+
+    def allow(demands, _roots):
+        calls.append(tuple(demands))
+        return CapacityReport((), ())
+
+    service.capacity_check = allow
+    original = receive(service, data)
+    assert [item.label for item in calls[0]] == [
+        "incoming-archive",
+        "package-expansion",
+    ]
+    assert [item.label for item in calls[1]] == ["package-expansion"]
+
+    calls.clear()
+    assert receive(service, data)["package_digest"] == original["package_digest"]
+    assert len(calls) == 1
+    assert [(item.stage, item.label) for item in calls[0]] == [("work", "incoming-archive")]
+
+
+def test_extraction_recheck_shortfall_fails_without_publishing_or_stale_writer_lease(
+    tmp_path,
+) -> None:
+    service, data = setup(tmp_path)
+    calls = 0
+
+    def allow_then_reject(demands, _roots):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return CapacityReport((), ())
+        labels = tuple(f"{item.stage}:{item.label}" for item in demands)
+        requested = sum(item.bytes for item in demands) + 10
+        return CapacityReport(
+            (),
+            (CapacityShortfall("volume-1", labels, requested, 0, requested),),
+        )
+
+    service.capacity_check = allow_then_reject
+    with pytest.raises(CapacityShortfallError):
+        receive(service, data, "growth-blocked")
+    assert calls == 2
+    assert service.get("growth-blocked")["status"] == "failed"
+    assert not (service.paths.package_directory / "growth-blocked").exists()
+    with OperationExecutor(service.state, "after-growth-reject"):
+        pass
+
+
+def test_trusted_legacy_revalidation_uses_work_growth_without_recharging_package(
+    tmp_path,
+) -> None:
+    from gitferry.package_trust import TransportTrust
+
+    service, data = setup(tmp_path)
+    calls = []
+
+    def allow(demands, _roots):
+        calls.append(tuple(demands))
+        return CapacityReport((), ())
+
+    service.capacity_check = allow
+    original = receive(service, data, "legacy-revalidated")
+    service.require_trust = True
+    TransportTrust(service.state).approve_legacy(hashlib.sha256(data).hexdigest(), "provision")
+    calls.clear()
+
+    result = receive(service, data, "legacy-revalidated")
+
+    assert result["package_digest"] == original["package_digest"]
+    assert [item.label for item in calls[0]] == [
+        "incoming-archive",
+        "archive-proof-expansion",
+    ]
+    assert [(item.stage, item.label) for item in calls[1]] == [("work", "archive-proof-expansion")]
+    assert result["summary"]["transport_trust"]["status"] == "legacy"
+
+
+def test_managed_preflight_rechecks_package_growth_with_real_capacity_math(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    service.capacity_check = preflight_capacity
+    result = receive(service, data, "managed-preflight")
+    assert result["status"] == "ready"
+
+
+def test_managed_application_enables_capacity_preflight_by_default(tmp_path, monkeypatch) -> None:
+    import gitferry.api
+
+    service, _data = setup(tmp_path)
+    monkeypatch.setenv("GITFERRY_RUNTIME_MANAGED", "1")
+    monkeypatch.setattr(
+        gitferry.api,
+        "initialize_runtime",
+        lambda: RuntimeContext(service.paths, service.state),
+    )
+    application = create_app(auth_service=AuthService(service.state))
+
+    with TestClient(application):
+        managed_uploads = application.state.package_uploads
+        assert managed_uploads.capacity_check is preflight_capacity
+
+
+def test_resume_rechecks_remaining_package_growth_before_extraction(tmp_path) -> None:
+    import shutil
+
+    service, data = setup(tmp_path)
+    receive(service, data, "resume-capacity")
+    destination = service.paths.package_directory / "resume-capacity"
+    shutil.rmtree(destination)
+    observed_demands = []
+
+    def reject(demands, _roots):
+        observed_demands.extend(demands)
+        requested = sum(item.bytes for item in demands) + 10
+        labels = tuple(f"{item.stage}:{item.label}" for item in demands)
+        return CapacityReport(
+            (),
+            (CapacityShortfall("volume-1", labels, requested, 0, requested),),
+        )
+
+    service.capacity_check = reject
+    with pytest.raises(CapacityShortfallError):
+        service.resume("resume-capacity")
+    assert [(item.stage, item.label) for item in observed_demands] == [
+        ("package", "package-expansion")
+    ]
+    assert not destination.exists()
+    with OperationExecutor(service.state, "after-resume-capacity-reject"):
+        pass

@@ -24,6 +24,11 @@ from gitferry.package_archive import ArchiveTrustError
 from gitferry.package_uploads import PackageUploads, UploadConflict, UploadLimit
 from gitferry.plan_api import _json_body
 from gitferry.state_store import StateStoreError
+from gitferry.storage_capacity import (
+    CapacityPreflightError,
+    CapacityShortfallError,
+    capacity_shortfall_message,
+)
 
 
 def _service(request: Request) -> PackageUploads:
@@ -42,6 +47,12 @@ def _error(error: Exception) -> AuthBoundaryError:
         return AuthBoundaryError(
             409, "executor_busy", "Another operation is active. Retry this upload later."
         )
+    if isinstance(error, CapacityShortfallError):
+        return AuthBoundaryError(
+            507, "insufficient_storage", capacity_shortfall_message(error.report)
+        )
+    if isinstance(error, CapacityPreflightError):
+        return AuthBoundaryError(503, "storage_unavailable", "Local storage is unavailable")
     if isinstance(error, UploadConflict):
         return AuthBoundaryError(
             409, "upload_conflict", "Upload conflicts with saved evidence or is incomplete"

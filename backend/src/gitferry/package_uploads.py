@@ -7,7 +7,7 @@ import json
 import os
 import tempfile
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -26,6 +26,14 @@ from gitferry.package_trust import archive_policy, record_archive_evidence, veri
 from gitferry.runtime import RuntimePaths
 from gitferry.state_codec import canonical_json, now
 from gitferry.state_store import StateStore
+from gitferry.storage_capacity import (
+    CapacityDemand,
+    CapacityPreflightError,
+    CapacityReport,
+    CapacityShortfallError,
+)
+
+CapacityCheck = Callable[[Sequence[CapacityDemand], Mapping[str, Path]], CapacityReport]
 
 
 class UploadConflict(PackageError):
@@ -44,9 +52,11 @@ class PackageUploads:
         *,
         max_bytes: int | None = None,
         require_trust: bool = False,
+        capacity_check: CapacityCheck | None = None,
     ):
         self.state, self.paths = state, paths
         self.require_trust = require_trust
+        self.capacity_check = capacity_check
         self.max_bytes = (
             max_bytes
             if max_bytes is not None
@@ -103,6 +113,50 @@ class PackageUploads:
                 (code, now(), upload_id),
             )
 
+    def _check_capacity(self, demands: Sequence[CapacityDemand]) -> None:
+        if self.capacity_check is None or not demands:
+            return
+        roots = {
+            "work": self.paths.work_directory,
+            "package": self.paths.package_directory,
+        }
+        selected_roots = {demand.stage: roots[demand.stage] for demand in demands}
+        report = self.capacity_check(demands, selected_roots)
+        if not report.fits:
+            raise CapacityShortfallError(report)
+
+    def _receiving_capacity_demands(
+        self, upload_id: str, archive_size: int
+    ) -> Sequence[CapacityDemand]:
+        demands = [
+            CapacityDemand("work", "incoming-archive", self.paths.work_directory, archive_size)
+        ]
+        destination = self.paths.package_directory / upload_id
+        with self.state.read_connection() as connection:
+            row = connection.execute(
+                "SELECT package_digest FROM package_uploads WHERE upload_id=?", (upload_id,)
+            ).fetchone()
+            has_evidence = (
+                connection.execute(
+                    "SELECT 1 FROM transport_archive_evidence WHERE package_ref=?", (upload_id,)
+                ).fetchone()
+                is not None
+            )
+        retained = destination.exists() and row is not None and row["package_digest"] is not None
+        if not retained and not destination.exists() and not destination.is_symlink():
+            demands.append(
+                CapacityDemand(
+                    "package", "package-expansion", self.paths.package_directory, archive_size
+                )
+            )
+        elif retained and self.require_trust and not has_evidence:
+            demands.append(
+                CapacityDemand(
+                    "work", "archive-proof-expansion", self.paths.work_directory, archive_size
+                )
+            )
+        return demands
+
     @contextmanager
     def receiving(self, upload_id: str, archive_size: int) -> Iterator[UploadSink]:
         _identifier(upload_id)
@@ -110,7 +164,18 @@ class PackageUploads:
             raise UploadLimit("archive size exceeds upload limit")
         # One active application executor, including CLI, remains the supported
         # scope. HTTP body/disk work holds the file lock, never a SQLite transaction.
-        with OperationExecutor(self.state, "upload-" + uuid.uuid4().hex):
+        with OperationExecutor(self.state, "upload-" + uuid.uuid4().hex) as executor:
+            with self.state.read_connection() as connection:
+                row = connection.execute(
+                    "SELECT archive_size FROM package_uploads WHERE upload_id=?", (upload_id,)
+                ).fetchone()
+            if row is not None and row[0] != archive_size:
+                raise UploadConflict("upload ID already has a different declared size")
+            try:
+                self._check_capacity(self._receiving_capacity_demands(upload_id, archive_size))
+            except (CapacityPreflightError, CapacityShortfallError):
+                self.state.end_executor_session(executor.executor_id)
+                raise
             with self.state.transaction() as connection:
                 row = connection.execute(
                     "SELECT archive_size FROM package_uploads WHERE upload_id=?", (upload_id,)
@@ -134,8 +199,10 @@ class PackageUploads:
                 sink = UploadSink(self, upload_id, archive_size, staging, stream)
                 try:
                     yield sink
-                except BaseException:
+                except BaseException as error:
                     self._failed(upload_id, "upload-not-confirmed")
+                    if isinstance(error, (CapacityPreflightError, CapacityShortfallError)):
+                        self.state.end_executor_session(executor.executor_id)
                     raise
                 finally:
                     staging.unlink(missing_ok=True)
@@ -145,8 +212,12 @@ class PackageUploads:
     def resume(
         self, upload_id: str, *, after_publish_hook: Callable[[], None] | None = None
     ) -> dict[str, Any]:
-        with OperationExecutor(self.state, "upload-resume-" + uuid.uuid4().hex):
-            return self._validate(upload_id, after_publish_hook=after_publish_hook)
+        with OperationExecutor(self.state, "upload-resume-" + uuid.uuid4().hex) as executor:
+            try:
+                return self._validate(upload_id, after_publish_hook=after_publish_hook)
+            except (CapacityPreflightError, CapacityShortfallError):
+                self.state.end_executor_session(executor.executor_id)
+                raise
 
     def _validate(
         self, upload_id: str, *, after_publish_hook: Callable[[], None] | None = None
@@ -215,6 +286,16 @@ class PackageUploads:
                                 )
                             remember(artifact, evidence)
 
+                        self._check_capacity(
+                            [
+                                CapacityDemand(
+                                    "work",
+                                    "archive-proof-expansion",
+                                    directory,
+                                    int(job["archive_size"]),
+                                )
+                            ]
+                        )
                         with tempfile.TemporaryDirectory(
                             prefix="archive-proof-", dir=directory
                         ) as work:
@@ -226,6 +307,16 @@ class PackageUploads:
                                 before_trusted_publish=adopt,
                             )
             else:
+                self._check_capacity(
+                    [
+                        CapacityDemand(
+                            "package",
+                            "package-expansion",
+                            root,
+                            int(job["archive_size"]),
+                        )
+                    ]
+                )
                 artifact = receive_package_archive(
                     archive,
                     destination,
