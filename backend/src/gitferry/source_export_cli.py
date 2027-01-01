@@ -22,6 +22,7 @@ from gitferry.state_store import StateStore, StateStoreError
 from gitferry.storage_capacity import (
     CapacityPreflightError,
     CapacityShortfallError,
+    get_transfer_storage_limit,
     preflight_capacity,
 )
 
@@ -99,11 +100,12 @@ def _selection(value: str) -> dict[str, str]:
 def execute(args: argparse.Namespace) -> int:
     try:
         paths = _paths(args.database)
+        enforce_capacity = paths.data_mount is not None or get_transfer_storage_limit() is not None
         service = SourceExports(
             StateStore(args.database),
             paths,
             require_transport_trust=True,
-            capacity_check=preflight_capacity if paths.data_mount is not None else None,
+            capacity_check=preflight_capacity if enforce_capacity else None,
         )
         action = args.export_action
         result: dict[str, Any] | list[dict[str, Any]]

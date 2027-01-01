@@ -30,7 +30,24 @@ there is too little space, the export status reports `export-storage-insufficien
 The captured data stays available, so retry can assemble the archive without
 reading the source again. This check covers archive assembly after capture.
 
-Full retention and measured 30 GB acceptance are separate gates.
+Run the synthetic signed upload measurement in a new local directory:
+
+```sh
+.venv/bin/python tests/integration/measure-storage-stream.py run /path/to/NEW_DIRECTORY
+```
+
+The report records the source commit, platform, peak verifier RSS and sampled
+allocated bytes for 8 MiB and 256 MiB Git payloads. Run from a clean checkout
+when recording commit evidence. The test creates temporary payloads and leaves
+them in the output directory so they can be inspected or removed after saving
+the JSON report. Measured 30 GB acceptance remains a separate gate.
+
+Set `GITFERRY_TRANSFER_STORAGE_MAX_BYTES` to an integer byte limit to also
+cap estimated growth against filesystem occupancy. Preflight applies it once per
+transfer filesystem, including shared package and work roots, and counts the
+space occupied by other processes. The independent state filesystem retains its
+own free-space reserve. The limit is a conservative admission check. Use a
+capacity-limited local filesystem for a hard limit during writes.
 
 ## Keep transfer growth away from durable state
 
@@ -101,7 +118,21 @@ without ownership evidence are preserved. Copying an SQLite database into
 another local state file does not transfer ownership of the original temporary
 parts. The report lists removed and protected candidates and reports failed
 checks without host paths. This command handles incomplete upload parts.
-Retaining and releasing complete archives is a separate lifecycle.
+
+An admitted upload can use **Release redundant ZIP** after one day. This
+explicit action verifies the upload's ownership marker, retained package,
+receipt, signer policy and exact archive digest. Active and unresolved work
+blocks release. The extracted package, detached proof and local receipt remain
+available. The release intent is durable, so retry the same action if the
+process stopped after removing the file. The report counts bytes removed by the
+current action and does not infer a change in filesystem free space.
+
+```sh
+gitferry storage release-ready-archive --database STATE.sqlite3 --upload-id UPLOAD_ID --confirm
+```
+
+Keep the original file outside GitFerry if it is needed as a portable archive.
+The retention action only operates on the receiver's redundant managed copy.
 
 The desktop control also shows available and occupied filesystem capacity,
 current upload limits, the sizing reserve and how many archive verification

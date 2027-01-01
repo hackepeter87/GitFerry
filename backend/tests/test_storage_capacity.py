@@ -21,8 +21,20 @@ def _directory(path: Path) -> Path:
     return path
 
 
-def _statvfs(available: int, *, flags: int = 0, inodes: int | None = None) -> SimpleNamespace:
-    values = {"f_bavail": available, "f_frsize": 1, "f_flag": flags}
+def _statvfs(
+    available: int,
+    *,
+    flags: int = 0,
+    inodes: int | None = None,
+    occupied: int = 100_000,
+) -> SimpleNamespace:
+    values = {
+        "f_bavail": available,
+        "f_bfree": available,
+        "f_blocks": available + occupied,
+        "f_frsize": 1,
+        "f_flag": flags,
+    }
     if inodes is not None:
         values["f_favail"] = inodes
         values["f_files"] = 100
@@ -234,3 +246,105 @@ def test_missing_public_or_escaping_roots_and_invalid_labels_fail_without_creati
             managed_roots={"receive": root},
         )
     assert not missing.exists()
+
+
+def test_transfer_storage_limit_is_applied_once_per_device_and_counts_shared_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITFERRY_TRANSFER_STORAGE_MAX_BYTES", "1000000000")
+    root = _directory(tmp_path / "private-root")
+    work = _directory(root / "work")
+    package = _directory(root / "package")
+    state = _directory(root / "state")
+    devices = {root: 9, work: 9, package: 9, state: 9}
+    available = {path: 10_000_000_000 for path in devices}
+    occupied = {path: 600_000_000 for path in devices}
+
+    def existing(path: Path, _description: str) -> tuple[Path, SimpleNamespace]:
+        resolved = path.resolve()
+        return resolved, SimpleNamespace(
+            st_uid=os.geteuid(), st_mode=stat.S_IFDIR | 0o700, st_dev=devices[resolved]
+        )
+
+    monkeypatch.setattr(capacity, "_existing_directory", existing)
+    monkeypatch.setattr(
+        os,
+        "statvfs",
+        lambda path: _statvfs(
+            available[Path(path).resolve()], occupied=occupied[Path(path).resolve()]
+        ),
+    )
+
+    report = preflight_capacity(
+        [
+            CapacityDemand("work", "incoming", work, 100_000_000),
+            CapacityDemand("package", "expansion", package, 100_000_000),
+            CapacityDemand("state", "journal", state, 10_000_000),
+        ],
+        managed_roots={"work": root, "package": root, "state": root},
+    )
+
+    filesystem = report.filesystems[0]
+    assert filesystem.transfer_storage_limit_bytes == 1_000_000_000
+    assert filesystem.transfer_storage_occupied_bytes == 600_000_000
+    assert filesystem.transfer_storage_available_bytes == 400_000_000
+    assert filesystem.expected_growth_bytes == 210_000_000
+    assert report.fits
+
+
+def test_transfer_limit_rechecks_external_occupancy_and_leaves_state_only_device_unlimited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITFERRY_TRANSFER_STORAGE_MAX_BYTES", "1000000000")
+    root = _directory(tmp_path / "private-root")
+    target = _directory(root / "target")
+    state = _directory(tmp_path / "state-root")
+    devices = {root: 5, target: 5, state: 7}
+    occupied = {root: 700_000_000, target: 700_000_000, state: 900_000_000}
+    monkeypatch.setattr(
+        capacity,
+        "_existing_directory",
+        lambda path, _desc: (
+            path.resolve(),
+            SimpleNamespace(
+                st_uid=os.geteuid(), st_mode=stat.S_IFDIR | 0o700, st_dev=devices[path.resolve()]
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        os,
+        "statvfs",
+        lambda path: _statvfs(10_000_000_000, occupied=occupied[Path(path).resolve()]),
+    )
+
+    first = preflight_capacity(
+        [CapacityDemand("work", "archive", target, 100_000_000)],
+        managed_roots={"work": root},
+    )
+    assert first.fits
+    occupied[root] = occupied[target] = 950_000_000  # another writer filled the volume
+    second = preflight_capacity(
+        [CapacityDemand("work", "archive", target, 100_000_000)],
+        managed_roots={"work": root},
+    )
+    assert not second.fits
+    assert second.shortfalls[0].transfer_storage_shortfall_bytes == 50_000_000
+
+    state_only = preflight_capacity(
+        [CapacityDemand("state", "journal", state, 10_000_000)],
+        managed_roots={"state": state},
+    )
+    assert state_only.fits
+    assert state_only.filesystems[0].transfer_storage_limit_bytes is None
+
+
+@pytest.mark.parametrize("value", ["", " 10", "-1", "1.5", "9223372036854775808"])
+def test_invalid_transfer_storage_limit_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, value: str, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("GITFERRY_TRANSFER_STORAGE_MAX_BYTES", value)
+    root = _directory(tmp_path / "private-root")
+    with pytest.raises(CapacityPreflightError, match="transfer storage byte limit is invalid"):
+        preflight_capacity(
+            [CapacityDemand("work", "archive", root, 1)], managed_roots={"work": root}
+        )

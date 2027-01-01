@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import {
-  ApiError, cleanupStorageRetention, getStorageStatus, type StorageRetentionReport,
-  type StorageStatus,
+  ApiError, cleanupStorageRetention, getStorageStatus, releaseReadyArchive,
+  type ArchiveReleaseResult, type StorageRetentionReport, type StorageStatus,
 } from "./api";
 
 const emit = defineEmits<{ (event: "session-expired"): void }>();
@@ -10,6 +10,8 @@ const busy = ref(false);
 const error = ref("");
 const report = ref<StorageRetentionReport>();
 const storage = ref<StorageStatus>();
+const releaseId = ref("");
+const releaseResult = ref<ArchiveReleaseResult>();
 const observationError = ref("");
 const reasons: Record<string, string> = {
   "ownership-unproven": "Ownership could not be verified",
@@ -56,11 +58,29 @@ async function cleanup(): Promise<void> {
     busy.value = false;
   }
 }
+
+async function releaseArchive(): Promise<void> {
+  const uploadId = releaseId.value.trim();
+  if (!uploadId || !window.confirm(`Release the redundant ZIP for ${uploadId}?`)) return;
+  busy.value = true;
+  error.value = "";
+  releaseResult.value = undefined;
+  try {
+    releaseResult.value = await releaseReadyArchive(uploadId);
+    await observeStorage();
+  } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 401) emit("session-expired");
+    else error.value = cause instanceof ApiError
+      ? cause.message : "The redundant archive could not be released.";
+  } finally {
+    busy.value = false;
+  }
+}
 </script>
 
 <template>
   <section class="storage-retention" aria-labelledby="retention-title">
-    <h2 id="retention-title">Expired upload cleanup</h2>
+    <h2 id="retention-title">Package storage and cleanup</h2>
     <p v-if="observationError" role="alert">{{ observationError }}</p>
     <template v-if="storage">
       <p v-if="storage.isolated_data_mount">Transfer storage is on a separate filesystem from SQLite state.</p>
@@ -73,11 +93,28 @@ async function cleanup(): Promise<void> {
       <p>Upload limit {{ formatBytes(storage.maximum_upload_bytes) }}. Space checks reserve at least
         {{ formatBytes(storage.minimum_reserve_bytes) }} or {{ storage.reserve_percent }}% of estimated growth,
         whichever is greater. {{ storage.archive_evidence_records }} saved archive verification records.</p>
+      <p v-if="storage.transfer_storage_limit_bytes != null">
+        Transfer filesystem occupancy limit {{ formatBytes(storage.transfer_storage_limit_bytes) }}.
+      </p>
     </template>
     <p>Remove incomplete upload parts older than one day, where local ownership can be verified.</p>
     <button type="button" :disabled="busy" @click="cleanup">
       {{ busy ? "Cleaning up…" : "Clean up expired uploads" }}
     </button>
+    <form class="release-form" @submit.prevent="releaseArchive">
+      <p>Release a redundant ZIP after its package is admitted and the saved evidence is verified.</p>
+      <label for="release-upload-id">Ready upload ID</label>
+      <input id="release-upload-id" v-model="releaseId" required :disabled="busy" autocomplete="off">
+      <button type="submit" :disabled="busy || !releaseId.trim()">Release redundant ZIP</button>
+    </form>
+    <p v-if="releaseResult?.status === 'released'" role="status">
+      Archive release confirmed. {{ formatBytes(releaseResult.removed_archive_bytes) }} of ZIP data removed by this action.
+    </p>
+    <p v-else-if="releaseResult?.status === 'blocked'" role="status">
+      {{ releaseResult.reason === "recovery-evidence-protected"
+        ? "Recovery evidence is protected while a transfer needs it."
+        : "This upload is not eligible. The verified package must be admitted and the upload must be at least one day old." }}
+    </p>
     <p v-if="error" role="alert" class="alert">{{ error }}</p>
     <div v-if="report" role="status">
       <p>{{ report.removed.length }} removed, {{ report.protected }} protected, {{ report.failures.length }} kept after safety checks.</p>
@@ -93,4 +130,5 @@ async function cleanup(): Promise<void> {
 <style scoped>
 .storage-retention { margin-top: 1rem; padding: 1rem; border: 1px solid #c6d2c8; }
 .storage-retention p { max-width: 48rem; }
+.release-form { margin-top: 1rem; }
 </style>

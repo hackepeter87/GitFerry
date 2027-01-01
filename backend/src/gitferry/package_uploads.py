@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import stat
 import tempfile
 import uuid
@@ -19,13 +20,14 @@ from gitferry.connection_profiles import _identifier
 from gitferry.operations import OperationExecutor
 from gitferry.package_archive import (
     ArchiveEvidence,
+    ArchiveStorageError,
     ArchiveTrustError,
     _publish_file,
     _sync_directory,
     receive_package_archive,
 )
 from gitferry.package_trust import archive_policy, record_archive_evidence, verify_package_trust
-from gitferry.runtime import RuntimePaths, validate_data_mount
+from gitferry.runtime import RuntimePaths, refuse_mounted_subtree, validate_data_mount
 from gitferry.state_codec import canonical_json, now
 from gitferry.state_store import StateStore
 from gitferry.storage_capacity import (
@@ -212,12 +214,18 @@ class PackageUploads:
 
     @classmethod
     def _ensure_staging_token_at(
-        cls, directory_fd: int, token: str, device: int, inode: int
+        cls,
+        directory_fd: int,
+        token: str,
+        device: int,
+        inode: int,
+        *,
+        marker_name: str = ".incoming.owner",
+        protected_name: str | None = INCOMING_PART_NAME,
     ) -> None:
         if len(token) != 64 or any(character not in "0123456789abcdef" for character in token):
             raise UploadConflict("upload staging ownership is unproven")
-        marker_name = ".incoming.owner"
-        pending_name = f".incoming.owner.{token}.pending"
+        pending_name = f"{marker_name}.{token}.pending"
         expected = (token, device, inode)
         document = f"gitferry-upload-v1\n{device}\n{inode}\n{token}\n".encode("ascii")
         marker = cls._read_staging_marker_at(directory_fd, name=marker_name, allowed_links=(1, 2))
@@ -228,7 +236,9 @@ class PackageUploads:
         except UploadConflict:
             if marker is not None:
                 raise
-            cls._discard_incomplete_pending_marker(directory_fd, pending_name, document)
+            cls._discard_incomplete_pending_marker(
+                directory_fd, pending_name, document, protected_name=protected_name
+            )
             pending = None
         if marker is not None:
             marker_token, marker_identity = marker
@@ -278,21 +288,35 @@ class PackageUploads:
                 follow_symlinks=False,
             )
         except FileExistsError:
-            cls._ensure_staging_token_at(directory_fd, token, device, inode)
+            cls._ensure_staging_token_at(
+                directory_fd,
+                token,
+                device,
+                inode,
+                marker_name=marker_name,
+                protected_name=protected_name,
+            )
             return
         os.unlink(pending_name, dir_fd=directory_fd)
         os.fsync(directory_fd)
 
     @staticmethod
-    def _discard_incomplete_pending_marker(directory_fd: int, name: str, expected: bytes) -> None:
-        # The token-bound pending name is reserved before any upload body opens.
-        # Only a singly linked, private prefix of this DB's marker may be restarted.
-        try:
-            os.stat(INCOMING_PART_NAME, dir_fd=directory_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            raise UploadConflict("upload staging ownership is unproven")
+    def _discard_incomplete_pending_marker(
+        directory_fd: int,
+        name: str,
+        expected: bytes,
+        *,
+        protected_name: str | None = INCOMING_PART_NAME,
+    ) -> None:
+        # A token-bound pending name may be restarted only when it is a private,
+        # singly linked prefix of this database and receipt marker.
+        if protected_name is not None:
+            try:
+                os.stat(protected_name, dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise UploadConflict("upload staging ownership is unproven")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             with os.fdopen(os.open(name, flags, dir_fd=directory_fd), "rb") as stream:
@@ -316,6 +340,161 @@ class PackageUploads:
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise UploadConflict("local state identity is unavailable")
         return metadata.st_dev, metadata.st_ino
+
+    def _prepare_extraction_parent(self, upload_id: str) -> Path | None:
+        """Enroll one private package-volume parent and remove only its stale children."""
+        with self.state.read_connection() as connection:
+            receipt = connection.execute(
+                "SELECT staging_token,staging_db_device,staging_db_inode "
+                "FROM package_uploads WHERE upload_id=?",
+                (upload_id,),
+            ).fetchone()
+        if receipt is None:
+            raise UploadConflict("upload receipt disappeared")
+        token = receipt["staging_token"]
+        device, inode = receipt["staging_db_device"], receipt["staging_db_inode"]
+        if token is None and device is None and inode is None:
+            # Preserve the pre-marker path for old receipts whose ownership was never enrolled.
+            return None
+        if (
+            not isinstance(token, str)
+            or len(token) != 64
+            or any(character not in "0123456789abcdef" for character in token)
+            or type(device) is not int
+            or type(inode) is not int
+            or (device, inode) != self._database_identity()
+        ):
+            raise UploadConflict("upload extraction ownership is unproven")
+
+        root = self.paths.package_directory
+        root_info = root.lstat()
+        if (
+            not stat.S_ISDIR(root_info.st_mode)
+            or root_info.st_uid != os.geteuid()
+            or root_info.st_mode & 0o022
+        ):
+            raise UploadConflict("package extraction storage is not private")
+        parent = root / f".gitferry-extract-{upload_id}-{token}"
+        try:
+            parent.mkdir(mode=0o700)
+            _sync_directory(root)
+        except FileExistsError:
+            pass
+        parent_info = parent.lstat()
+        if (
+            not stat.S_ISDIR(parent_info.st_mode)
+            or parent_info.st_uid != os.geteuid()
+            or parent_info.st_mode & 0o077
+            or parent_info.st_dev != root_info.st_dev
+        ):
+            raise UploadConflict("package extraction parent ownership is unproven")
+
+        marker_name = ".owner"
+        marker_path = parent / marker_name
+        pending_name = f"{marker_name}.{token}.pending"
+        try:
+            marker_path.lstat()
+            marker_exists = True
+        except FileNotFoundError:
+            marker_exists = False
+        if not marker_exists:
+            with os.scandir(parent) as entries:
+                names = {entry.name for entry in entries}
+            if names - {pending_name}:
+                raise UploadConflict("unmarked package extraction parent is not empty")
+
+        directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        directory_fd = os.open(parent, directory_flags)
+        try:
+            self._ensure_staging_token_at(
+                directory_fd,
+                token,
+                device,
+                inode,
+                marker_name=marker_name,
+                protected_name=None,
+            )
+            enrolled = self._read_staging_marker_at(directory_fd, name=marker_name)
+            if enrolled is None or enrolled[0] != (token, device, inode):
+                raise UploadConflict("package extraction parent ownership is unproven")
+        finally:
+            os.close(directory_fd)
+
+        children = []
+        child_prefix = f".{upload_id}."
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if entry.name == marker_name:
+                    continue
+                details = entry.stat(follow_symlinks=False)
+                if (
+                    not entry.name.startswith(child_prefix)
+                    or not stat.S_ISDIR(details.st_mode)
+                    or details.st_uid != os.geteuid()
+                    or details.st_mode & 0o077
+                    or details.st_dev != root_info.st_dev
+                ):
+                    raise UploadConflict("unexpected package extraction staging entry")
+                children.append(Path(entry.path))
+        if len(children) > 8 or not shutil.rmtree.avoids_symlink_attacks:
+            raise UploadConflict("package extraction staging cannot be safely recovered")
+        for child in children:
+            refuse_mounted_subtree(child)
+            shutil.rmtree(child)
+        if children:
+            _sync_directory(parent)
+        return parent
+
+    def _retire_archive_staging_alias(
+        self,
+        directory: Path,
+        archive: Path,
+        staging: Path,
+        *,
+        token: str,
+        database_identity: tuple[int, int],
+        reject_unmatched: bool = False,
+    ) -> None:
+        """Remove only the owned staging name left by an interrupted archive link."""
+        if not (archive.exists() and staging.exists()):
+            return
+        if self._read_staging_token(directory / ".incoming.owner") != (
+            token,
+            *database_identity,
+        ):
+            raise UploadConflict("upload staging ownership is unproven")
+        try:
+            archive_info = archive.lstat()
+            staging_info = staging.lstat()
+        except OSError as exc:
+            raise UploadConflict("upload staging ownership is unavailable") from exc
+        if archive_info.st_dev != staging_info.st_dev or archive_info.st_ino != staging_info.st_ino:
+            if reject_unmatched:
+                raise UploadConflict("upload staging ownership is unproven")
+            return
+        if (
+            not stat.S_ISREG(archive_info.st_mode)
+            or not stat.S_ISREG(staging_info.st_mode)
+            or archive_info.st_uid != os.geteuid()
+            or staging_info.st_uid != os.geteuid()
+            or archive_info.st_mode & 0o077
+            or staging_info.st_mode & 0o077
+            or archive_info.st_nlink != 2
+            or staging_info.st_nlink != 2
+        ):
+            raise UploadConflict("upload staging ownership is unproven")
+        staging.unlink()
+        _sync_directory(directory)
+
+    def _archive_was_released(self, upload_id: str, archive_sha256: str | None) -> bool:
+        if archive_sha256 is None:
+            return False
+        with self.state.read_connection() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM upload_archive_releases WHERE upload_id=? AND archive_sha256=?",
+                (upload_id, archive_sha256),
+            ).fetchone()
+        return row is not None
 
     def _check_capacity(self, demands: Sequence[CapacityDemand]) -> None:
         if self.capacity_check is None or not demands:
@@ -388,6 +567,10 @@ class PackageUploads:
             if row is not None:
                 if row["archive_size"] != archive_size:
                     raise UploadConflict("upload ID already has a different declared size")
+                if row["status"] == "ready" and self._archive_was_released(
+                    upload_id, row["archive_sha256"]
+                ):
+                    raise UploadConflict("released archive cannot be replaced by a PUT")
                 replay_confirmed = row["archive_sha256"] is not None and row["status"] in {
                     "validating",
                     "ready",
@@ -501,6 +684,24 @@ class PackageUploads:
             self._ensure_staging_token(
                 directory, staging_token, staging_db_device, staging_db_inode
             )
+            if replay_confirmed:
+                self._retire_archive_staging_alias(
+                    directory,
+                    confirmed_archive,
+                    staging,
+                    token=staging_token,
+                    database_identity=(staging_db_device, staging_db_inode),
+                    reject_unmatched=True,
+                )
+                if not confirmed_archive.exists() and staging.exists():
+                    if (
+                        not staging.is_file()
+                        or staging.is_symlink()
+                        or _digest(staging, limit=archive_size)
+                        != (archive_size, row["archive_sha256"])
+                    ):
+                        raise UploadConflict("confirmed upload candidate changed")
+                    _publish_file(staging, confirmed_archive)
             if not replay_confirmed:
                 with self.state.transaction() as connection:
                     changed = connection.execute(
@@ -552,6 +753,37 @@ class PackageUploads:
             if job["archive_sha256"] is None:
                 raise UploadConflict("upload incomplete; select the file and retry")
             if not archive.exists() and not archive.is_symlink():
+                if job["status"] == "ready" and self._archive_was_released(
+                    upload_id, job["archive_sha256"]
+                ):
+                    package_root = self.paths.package_directory
+                    destination = package_root / upload_id
+                    if (
+                        package_root.is_symlink()
+                        or not package_root.is_dir()
+                        or destination.is_symlink()
+                        or not destination.is_dir()
+                    ):
+                        raise UploadConflict("released upload package is unavailable")
+                    validate_data_mount(self.paths, package_root)
+                    try:
+                        artifact = inspect_package(destination)
+                    except PackageError as exc:
+                        raise UploadConflict("published package changed") from exc
+                    if artifact.digest_sha256 != job["package_digest"]:
+                        raise UploadConflict("published package changed")
+                    summary = job["summary"] or {}
+                    if self.require_trust:
+                        with self.state.transaction() as connection:
+                            summary["transport_trust"] = verify_package_trust(
+                                self.state, connection, upload_id, artifact
+                            )
+                            connection.execute(
+                                "UPDATE package_uploads SET summary_json=?,updated_at=? "
+                                "WHERE upload_id=? AND status='ready'",
+                                (canonical_json(summary), now(), upload_id),
+                            )
+                    return self.get(upload_id)
                 candidates = (
                     directory / INCOMING_PART_NAME,
                     directory / LEGACY_INCOMING_PART_NAME,
@@ -570,6 +802,24 @@ class PackageUploads:
                 if staging is None:
                     raise UploadConflict("upload candidate changed")
                 _publish_file(staging, archive)
+            with self.state.read_connection() as connection:
+                receipt = connection.execute(
+                    "SELECT staging_token,staging_db_device,staging_db_inode "
+                    "FROM package_uploads WHERE upload_id=?",
+                    (upload_id,),
+                ).fetchone()
+            if receipt is None:
+                raise UploadConflict("upload receipt disappeared")
+            self._retire_archive_staging_alias(
+                directory,
+                archive,
+                directory / INCOMING_PART_NAME,
+                token=receipt["staging_token"] or "",
+                database_identity=(
+                    receipt["staging_db_device"] or 0,
+                    receipt["staging_db_inode"] or 0,
+                ),
+            )
             if _digest(archive, limit=job["archive_size"]) != (
                 job["archive_size"],
                 job["archive_sha256"],
@@ -635,6 +885,7 @@ class PackageUploads:
                                 ),
                             )
             else:
+                extraction_parent = self._prepare_extraction_parent(upload_id)
                 artifact = receive_package_archive(
                     archive,
                     destination,
@@ -645,6 +896,7 @@ class PackageUploads:
                     before_extract=self._extraction_capacity_callback(
                         "package", "package-expansion"
                     ),
+                    staging_parent=extraction_parent,
                 )
             if after_publish_hook is not None:
                 after_publish_hook()
@@ -673,6 +925,8 @@ class PackageUploads:
             code = (
                 "archive-trust-required"
                 if isinstance(exc, ArchiveTrustError)
+                else "storage-unavailable"
+                if isinstance(exc, ArchiveStorageError)
                 else "package-validation-not-confirmed"
             )
             self._failed(upload_id, code)

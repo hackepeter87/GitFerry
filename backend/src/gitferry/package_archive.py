@@ -53,6 +53,10 @@ class ArchiveTrustError(PackageError):
     """The archive did not meet the local transport trust policy."""
 
 
+class ArchiveStorageError(PackageError):
+    """Archive extraction could not complete because local storage failed."""
+
+
 @dataclass(frozen=True)
 class ArchivePolicy:
     lookup: Callable[[str, str], Ed25519PublicKey]
@@ -362,6 +366,7 @@ def receive_package_archive(
     policy: ArchivePolicy | None = None,
     before_trusted_publish: Callable[[PackageArtifact, ArchiveEvidence], None] | None = None,
     before_extract: Callable[[Path, int, int], None] | None = None,
+    staging_parent: Path | None = None,
 ) -> PackageArtifact:
     """Safely receive a stored ZIP archive into a new package directory."""
     if before_trusted_publish is not None and policy is None:
@@ -372,6 +377,18 @@ def receive_package_archive(
         raise PackageError("package destination already exists")
     destination = destination.absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if staging_parent is not None:
+        parent_info = staging_parent.lstat()
+        destination_parent = destination.parent.resolve(strict=True)
+        if (
+            stat.S_ISLNK(parent_info.st_mode)
+            or not stat.S_ISDIR(parent_info.st_mode)
+            or parent_info.st_uid != os.geteuid()
+            or parent_info.st_mode & 0o077
+            or parent_info.st_dev != destination.parent.stat().st_dev
+            or staging_parent.parent.resolve(strict=True) != destination_parent
+        ):
+            raise PackageError("archive staging parent is not a private local directory")
     staging: Path | None = None
     try:
         source_fd = os.open(
@@ -425,7 +442,10 @@ def receive_package_archive(
                     )
                     before_extract(destination.parent, allocated_bytes, allocated_inodes)
                 staging = Path(
-                    tempfile.mkdtemp(prefix=f".{destination.name}.", dir=destination.parent)
+                    tempfile.mkdtemp(
+                        prefix=f".{destination.name}.",
+                        dir=staging_parent if staging_parent is not None else destination.parent,
+                    )
                 )
                 used = [0]
                 for name, info in members.items():
@@ -465,7 +485,11 @@ def receive_package_archive(
         return PackageArtifact(
             destination, artifact.digest_sha256, artifact.document, artifact.files
         )
-    except (OSError, zipfile.BadZipFile, UnicodeError, EOFError) as exc:
+    except OSError as exc:
+        if exc.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", -1)}:
+            raise ArchiveStorageError("package extraction ran out of storage") from exc
+        raise PackageError("invalid package archive") from exc
+    except (zipfile.BadZipFile, UnicodeError, EOFError) as exc:
         raise PackageError("invalid package archive") from exc
     finally:
         if staging is not None:

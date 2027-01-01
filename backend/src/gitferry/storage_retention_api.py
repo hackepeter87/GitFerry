@@ -6,6 +6,7 @@ import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
+from starlette.concurrency import run_in_threadpool
 
 from gitferry.auth_api import (
     AuthBoundaryError,
@@ -15,11 +16,13 @@ from gitferry.auth_api import (
 )
 from gitferry.operations import ExecutorBusy
 from gitferry.package_uploads import PackageUploads
+from gitferry.plan_api import _json_body
 from gitferry.runtime import RuntimeStorageError, validate_data_mount
 from gitferry.state_store import StateStoreError
 from gitferry.storage_capacity import (
     DEFAULT_SAFETY_MARGIN_BYTES,
     DEFAULT_SAFETY_MARGIN_PERCENT,
+    get_transfer_storage_limit,
     storage_usage,
 )
 from gitferry.storage_retention import StorageRetention
@@ -60,6 +63,7 @@ def create_storage_retention_router(settings: AuthCookieSettings) -> APIRouter:
                 "minimum_reserve_bytes": DEFAULT_SAFETY_MARGIN_BYTES,
                 "reserve_percent": DEFAULT_SAFETY_MARGIN_PERCENT,
                 "archive_evidence_records": retained,
+                "transfer_storage_limit_bytes": get_transfer_storage_limit(),
             }
         except (OSError, sqlite3.Error, RuntimeStorageError, StateStoreError, ValueError) as exc:
             raise AuthBoundaryError(
@@ -78,6 +82,26 @@ def create_storage_retention_router(settings: AuthCookieSettings) -> APIRouter:
         except (OSError, sqlite3.Error, RuntimeStorageError, StateStoreError, ValueError) as exc:
             raise AuthBoundaryError(
                 503, "storage_unavailable", "Local storage is unavailable"
+            ) from exc
+
+    @router.post("/release/{upload_id}", dependencies=[Depends(admin_csrf_dependency(settings))])
+    async def release(request: Request, upload_id: str) -> dict[str, Any]:
+        if await _json_body(request):
+            raise AuthBoundaryError(400, "invalid_request", "Release accepts an empty object")
+        uploads = service(request)
+        try:
+            return await run_in_threadpool(
+                StorageRetention(uploads).release_ready_archive, upload_id
+            )
+        except ExecutorBusy as exc:
+            raise AuthBoundaryError(
+                409, "executor_busy", "Another operation is active. Retry later."
+            ) from exc
+        except (OSError, sqlite3.Error, RuntimeStorageError, StateStoreError, ValueError) as exc:
+            raise AuthBoundaryError(
+                409,
+                "archive_release_blocked",
+                "The archive and retained evidence could not be verified",
             ) from exc
 
     return router

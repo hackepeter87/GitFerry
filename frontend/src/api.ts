@@ -710,10 +710,19 @@ export interface StorageStatus {
   minimum_reserve_bytes: number;
   reserve_percent: number;
   archive_evidence_records: number;
+  transfer_storage_limit_bytes: number | null;
 }
+export type ArchiveReleaseResult =
+  | { status: "released"; upload_id: string; removed_archive_bytes: number }
+  | { status: "blocked"; reason: string };
 export function getStorageStatus(): Promise<StorageStatus> {
   return request("/api/v1/storage/retention/status");
 }
 export function cleanupStorageRetention(): Promise<StorageRetentionReport> {
   return request("/api/v1/storage/retention/cleanup", { method: "POST" });
+}
+export function releaseReadyArchive(uploadId: string): Promise<ArchiveReleaseResult> {
+  return request(`/api/v1/storage/retention/release/${encodeURIComponent(uploadId)}`, {
+    method: "POST", body: "{}",
+  });
 }

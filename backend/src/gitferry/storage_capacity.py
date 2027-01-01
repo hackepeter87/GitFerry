@@ -15,6 +15,7 @@ MAX_CAPACITY_BYTES = (1 << 63) - 1
 DEFAULT_SAFETY_MARGIN_BYTES = 256 * 1024 * 1024
 DEFAULT_SAFETY_MARGIN_PERCENT = 10
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_TRANSFER_STORAGE_LIMIT_ENV = "GITFERRY_TRANSFER_STORAGE_MAX_BYTES"
 
 
 class CapacityPreflightError(ValueError):
@@ -52,6 +53,9 @@ class CapacityShortfall:
     requested_inodes: int = 0
     available_inodes: int | None = None
     shortfall_inodes: int = 0
+    transfer_storage_limit_bytes: int | None = None
+    transfer_storage_available_bytes: int | None = None
+    transfer_storage_shortfall_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -67,6 +71,9 @@ class FilesystemCapacity:
     available_bytes: int
     expected_inodes: int = 0
     available_inodes: int | None = None
+    transfer_storage_limit_bytes: int | None = None
+    transfer_storage_occupied_bytes: int | None = None
+    transfer_storage_available_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +96,19 @@ class StorageUsage(TypedDict):
     capacity_bytes: int
     occupied_bytes: int
     available_bytes: int
+
+
+def get_transfer_storage_limit() -> int | None:
+    """Return the optional administrator transfer filesystem occupancy limit in bytes."""
+    raw = os.environ.get(_TRANSFER_STORAGE_LIMIT_ENV)
+    if raw is None:
+        return None
+    if not raw or not raw.isascii() or not raw.isdecimal():
+        raise CapacityPreflightError("transfer storage byte limit is invalid")
+    try:
+        return _bounded_int(int(raw, 10), "transfer storage byte limit")
+    except CapacityPreflightError:
+        raise CapacityPreflightError("transfer storage byte limit is invalid") from None
 
 
 def storage_usage(managed_roots: Mapping[str, Path]) -> list[StorageUsage]:
@@ -145,7 +165,8 @@ def preflight_capacity(
         roots[stage] = _private_directory(root, "managed storage root")
 
     seen: set[tuple[str, str]] = set()
-    grouped: dict[int, list[tuple[CapacityDemand, int, int | None]]] = defaultdict(list)
+    grouped: dict[int, list[tuple[CapacityDemand, int, int | None, int]]] = defaultdict(list)
+    transfer_limit = get_transfer_storage_limit()
     for demand in demands:
         if not isinstance(demand, CapacityDemand):
             raise CapacityPreflightError("capacity demands must use CapacityDemand values")
@@ -168,8 +189,8 @@ def preflight_capacity(
             raise CapacityPreflightError(
                 "capacity demand path is outside its supplied managed root"
             ) from None
-        volume_available, volume_inodes = _available_capacity(path)
-        grouped[metadata.st_dev].append((demand, volume_available, volume_inodes))
+        volume_available, volume_inodes, occupied_bytes = _filesystem_capacity(path)
+        grouped[metadata.st_dev].append((demand, volume_available, volume_inodes, occupied_bytes))
 
     reservations = reserved_bytes_by_device or {}
     if not isinstance(reservations, Mapping):
@@ -184,24 +205,33 @@ def preflight_capacity(
     shortfalls: list[CapacityShortfall] = []
     for index, (device, items) in enumerate(sorted(grouped.items()), start=1):
         volume = f"volume-{index}"
-        expected = _sum_bounded((item.bytes for item, _, _ in items), "expected growth bytes")
+        expected = _sum_bounded((item.bytes for item, _, _, _ in items), "expected growth bytes")
         expected_inodes = _sum_bounded(
-            (item.inodes for item, _, _ in items), "expected growth inodes"
+            (item.inodes for item, _, _, _ in items), "expected growth inodes"
         )
         margin = max(
             DEFAULT_SAFETY_MARGIN_BYTES,
             (expected * DEFAULT_SAFETY_MARGIN_PERCENT + 99) // 100,
         )
         requested = _sum_bounded((expected, margin), "requested bytes")
-        raw_available = min(available for _, available, _ in items)
-        inode_observations = [value for _, _, value in items if value is not None]
+        raw_available = min(available for _, available, _, _ in items)
+        inode_observations = [value for _, _, value, _ in items if value is not None]
         available_inodes = min(inode_observations) if inode_observations else None
         reserved = reservations.get(device, 0)
         available = max(0, raw_available - reserved)
+        transfer_device = any(item.stage in {"package", "work"} for item, _, _, _ in items)
+        transfer_occupied = (
+            max(occupied for _, _, _, occupied in items) if transfer_device else None
+        )
+        transfer_available = (
+            max(0, transfer_limit - transfer_occupied)
+            if transfer_device and transfer_limit is not None and transfer_occupied is not None
+            else None
+        )
         inode_shortfall = (
             max(0, expected_inodes - available_inodes) if available_inodes is not None else 0
         )
-        labels = tuple(sorted(f"{item.stage}:{item.label}" for item, _, _ in items))
+        labels = tuple(sorted(f"{item.stage}:{item.label}" for item, _, _, _ in items))
         filesystems.append(
             FilesystemCapacity(
                 volume=volume,
@@ -213,9 +243,15 @@ def preflight_capacity(
                 available_bytes=available,
                 expected_inodes=expected_inodes,
                 available_inodes=available_inodes,
+                transfer_storage_limit_bytes=(transfer_limit if transfer_device else None),
+                transfer_storage_occupied_bytes=transfer_occupied,
+                transfer_storage_available_bytes=transfer_available,
             )
         )
-        if requested > available or inode_shortfall > 0:
+        transfer_shortfall = (
+            max(0, expected - transfer_available) if transfer_available is not None else 0
+        )
+        if requested > available or inode_shortfall > 0 or transfer_shortfall > 0:
             shortfalls.append(
                 CapacityShortfall(
                     volume=volume,
@@ -226,6 +262,9 @@ def preflight_capacity(
                     requested_inodes=expected_inodes,
                     available_inodes=available_inodes,
                     shortfall_inodes=inode_shortfall,
+                    transfer_storage_limit_bytes=(transfer_limit if transfer_device else None),
+                    transfer_storage_available_bytes=transfer_available,
+                    transfer_storage_shortfall_bytes=transfer_shortfall,
                 )
             )
     return CapacityReport(tuple(filesystems), tuple(shortfalls))
@@ -248,6 +287,12 @@ def capacity_shortfall_message(report: CapacityReport) -> str:
                 f"requested {shortfall.requested_inodes} inodes, "
                 f"available {shortfall.available_inodes} inodes, "
                 f"shortfall {shortfall.shortfall_inodes} inodes"
+            )
+        if shortfall.transfer_storage_shortfall_bytes:
+            shortages.append(
+                f"transfer storage budget {shortfall.transfer_storage_limit_bytes} bytes, "
+                f"remaining {shortfall.transfer_storage_available_bytes} bytes, "
+                f"shortfall {shortfall.transfer_storage_shortfall_bytes} bytes"
             )
         details.append(f"{labels}: " + "; ".join(shortages))
     return ("Insufficient local storage: " + "; ".join(details))[:1000]
@@ -301,6 +346,11 @@ def _existing_directory(path: Path, description: str) -> tuple[Path, os.stat_res
 
 
 def _available_capacity(path: Path) -> tuple[int, int | None]:
+    available, inodes, _ = _filesystem_capacity(path)
+    return available, inodes
+
+
+def _filesystem_capacity(path: Path) -> tuple[int, int | None, int]:
     try:
         values = os.statvfs(path)
     except OSError as error:
@@ -324,4 +374,11 @@ def _available_capacity(path: Path) -> tuple[int, int | None]:
         and 0 <= free_inodes_value <= min(total_inodes, MAX_CAPACITY_BYTES)
         else None
     )
-    return blocks_available * fragment_size, free_inodes
+    total_blocks = _bounded_int(values.f_blocks, "filesystem blocks")
+    free_blocks = _bounded_int(values.f_bfree, "free filesystem blocks")
+    if free_blocks > total_blocks:
+        raise CapacityPreflightError("filesystem block usage is unavailable")
+    occupied_blocks = total_blocks - free_blocks
+    if occupied_blocks and fragment_size > MAX_CAPACITY_BYTES // occupied_blocks:
+        raise CapacityPreflightError("occupied filesystem bytes exceed supported bounds")
+    return blocks_available * fragment_size, free_inodes, occupied_blocks * fragment_size

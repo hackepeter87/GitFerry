@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -172,6 +173,259 @@ else:
     assert all(value == 0 for value in counts(service).values())
 
 
+@pytest.mark.parametrize("boundary", ["before-link", "after-link"])
+def test_confirmed_upload_recovers_across_archive_link_boundaries(tmp_path, boundary) -> None:
+    service, data = setup(tmp_path)
+    program = """
+import os, sys
+from pathlib import Path
+from gitferry import package_archive, package_uploads
+from gitferry.package_uploads import PackageUploads
+from gitferry.runtime import RuntimePaths
+from gitferry.state_store import StateStore
+root=Path(sys.argv[1]); db=root/'state.sqlite3'
+service=PackageUploads(StateStore(db),RuntimePaths(db,root/'packages',root/'work'))
+data=(root/'source.zip').read_bytes()
+if sys.argv[2]=='before-link':
+    package_uploads._publish_file=lambda *_args: os._exit(92)
+else:
+    link=os.link
+    def crash_after_link(source,destination,*args,**kwargs):
+        result=link(source,destination,*args,**kwargs)
+        if Path(destination).name=='archive.zip': os._exit(93)
+        return result
+    package_archive.os.link=crash_after_link
+with service.receiving('boundary',len(data)) as sink:
+    sink.write(data)
+    sink.finish()
+"""
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", program, str(tmp_path), boundary],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )  # noqa: S603
+    assert result.returncode == (92 if boundary == "before-link" else 93), result.stderr
+    if boundary == "before-link":
+        # An identical retry must preserve and recover the DB-confirmed staging bytes.
+        assert receive(service, data, "boundary")["status"] == "ready"
+    else:
+        assert service.resume("boundary")["status"] == "ready"
+    assert (service.paths.work_directory / ".uploads/boundary/archive.zip").read_bytes() == data
+
+
+def test_resume_refuses_archive_alias_with_unexpected_link_count(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    program = """
+import os, sys
+from pathlib import Path
+from gitferry import package_archive
+from gitferry.package_uploads import PackageUploads
+from gitferry.runtime import RuntimePaths
+from gitferry.state_store import StateStore
+root=Path(sys.argv[1]); db=root/'state.sqlite3'
+service=PackageUploads(StateStore(db),RuntimePaths(db,root/'packages',root/'work'))
+link=os.link
+def crash_after_link(source,destination,*args,**kwargs):
+    result=link(source,destination,*args,**kwargs)
+    if Path(destination).name=='archive.zip': os._exit(94)
+    return result
+package_archive.os.link=crash_after_link
+data=(root/'source.zip').read_bytes()
+with service.receiving('bad-alias',len(data)) as sink:
+    sink.write(data)
+    sink.finish()
+"""
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", program, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )  # noqa: S603
+    assert result.returncode == 94, result.stderr
+    directory = service.paths.work_directory / ".uploads/bad-alias"
+    archive = directory / "archive.zip"
+    staging = directory / "incoming.owned.part"
+    extra = directory / "unexpected-alias"
+    os.link(staging, extra)
+    with pytest.raises(UploadConflict, match="ownership is unproven"):
+        service.resume("bad-alias")
+    assert staging.exists() and archive.exists() and extra.exists()
+
+
+def test_released_ready_archive_resumes_from_exact_published_package(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    result = receive(service, data, "released")
+    with service.state.transaction() as connection:
+        connection.execute(
+            "INSERT INTO upload_archive_releases "
+            "(upload_id,archive_sha256,requested_at,released_at) VALUES (?,?,?,?)",
+            ("released", result["archive_sha256"], "requested", None),
+        )
+    archive = service.paths.work_directory / ".uploads/released/archive.zip"
+    archive.unlink()
+
+    assert service.resume("released")["package_digest"] == result["package_digest"]
+    with pytest.raises(UploadConflict, match="released archive"):
+        receive(service, data, "released")
+
+    package_file = service.paths.package_directory / "released/package.json"
+    package_file.write_bytes(package_file.read_bytes() + b" ")
+    with pytest.raises(UploadConflict, match="published package changed"):
+        service.resume("released")
+
+
+def _crash_during_extraction(service: PackageUploads, data: bytes, root: Path) -> None:
+    program = """
+import os, sys
+from pathlib import Path
+from gitferry import package_archive
+from gitferry.package_uploads import PackageUploads
+from gitferry.runtime import RuntimePaths
+from gitferry.state_store import StateStore
+root=Path(sys.argv[1]); db=root/'state.sqlite3'
+service=PackageUploads(StateStore(db),RuntimePaths(db,root/'packages',root/'work'))
+package_archive._extract_member=lambda *_args: os._exit(95)
+data=(root/'source.zip').read_bytes()
+with service.receiving('orphan',len(data)) as sink:
+    sink.write(data)
+    sink.finish()
+"""
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", program, str(root)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )  # noqa: S603
+    assert result.returncode == 95, result.stderr
+
+
+def test_process_orphaned_extraction_is_recovered_under_enrolled_parent(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    _crash_during_extraction(service, data, tmp_path)
+    parents = list(service.paths.package_directory.glob(".gitferry-extract-orphan-*"))
+    assert len(parents) == 1
+    assert [item.name for item in parents[0].iterdir()] != [".owner"]
+
+    assert service.resume("orphan")["status"] == "ready"
+    assert [item.name for item in parents[0].iterdir()] == [".owner"]
+
+
+def test_unexpected_extraction_parent_symlink_is_preserved_and_rejected(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    _crash_during_extraction(service, data, tmp_path)
+    parent = next(service.paths.package_directory.glob(".gitferry-extract-orphan-*"))
+    outside = tmp_path / "outside-staging-target"
+    outside.mkdir()
+    sentinel = outside / "keep"
+    sentinel.write_text("synthetic")
+    escaped = parent / ".orphan.unexpected"
+    escaped.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(UploadConflict, match="unexpected package extraction staging entry"):
+        service.resume("orphan")
+    assert escaped.is_symlink() and sentinel.read_text() == "synthetic"
+    assert any(item.name.startswith(".orphan.") for item in parent.iterdir())
+
+
+def _crash_before_extraction_marker(root: Path, phase: str) -> None:
+    program = """
+import os, sys
+from pathlib import Path
+from gitferry.package_uploads import PackageUploads
+from gitferry.runtime import RuntimePaths
+from gitferry.state_store import StateStore
+root=Path(sys.argv[1]); phase=sys.argv[2]; db=root/'state.sqlite3'
+service=PackageUploads(StateStore(db),RuntimePaths(db,root/'packages',root/'work'))
+def crash(self, upload_id):
+    with self.state.read_connection() as connection:
+        row=connection.execute(
+            'SELECT staging_token,staging_db_device,staging_db_inode '
+            'FROM package_uploads WHERE upload_id=?', (upload_id,)
+        ).fetchone()
+    token=row['staging_token']; device=row['staging_db_device']; inode=row['staging_db_inode']
+    parent=self.paths.package_directory/f'.gitferry-extract-{upload_id}-{token}'
+    parent.mkdir(mode=0o700)
+    if phase=='partial':
+        pending=parent/f'.owner.{token}.pending'
+        with pending.open('wb') as stream:
+            stream.write(bytes.fromhex('67697466657272792d75706c6f61642d76310a'))
+            stream.flush()
+            os.fsync(stream.fileno())
+        pending.chmod(0o600)
+    elif phase=='foreign':
+        payload=parent/'unrelated'
+        payload.mkdir()
+        (payload/'keep').write_text('synthetic')
+    os._exit(96)
+PackageUploads._prepare_extraction_parent=crash
+data=(root/'source.zip').read_bytes()
+with service.receiving('orphan',len(data)) as sink:
+    sink.write(data)
+    sink.finish()
+"""
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", program, str(root), phase],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 96, result.stderr
+
+
+def test_empty_extraction_parent_after_crash_is_enrolled_on_retry(tmp_path) -> None:
+    service, _data = setup(tmp_path)
+    _crash_before_extraction_marker(tmp_path, "empty")
+    parent = next(service.paths.package_directory.glob(".gitferry-extract-orphan-*"))
+    assert list(parent.iterdir()) == []
+
+    assert service.resume("orphan")["status"] == "ready"
+    assert [item.name for item in parent.iterdir()] == [".owner"]
+
+
+def test_partial_token_bound_extraction_marker_is_restarted(tmp_path) -> None:
+    service, _data = setup(tmp_path)
+    _crash_before_extraction_marker(tmp_path, "partial")
+    parent = next(service.paths.package_directory.glob(".gitferry-extract-orphan-*"))
+    pending = next(parent.glob(".owner.*.pending"))
+    assert pending.read_bytes().startswith(b"gitferry-upload-v1")
+
+    assert service.resume("orphan")["status"] == "ready"
+    assert [item.name for item in parent.iterdir()] == [".owner"]
+
+
+def test_foreign_extraction_parent_child_is_preserved_and_rejected(tmp_path) -> None:
+    service, _data = setup(tmp_path)
+    _crash_before_extraction_marker(tmp_path, "foreign")
+    parent = next(service.paths.package_directory.glob(".gitferry-extract-orphan-*"))
+    sentinel = parent / "unrelated/keep"
+
+    with pytest.raises(UploadConflict, match="unmarked package extraction parent is not empty"):
+        service.resume("orphan")
+    assert sentinel.read_text() == "synthetic"
+
+
+def test_mount_guard_refusal_preserves_stale_extraction_child(tmp_path, monkeypatch) -> None:
+    from gitferry import package_uploads
+    from gitferry.runtime import RuntimeStorageError
+
+    service, data = setup(tmp_path)
+    _crash_during_extraction(service, data, tmp_path)
+    parent = next(service.paths.package_directory.glob(".gitferry-extract-orphan-*"))
+    child = next(path for path in parent.iterdir() if path.name.startswith(".orphan."))
+    visited = []
+
+    def reject_mount(path):
+        visited.append(path)
+        raise RuntimeStorageError("synthetic mounted subtree")
+
+    monkeypatch.setattr(package_uploads, "refuse_mounted_subtree", reject_mount)
+    with pytest.raises(RuntimeStorageError, match="mounted subtree"):
+        service.resume("orphan")
+    assert visited == [child]
+    assert child.is_dir()
+
+
 def api(tmp_path: Path) -> tuple[TestClient, PackageUploads, bytes, dict[str, str]]:
     service, data = setup(tmp_path)
     auth = AuthService(service.state)
@@ -248,6 +502,32 @@ def test_http_size_and_content_type_are_checked_before_writes(tmp_path) -> None:
         == 400
     )
     assert service.list() == []
+
+
+def test_extraction_enospc_is_storage_error_and_archive_remains_resumable(
+    tmp_path, monkeypatch
+) -> None:
+    import errno
+
+    from gitferry import package_archive
+
+    client, service, data, headers = api(tmp_path)
+    original = package_archive._extract_member
+
+    def no_space(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "synthetic no space")
+
+    monkeypatch.setattr(package_archive, "_extract_member", no_space)
+    response = client.put("/api/v1/package-uploads/enospc", content=data, headers=headers)
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "storage_unavailable"
+    receipt = service.get("enospc")
+    assert receipt["status"] == "failed"
+    assert receipt["archive_sha256"] == hashlib.sha256(data).hexdigest()
+    assert (service.paths.work_directory / ".uploads/enospc/archive.zip").read_bytes() == data
+
+    monkeypatch.setattr(package_archive, "_extract_member", original)
+    assert service.resume("enospc")["status"] == "ready"
 
 
 def test_receive_timeout_releases_executor_and_preserves_failed_receipt(tmp_path, monkeypatch):

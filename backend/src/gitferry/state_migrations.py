@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -881,5 +881,13 @@ ALTER TABLE package_uploads ADD COLUMN staging_db_device INTEGER
     CHECK (staging_db_device IS NULL OR staging_db_device >= 0);
 ALTER TABLE package_uploads ADD COLUMN staging_db_inode INTEGER
     CHECK (staging_db_inode IS NULL OR staging_db_inode >= 0);
+""",
+    24: """
+CREATE TABLE upload_archive_releases (
+    upload_id TEXT PRIMARY KEY REFERENCES package_uploads(upload_id) ON DELETE RESTRICT,
+    archive_sha256 TEXT NOT NULL CHECK (length(archive_sha256) = 64),
+    requested_at TEXT NOT NULL,
+    released_at TEXT
+);
 """,
 }

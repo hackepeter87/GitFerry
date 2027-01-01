@@ -135,7 +135,15 @@ test("confirms retention cleanup by keyboard and reports protected uploads", asy
     minimum_reserve_bytes: 256 * 1024 ** 2,
     reserve_percent: 10,
     archive_evidence_records: 4,
+    transfer_storage_limit_bytes: 5 * 1024 ** 3,
   } }));
+  await page.route("**/api/v1/storage/retention/release/ready-existing", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    expect(await route.request().headerValue("x-gitferry-csrf")).toBe("synthetic-csrf");
+    await route.fulfill({ json: {
+      status: "released", upload_id: "ready-existing", removed_archive_bytes: 1024 ** 3,
+    } });
+  });
   await page.route("**/api/v1/storage/retention/cleanup", async (route) => {
     expect(route.request().method()).toBe("POST");
     expect(await route.request().headerValue("x-gitferry-csrf")).toBe("synthetic-csrf");
@@ -150,6 +158,7 @@ test("confirms retention cleanup by keyboard and reports protected uploads", asy
   await open(page);
   await page.getByRole("button", { name: "Manage expired upload cleanup" }).press("Enter");
   await expect(page.getByRole("list", { name: "Filesystem capacity" })).toContainText("8 GiB available");
+  await expect(page.getByText("Transfer filesystem occupancy limit 5 GiB.")).toBeVisible();
   const cleanup = page.getByRole("button", { name: "Clean up expired uploads" });
   page.once("dialog", async (dialog) => { await dialog.dismiss(); });
   await cleanup.press("Enter");
@@ -161,4 +170,8 @@ test("confirms retention cleanup by keyboard and reports protected uploads", asy
   );
   await expect(page.getByText("unproven — Ownership could not be verified")).toBeVisible();
   expect(posts).toBe(1);
+  await page.getByLabel("Ready upload ID").fill("ready-existing");
+  page.once("dialog", async (dialog) => { await dialog.accept(); });
+  await page.getByRole("button", { name: "Release redundant ZIP" }).press("Enter");
+  await expect(page.getByText("Archive release confirmed. 1 GiB of ZIP data removed by this action.")).toBeVisible();
 });

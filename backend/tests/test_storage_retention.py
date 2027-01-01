@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import secrets
 import sqlite3
@@ -11,14 +12,18 @@ from pathlib import Path
 
 import gitferry.package_uploads as package_uploads
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from gitferry.api import create_app
 from gitferry.auth import AuthService
+from gitferry.package_archive import write_package_archive
 from gitferry.package_uploads import INCOMING_PART_NAME, PackageUploads, UploadConflict
 from gitferry.runtime import RuntimePaths
 from gitferry.state_store import StateStore
 from gitferry.storage_retention import StorageRetention
+from gitferry.transport_trust import TransportTrust
 from test_package_uploads import receive, setup
+from test_signed_application_archive import _fixture
 
 
 def _two_services(root: Path, data: bytes) -> tuple[PackageUploads, PackageUploads]:
@@ -31,6 +36,109 @@ def _two_services(root: Path, data: bytes) -> tuple[PackageUploads, PackageUploa
     first = PackageUploads(StateStore(first_db), RuntimePaths(first_db, packages, work))
     second = PackageUploads(StateStore(second_db), RuntimePaths(second_db, packages, work))
     return first, second
+
+
+def _admitted_archive(tmp_path: Path) -> tuple[PackageUploads, Path]:
+    source, artifact, uploads = _fixture(tmp_path)
+    uploads.paths.work_directory.chmod(0o700)
+    uploads.paths.package_directory.chmod(0o700)
+    key = Ed25519PrivateKey.generate()
+    TransportTrust(uploads.state).trust_signer(key.public_key(), "provision")
+    signed = tmp_path / "signed.zip"
+    write_package_archive(source, signed, signing_key=key)
+    receive(uploads, signed.read_bytes(), "ready-archive")
+    state = uploads.state
+    state.register_instance("target", "Target", "https://target.invalid", "synthetic-target")
+    with state.transaction() as connection:
+        connection.execute(
+            "INSERT INTO package_receipts VALUES (?,?,?,?,?,?)",
+            (
+                artifact.document["package_id"],
+                artifact.digest_sha256,
+                "target",
+                "ready-archive",
+                json.dumps(artifact.document),
+                "2000-01-01T00:00:00+00:00",
+            ),
+        )
+        connection.execute("UPDATE package_uploads SET updated_at='2000-01-01T00:00:00+00:00'")
+    return uploads, uploads.paths.work_directory / ".uploads" / "ready-archive" / "archive.zip"
+
+
+def test_release_only_the_redundant_ready_archive(tmp_path: Path) -> None:
+    uploads, archive = _admitted_archive(tmp_path)
+    size = archive.stat().st_size
+    retention = StorageRetention(uploads)
+    initial = uploads.get("ready-archive")
+    assert retention.release_ready_archive("ready-archive") == {
+        "status": "released",
+        "upload_id": "ready-archive",
+        "removed_archive_bytes": size,
+    }
+    assert not archive.exists()
+    assert uploads.resume("ready-archive")["package_digest"] == initial["package_digest"]
+    assert retention.release_ready_archive("ready-archive")["removed_archive_bytes"] == 0
+    assert (uploads.paths.package_directory / "ready-archive" / "metadata/manifest.json").is_file()
+    with uploads.state.read_connection() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM package_receipts").fetchone()[0] == 1
+        assert (
+            connection.execute("SELECT COUNT(*) FROM transport_archive_evidence").fetchone()[0] == 1
+        )
+
+
+def test_archive_release_preserves_a_reviewed_unfinished_plan(tmp_path: Path) -> None:
+    uploads, archive = _admitted_archive(tmp_path)
+    document = json.dumps({"inventory": {"request": {"package_ref": "ready-archive"}}})
+    with uploads.state.transaction() as connection:
+        connection.execute(
+            "INSERT INTO transfer_plans "
+            "(plan_id,digest,target_instance_key,profile_revision,evidence_digest,round_key,"
+            "document_json,status,created_at,updated_at) VALUES "
+            "('draft',?,'target',1,?,'round',?,'draft','synthetic','synthetic')",
+            ("a" * 64, "b" * 64, document),
+        )
+    assert StorageRetention(uploads).release_ready_archive("ready-archive") == {
+        "status": "blocked",
+        "reason": "recovery-evidence-protected",
+    }
+    assert archive.is_file()
+    with uploads.state.read_connection() as connection:
+        assert not connection.execute("SELECT 1 FROM upload_archive_releases").fetchone()
+
+
+def test_archive_release_recovers_durable_intent_after_unlink(tmp_path: Path, monkeypatch) -> None:
+    uploads, archive = _admitted_archive(tmp_path)
+    retention = StorageRetention(uploads)
+
+    def interrupt_directory_sync(_fd):
+        raise OSError("synthetic stop after unlink")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "fsync", interrupt_directory_sync)
+        with pytest.raises(OSError, match="after unlink"):
+            retention.release_ready_archive("ready-archive")
+    assert not archive.exists()
+    with uploads.state.read_connection() as connection:
+        assert (
+            connection.execute("SELECT released_at FROM upload_archive_releases").fetchone()[0]
+            is None
+        )
+    assert uploads.resume("ready-archive")["status"] == "ready"
+    with pytest.raises(UploadConflict, match="released archive"):
+        with uploads.receiving("ready-archive", uploads.get("ready-archive")["archive_size"]):
+            pytest.fail("a pending release cannot recreate its archived bytes")
+    assert retention.release_ready_archive("ready-archive")["status"] == "released"
+
+
+def test_archive_release_keeps_unexpected_hard_links(tmp_path: Path) -> None:
+    uploads, archive = _admitted_archive(tmp_path)
+    alias = tmp_path / "outside.zip"
+    os.link(archive, alias)
+    with pytest.raises(UploadConflict, match="ownership"):
+        StorageRetention(uploads).release_ready_archive("ready-archive")
+    assert archive.samefile(alias)
+    with uploads.state.read_connection() as connection:
+        assert not connection.execute("SELECT 1 FROM upload_archive_releases").fetchone()
 
 
 def test_other_database_cannot_clean_same_id_part(tmp_path: Path) -> None:
@@ -466,6 +574,32 @@ def test_cleanup_api_requires_admin_csrf(tmp_path: Path) -> None:
         "protected": 0,
         "failures": [],
     }
+
+
+def test_release_api_requires_admin_csrf_and_preserves_receipt(tmp_path: Path) -> None:
+    service, archive = _admitted_archive(tmp_path)
+    auth = AuthService(service.state)
+    auth.bootstrap_admin("synthetic.admin", "synthetic retention password")
+    application = create_app(auth_service=auth)
+    application.state.package_uploads = service
+    client = TestClient(application, base_url="https://testserver")
+    url = "/api/v1/storage/retention/release/ready-archive"
+    assert client.post(url, json={}).status_code == 401
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"username": "synthetic.admin", "password": "synthetic retention password"},
+    )
+    assert response.status_code == 200
+    assert client.post(url, json={}).status_code == 403
+    assert archive.is_file()
+    headers = {"x-gitferry-csrf": client.cookies["gitferry_csrf"]}
+    assert client.post(url, json={"unexpected": True}, headers=headers).status_code == 400
+    assert archive.is_file()
+    response = client.post(url, json={}, headers=headers)
+    assert response.status_code == 200
+    assert response.json()["status"] == "released"
+    assert not archive.exists()
+    assert service.get("ready-archive")["status"] == "ready"
 
 
 @pytest.mark.parametrize("valid_prefix", [True, False])
