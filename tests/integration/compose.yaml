@@ -111,6 +111,8 @@ services:
     user: "0:0"
     entrypoint: ["/bin/sh", "-c"]
     command: ["sleep infinity"]
+    # Keep expected misses for the isolated peer bounded under musl's resolver.
+    dns_opt: ["timeout:1", "attempts:1"]
     healthcheck:
       disable: true
     environment:
@@ -176,6 +178,7 @@ services:
     user: "0:0"
     entrypoint: ["/bin/sh", "-c"]
     command: ["sleep infinity"]
+    dns_opt: ["timeout:1", "attempts:1"]
     healthcheck:
       disable: true
     environment:
