@@ -607,7 +607,7 @@ def live_writer_return() -> dict[str, Any]:
         round_key=document["round_key"],
         inventory=document["inventory"],
         operation_ids=[operation_id],
-        dependencies={},
+        dependencies={operation_id: []},
         required_bytes=document["required_bytes"],
     )
     evidence = {"writer_ran": False, "lease_rejected": False}
