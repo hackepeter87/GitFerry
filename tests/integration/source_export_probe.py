@@ -959,6 +959,7 @@ def run_source_export_probe() -> dict[str, Any]:
         ),
         "package_replay_process_restart_no_extra_posts_or_objects": (
             target_replay["replay"]
+            and target_replay["runtime_uid"] == 10001
             and target_replay["plan_id"] == target_package["plan_id"]
             and target_replay["plan_reviewed"]
             and target_replay["plan_prepared"]
