@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import secrets
 import sqlite3
@@ -13,11 +14,11 @@ import pytest
 from fastapi.testclient import TestClient
 from gitferry.api import create_app
 from gitferry.auth import AuthService
-from gitferry.package_uploads import PackageUploads, UploadConflict
+from gitferry.package_uploads import INCOMING_PART_NAME, PackageUploads, UploadConflict
 from gitferry.runtime import RuntimePaths
 from gitferry.state_store import StateStore
 from gitferry.storage_retention import StorageRetention
-from test_package_uploads import setup
+from test_package_uploads import receive, setup
 
 
 def _two_services(root: Path, data: bytes) -> tuple[PackageUploads, PackageUploads]:
@@ -38,7 +39,7 @@ def test_other_database_cannot_clean_same_id_part(tmp_path: Path) -> None:
     context = first.receiving("same-id", len(data))
     sink = context.__enter__()
     sink.write(data[:17])
-    part = first.paths.work_directory / ".uploads" / "same-id" / "incoming.part"
+    part = first.paths.work_directory / ".uploads" / "same-id" / INCOMING_PART_NAME
     original = part.read_bytes()
 
     with pytest.raises(UploadConflict, match="ownership is unproven"):
@@ -83,7 +84,7 @@ def test_copied_database_cannot_authorize_cleanup_of_shared_staging(tmp_path: Pa
     context = service.receiving("copied-state", len(data))
     sink = context.__enter__()
     sink.write(data[:19])
-    part = service.paths.work_directory / ".uploads" / "copied-state" / "incoming.part"
+    part = service.paths.work_directory / ".uploads" / "copied-state" / INCOMING_PART_NAME
     original = part.read_bytes()
 
     copied_db = tmp_path / "copied-state.sqlite3"
@@ -117,7 +118,7 @@ def _make_stale_owned_part(service: PackageUploads, upload_id: str) -> tuple[Pat
     sink.write(b"partial")
     context.__exit__(RuntimeError, RuntimeError("synthetic disconnect"), None)
     directory = service.paths.work_directory / ".uploads" / upload_id
-    part = directory / "incoming.part"
+    part = directory / INCOMING_PART_NAME
     part.write_bytes(b"partial")
     part.chmod(0o600)
     with service.state.transaction() as connection:
@@ -153,7 +154,7 @@ def test_directory_substitution_after_open_cannot_redirect_cleanup(
     moved = directory.with_name("pinned-original")
     decoy = tmp_path / "decoy"
     decoy.mkdir(mode=0o700)
-    decoy_part = decoy / "incoming.part"
+    decoy_part = decoy / INCOMING_PART_NAME
     decoy_part.write_bytes(b"other database part")
     decoy_part.chmod(0o600)
     original_reader = PackageUploads._read_staging_marker_at
@@ -168,7 +169,7 @@ def test_directory_substitution_after_open_cannot_redirect_cleanup(
     result = StorageRetention(service).cleanup_expired_incomplete_uploads()
 
     assert result["removed"] == ["substituted"]
-    assert not moved.joinpath("incoming.part").exists()
+    assert not moved.joinpath(INCOMING_PART_NAME).exists()
     assert decoy_part.read_bytes() == b"other database part"
     assert directory.is_symlink()
 
@@ -234,7 +235,7 @@ with service.receiving('crash-left',int(sys.argv[2])) as sink:
     result = subprocess.run(command, capture_output=True, text=True, timeout=20)  # noqa: S603
     assert result.returncode == 91, result.stderr
 
-    part = tmp_path / "work" / ".uploads" / "crash-left" / "incoming.part"
+    part = tmp_path / "work" / ".uploads" / "crash-left" / INCOMING_PART_NAME
     assert part.exists()
     with service.state.transaction() as connection:
         connection.execute(
@@ -285,7 +286,7 @@ with service.receiving('retry-crash',int(sys.argv[2])) as sink:
     assert result.returncode == 92, result.stderr
 
     refreshed = service.get("retry-crash")
-    part = tmp_path / "work" / ".uploads" / "retry-crash" / "incoming.part"
+    part = tmp_path / "work" / ".uploads" / "retry-crash" / INCOMING_PART_NAME
     assert refreshed["status"] == "receiving"
     assert refreshed["error_code"] is None
     assert refreshed["updated_at"] > "2000-01-01T00:00:00+00:00"
@@ -317,9 +318,11 @@ def test_atomic_marker_failure_does_not_refresh_or_publish_partial_marker(
             "WHERE upload_id='marker-retry'"
         )
     monkeypatch.setattr(
-        package_uploads,
-        "_publish_file",
-        lambda *_args: (_ for _ in ()).throw(OSError("synthetic marker publish failure")),
+        package_uploads.os,
+        "link",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError("synthetic marker publish failure")
+        ),
     )
 
     with pytest.raises(OSError, match="synthetic marker publish failure"):
@@ -329,7 +332,111 @@ def test_atomic_marker_failure_does_not_refresh_or_publish_partial_marker(
     assert service.get("marker-retry")["status"] == "failed"
     assert service.get("marker-retry")["updated_at"] == "2000-01-01T00:00:00+00:00"
     assert not marker.exists()
-    assert not (directory / "incoming.part").exists()
+    assert not (directory / INCOMING_PART_NAME).exists()
+
+
+def test_marker_link_crash_window_recovers_only_reserved_same_inode_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, data = setup(tmp_path)
+    original_unlink = os.unlink
+
+    def interrupt_after_link(path, *args, **kwargs):
+        if (
+            isinstance(path, str)
+            and path.startswith(".incoming.owner.")
+            and path.endswith(".pending")
+        ):
+            raise OSError("synthetic interruption after marker link")
+        return original_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(package_uploads.os, "unlink", interrupt_after_link)
+    with pytest.raises(OSError, match="synthetic interruption"):
+        with service.receiving("marker-link-retry", len(data)):
+            pytest.fail("body must wait for marker publication recovery")
+    monkeypatch.setattr(package_uploads.os, "unlink", original_unlink)
+
+    directory = service.paths.work_directory / ".uploads" / "marker-link-retry"
+    with service.state.read_connection() as connection:
+        token = connection.execute(
+            "SELECT staging_token FROM package_uploads WHERE upload_id='marker-link-retry'"
+        ).fetchone()[0]
+    marker = directory / ".incoming.owner"
+    pending = directory / f".incoming.owner.{token}.pending"
+    assert marker.stat().st_nlink == 2
+    assert pending.stat().st_nlink == 2
+
+    assert receive(service, data, "marker-link-retry")["status"] == "ready"
+    assert marker.stat().st_nlink == 1
+    assert not pending.exists()
+
+
+def test_arbitrary_marker_hardlink_is_not_recovered_as_pending_alias(tmp_path: Path) -> None:
+    service, data = setup(tmp_path)
+    with service.receiving("arbitrary-marker-link", len(data)) as sink:
+        sink.write(data[:9])
+    marker = service.paths.work_directory / ".uploads" / "arbitrary-marker-link" / ".incoming.owner"
+    external_link = tmp_path / "not-reserved-pending"
+    os.link(marker, external_link)
+
+    with pytest.raises(UploadConflict, match="ownership is unproven"):
+        with service.receiving("arbitrary-marker-link", len(data)):
+            pytest.fail("arbitrary marker hardlinks must not be adopted")
+    assert marker.stat().st_nlink == 2
+    external_link.unlink()
+
+
+def test_v22_unproven_part_is_preserved_while_same_id_retry_uses_owned_candidate(
+    tmp_path: Path,
+) -> None:
+    service, data = setup(tmp_path)
+    upload_id = "legacy-retry"
+    timestamp = "2000-01-01T00:00:00+00:00"
+    with service.state.transaction() as connection:
+        connection.execute(
+            "INSERT INTO package_uploads "
+            "(upload_id,archive_size,status,archive_sha256,package_digest,summary_json,"
+            "error_code,created_at,updated_at,staging_token,staging_db_device,staging_db_inode) "
+            "VALUES (?,?,'receiving',NULL,NULL,NULL,NULL,?,?,NULL,NULL,NULL)",
+            (upload_id, len(data), timestamp, timestamp),
+        )
+    legacy_directory = service.paths.work_directory / ".uploads" / upload_id
+    legacy_directory.mkdir(mode=0o700, parents=True)
+    old_part = legacy_directory / "incoming.part"
+    old_part.write_bytes(b"unproven old part")
+    old_part.chmod(0o600)
+
+    result = receive(service, data, upload_id)
+
+    assert result["status"] == "ready"
+    assert old_part.read_bytes() == b"unproven old part"
+    assert not (legacy_directory / INCOMING_PART_NAME).exists()
+
+
+def test_resume_uses_legacy_part_only_when_saved_hash_proves_it(tmp_path: Path) -> None:
+    service, data = setup(tmp_path)
+    upload_id = "legacy-proof"
+    digest = hashlib.sha256(data).hexdigest()
+    timestamp = "2000-01-01T00:00:00+00:00"
+    with service.state.transaction() as connection:
+        connection.execute(
+            "INSERT INTO package_uploads "
+            "(upload_id,archive_size,status,archive_sha256,package_digest,summary_json,"
+            "error_code,created_at,updated_at,staging_token,staging_db_device,staging_db_inode) "
+            "VALUES (?,?,'validating',?,NULL,NULL,NULL,?,?,NULL,NULL,NULL)",
+            (upload_id, len(data), digest, timestamp, timestamp),
+        )
+    directory = service.paths.work_directory / ".uploads" / upload_id
+    directory.mkdir(mode=0o700, parents=True)
+    legacy_part = directory / "incoming.part"
+    legacy_part.write_bytes(data)
+    legacy_part.chmod(0o600)
+
+    result = service.resume(upload_id)
+
+    assert result["status"] == "ready"
+    assert (directory / "archive.zip").exists()
+    assert not legacy_part.exists()
 
 
 def test_cleanup_api_requires_admin_csrf(tmp_path: Path) -> None:

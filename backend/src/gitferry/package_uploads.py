@@ -36,6 +36,8 @@ from gitferry.storage_capacity import (
 )
 
 CapacityCheck = Callable[[Sequence[CapacityDemand], Mapping[str, Path]], CapacityReport]
+INCOMING_PART_NAME = "incoming.owned.part"
+LEGACY_INCOMING_PART_NAME = "incoming.part"
 
 
 class UploadConflict(PackageError):
@@ -121,14 +123,16 @@ class PackageUploads:
             )
 
     @staticmethod
-    def _decode_staging_marker(descriptor: int) -> tuple[str, int, int]:
+    def _decode_staging_marker(
+        descriptor: int, *, allowed_links: tuple[int, ...] = (1,)
+    ) -> tuple[str, int, int]:
         with os.fdopen(descriptor, "rb") as stream:
             metadata = os.fstat(stream.fileno())
             if (
                 not stat.S_ISREG(metadata.st_mode)
                 or metadata.st_uid != os.geteuid()
                 or metadata.st_mode & 0o077
-                or metadata.st_nlink != 1
+                or metadata.st_nlink not in allowed_links
                 or metadata.st_size > 128
             ):
                 raise UploadConflict("upload staging ownership is unproven")
@@ -151,7 +155,9 @@ class PackageUploads:
         return token, int(device_text), int(inode_text)
 
     @classmethod
-    def _read_staging_token(cls, path: Path) -> tuple[str, int, int] | None:
+    def _read_staging_token(
+        cls, path: Path, *, allowed_links: tuple[int, ...] = (1,)
+    ) -> tuple[str, int, int] | None:
         if not path.exists() and not path.is_symlink():
             return None
         try:
@@ -159,17 +165,21 @@ class PackageUploads:
                 path,
                 os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
             )
-            return cls._decode_staging_marker(descriptor)
+            return cls._decode_staging_marker(descriptor, allowed_links=allowed_links)
         except OSError as exc:
             raise UploadConflict("upload staging ownership is unavailable") from exc
 
     @classmethod
     def _read_staging_marker_at(
-        cls, directory_fd: int
+        cls,
+        directory_fd: int,
+        *,
+        name: str = ".incoming.owner",
+        allowed_links: tuple[int, ...] = (1,),
     ) -> tuple[tuple[str, int, int], tuple[int, int]] | None:
         try:
             descriptor = os.open(
-                ".incoming.owner",
+                name,
                 os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
                 dir_fd=directory_fd,
             )
@@ -179,39 +189,88 @@ class PackageUploads:
             raise UploadConflict("upload staging ownership is unavailable") from exc
         try:
             metadata = os.fstat(descriptor)
-            decoded = cls._decode_staging_marker(descriptor)
+            decoded = cls._decode_staging_marker(descriptor, allowed_links=allowed_links)
             return decoded, (metadata.st_dev, metadata.st_ino)
         except OSError as exc:
             raise UploadConflict("upload staging ownership is unavailable") from exc
 
     @classmethod
     def _ensure_staging_token(cls, directory: Path, token: str, device: int, inode: int) -> None:
-        marker = directory / ".incoming.owner"
-        existing = cls._read_staging_token(marker)
-        if existing is not None:
-            if existing != (token, device, inode):
-                raise UploadConflict("upload staging belongs to another local receipt")
-            return
-        temporary = directory / f".incoming.owner.{uuid.uuid4().hex}.part"
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        directory_fd = os.open(directory, flags)
         try:
+            metadata = os.fstat(directory_fd)
+            if (
+                not stat.S_ISDIR(metadata.st_mode)
+                or metadata.st_uid != os.geteuid()
+                or metadata.st_mode & 0o077
+            ):
+                raise UploadConflict("upload staging directory is unavailable")
+            cls._ensure_staging_token_at(directory_fd, token, device, inode)
+        finally:
+            os.close(directory_fd)
+
+    @classmethod
+    def _ensure_staging_token_at(
+        cls, directory_fd: int, token: str, device: int, inode: int
+    ) -> None:
+        marker_name = ".incoming.owner"
+        pending_name = f".incoming.owner.{token}.pending"
+        expected = (token, device, inode)
+        marker = cls._read_staging_marker_at(directory_fd, name=marker_name, allowed_links=(1, 2))
+        pending = cls._read_staging_marker_at(directory_fd, name=pending_name, allowed_links=(1, 2))
+        if marker is not None:
+            marker_token, marker_identity = marker
+            if marker_token != expected:
+                raise UploadConflict("upload staging belongs to another local receipt")
+            marker_metadata = os.stat(marker_name, dir_fd=directory_fd, follow_symlinks=False)
+            if marker_metadata.st_nlink == 2:
+                if pending is None or pending[0] != expected or pending[1] != marker_identity:
+                    raise UploadConflict("upload staging ownership is unproven")
+                pending_metadata = os.stat(pending_name, dir_fd=directory_fd, follow_symlinks=False)
+                if pending_metadata.st_nlink != 2:
+                    raise UploadConflict("upload staging ownership is unproven")
+                os.unlink(pending_name, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+                return
+            if marker_metadata.st_nlink != 1:
+                raise UploadConflict("upload staging ownership is unproven")
+            if pending is not None:
+                pending_metadata = os.stat(pending_name, dir_fd=directory_fd, follow_symlinks=False)
+                if pending[0] != expected or pending_metadata.st_nlink != 1:
+                    raise UploadConflict("upload staging ownership is unproven")
+                os.unlink(pending_name, dir_fd=directory_fd)
+                os.fsync(directory_fd)
+            return
+        if pending is not None:
+            pending_metadata = os.stat(pending_name, dir_fd=directory_fd, follow_symlinks=False)
+            if pending[0] != expected or pending_metadata.st_nlink != 1:
+                raise UploadConflict("upload staging ownership is unproven")
+        else:
             descriptor = os.open(
-                temporary,
+                pending_name,
                 os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
                 0o600,
+                dir_fd=directory_fd,
             )
             with os.fdopen(descriptor, "wb") as stream:
                 stream.write(f"gitferry-upload-v1\n{device}\n{inode}\n{token}\n".encode("ascii"))
                 stream.flush()
                 os.fsync(stream.fileno())
-            try:
-                _publish_file(temporary, marker)
-            except PackageError:
-                if cls._read_staging_token(marker) != (token, device, inode):
-                    raise UploadConflict(
-                        "upload staging belongs to another local receipt"
-                    ) from None
-        finally:
-            temporary.unlink(missing_ok=True)
+            os.fsync(directory_fd)
+        try:
+            os.link(
+                pending_name,
+                marker_name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
+        except FileExistsError:
+            cls._ensure_staging_token_at(directory_fd, token, device, inode)
+            return
+        os.unlink(pending_name, dir_fd=directory_fd)
+        os.fsync(directory_fd)
 
     def _database_identity(self) -> tuple[int, int]:
         metadata = self.state.path.resolve(strict=True).stat()
@@ -311,7 +370,7 @@ class PackageUploads:
                 raise
             directory = self._directory(upload_id)
             validate_data_mount(self.paths, directory)
-            staging = directory / "incoming.part"
+            staging = directory / INCOMING_PART_NAME
             marker = directory / ".incoming.owner"
             confirmed_archive = directory / "archive.zip"
             if (
@@ -337,7 +396,7 @@ class PackageUploads:
                     raise UploadConflict("legacy upload staging ownership is unproven")
                 if (staging_db_device, staging_db_inode) != self._database_identity():
                     raise UploadConflict("upload staging belongs to another local state file")
-                existing_marker = self._read_staging_token(marker)
+                existing_marker = self._read_staging_token(marker, allowed_links=(1, 2))
                 if existing_marker is not None and existing_marker != (
                     staging_token,
                     staging_db_device,
@@ -454,11 +513,22 @@ class PackageUploads:
             if job["archive_sha256"] is None:
                 raise UploadConflict("upload incomplete; select the file and retry")
             if not archive.exists() and not archive.is_symlink():
-                staging = directory / "incoming.part"
-                if _digest(staging, limit=job["archive_size"]) != (
-                    job["archive_size"],
-                    job["archive_sha256"],
-                ):
+                candidates = (
+                    directory / INCOMING_PART_NAME,
+                    directory / LEGACY_INCOMING_PART_NAME,
+                )
+                staging = next(
+                    (
+                        candidate
+                        for candidate in candidates
+                        if candidate.is_file()
+                        and not candidate.is_symlink()
+                        and _digest(candidate, limit=job["archive_size"])
+                        == (job["archive_size"], job["archive_sha256"])
+                    ),
+                    None,
+                )
+                if staging is None:
                     raise UploadConflict("upload candidate changed")
                 _publish_file(staging, archive)
             if _digest(archive, limit=job["archive_size"]) != (

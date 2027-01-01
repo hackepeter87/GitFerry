@@ -92,7 +92,7 @@ def test_conflicting_repetition_cannot_replace_confirmed_bytes(tmp_path) -> None
     with pytest.raises(UploadConflict, match="different declared size"):
         receive(service, data + b"extra")
     assert service.get("upload-test") == original
-    assert not list(service.paths.work_directory.rglob("incoming.part"))
+    assert not list(service.paths.work_directory.rglob("incoming.owned.part"))
 
 
 @pytest.mark.parametrize("fault", ["too-large", "truncated", "exception", "invalid-zip"])
@@ -113,7 +113,7 @@ def test_incomplete_and_invalid_uploads_publish_no_package(tmp_path, fault) -> N
                 sink.finish()
     assert service.get("broken")["status"] == "failed"
     assert not (service.paths.package_directory / "broken").exists()
-    assert not list(service.paths.work_directory.rglob("incoming.part"))
+    assert not list(service.paths.work_directory.rglob("incoming.owned.part"))
     assert all(value == 0 for value in counts(service).values())
 
 
@@ -275,7 +275,7 @@ def test_receive_timeout_releases_executor_and_preserves_failed_receipt(tmp_path
     response = asyncio.run(run())
     assert response.status_code == 408
     assert service.get("stalled")["status"] == "failed"
-    assert not list(service.paths.work_directory.rglob("incoming.part"))
+    assert not list(service.paths.work_directory.rglob("incoming.owned.part"))
     assert not (service.paths.package_directory / "stalled").exists()
     with OperationExecutor(service.state, "after-timeout"):
         assert all(value == 0 for value in counts(service).values())

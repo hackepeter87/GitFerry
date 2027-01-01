@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from gitferry.operations import acquire_writer_lock, release_writer_lock
-from gitferry.package_uploads import PackageUploads, UploadConflict
+from gitferry.package_uploads import INCOMING_PART_NAME, PackageUploads, UploadConflict
 from gitferry.runtime import RuntimeStorageError, validate_data_mount
 from gitferry.state_codec import now
 
@@ -97,7 +97,7 @@ class StorageRetention:
                                 {"upload_id": upload_id, "reason": "ownership-unproven"}
                             )
                             continue
-                        part_metadata = self._stat_at(directory_fd, "incoming.part")
+                        part_metadata = self._stat_at(directory_fd, INCOMING_PART_NAME)
                         if part_metadata is not None and (
                             not stat.S_ISREG(part_metadata.st_mode)
                             or part_metadata.st_uid != os.geteuid()
@@ -107,7 +107,7 @@ class StorageRetention:
                             failures.append({"upload_id": upload_id, "reason": "part-unavailable"})
                             continue
                         if part_metadata is not None:
-                            os.unlink("incoming.part", dir_fd=directory_fd)
+                            os.unlink(INCOMING_PART_NAME, dir_fd=directory_fd)
                         os.fsync(directory_fd)
                         with service.state.transaction() as connection:
                             changed = connection.execute(
