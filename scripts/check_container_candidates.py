@@ -20,12 +20,17 @@ DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*:[A-Za-z0-9][A-Za-z0-9._-]*$")
 PACKAGE_PREFIXES = (
     "ca-certificates",
+    "git",
     "libc6",
+    "libcrypto",
+    "libsqlite",
     "libssl",
+    "musl",
     "nodejs",
     "openjdk",
     "openssl",
     "python3",
+    "sqlite",
 )
 MAX_SCAN_REPORT_BYTES = 64 * 1024 * 1024
 
@@ -40,30 +45,45 @@ else
   printf 'os_version=unknown\n'
 fi
 if command -v node >/dev/null 2>&1; then
-  printf 'node=%s\n' "$(node --version)"
-  printf 'node_openssl=%s\n' "$(node -p 'process.versions.openssl')"
+  node_version=$(node --version)
+  node_openssl=$(node -p 'process.versions.openssl')
+  printf 'node=%s\nnode_openssl=%s\n' "$node_version" "$node_openssl"
 else
   printf 'node=not-installed\n'
   printf 'node_openssl=not-installed\n'
 fi
 if command -v python >/dev/null 2>&1; then
-  printf 'python=%s\n' "$(python --version 2>&1)"
-  printf 'python_openssl=%s\n' "$(python -c 'import ssl; print(ssl.OPENSSL_VERSION)')"
+  python_version=$(python --version 2>&1)
+  python_openssl=$(python -c 'import ssl; print(ssl.OPENSSL_VERSION)')
+  python_sqlite=$(python -c 'import sqlite3; print(sqlite3.sqlite_version)')
+  printf 'python=%s\npython_openssl=%s\npython_sqlite=%s\n' \
+    "$python_version" "$python_openssl" "$python_sqlite"
 else
   printf 'python=not-installed\n'
   printf 'python_openssl=not-installed\n'
+  printf 'python_sqlite=not-installed\n'
+fi
+if command -v git >/dev/null 2>&1; then
+  git_version=$(git --version)
+  printf 'git=%s\n' "$git_version"
+else
+  printf 'git=not-installed\n'
 fi
 if command -v java >/dev/null 2>&1; then
-  printf 'java=%s\n' "$(java -version 2>&1 | sed -n '1p')"
+  java_version=$(java -version 2>&1)
+  printf 'java=%s\n' "$java_version" | sed -n '1p'
 else
   printf 'java=not-installed\n'
 fi
 if command -v openssl >/dev/null 2>&1; then
-  printf 'openssl_cli=%s\n' "$(openssl version)"
+  openssl_version=$(openssl version)
+  printf 'openssl_cli=%s\n' "$openssl_version"
 else
   printf 'openssl_cli=not-installed\n'
 fi
-if command -v getconf >/dev/null 2>&1; then
+if [ "${ID:-}" = alpine ]; then
+  printf 'glibc=not-installed\n'
+elif command -v getconf >/dev/null 2>&1; then
   printf 'glibc=%s\n' "$(getconf GNU_LIBC_VERSION 2>/dev/null || printf unknown)"
 else
   printf 'glibc=unknown\n'
@@ -71,6 +91,9 @@ fi
 printf '%s\n' '__PACKAGES_BEGIN__'
 if command -v dpkg-query >/dev/null 2>&1; then
   dpkg-query -W -f='${binary:Package}\t${Version}\n'
+elif command -v apk >/dev/null 2>&1; then
+  packages=$(apk list --installed --manifest)
+  printf '%s\n' "$packages" | awk '{ print $1 "\t" $2 }'
 fi
 printf '%s\n' '__PACKAGES_END__'
 """.strip()
@@ -151,8 +174,20 @@ def parse_probe(output: str) -> tuple[dict[str, str], list[dict[str, str]]]:
         key, separator, value = line.partition("=")
         if separator:
             versions[key] = value
-    required = {"os_id", "os_version", "node", "python", "java", "glibc"}
-    missing = sorted(required - versions.keys())
+    required = {
+        "os_id",
+        "os_version",
+        "node",
+        "node_openssl",
+        "python",
+        "python_openssl",
+        "python_sqlite",
+        "git",
+        "java",
+        "openssl_cli",
+        "glibc",
+    }
+    missing = sorted(key for key in required if not versions.get(key, "").strip())
     if missing:
         raise VerificationError(f"runtime probe omitted required fields: {', '.join(missing)}")
     packages.sort(key=lambda item: (item["name"], item["version"]))

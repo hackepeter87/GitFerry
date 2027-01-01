@@ -2,7 +2,7 @@
 
 GitFerry is an open-source, platform-independent administration tool for controlled file-mediated
 Gitea-to-Gitea repository transport, including selected Gitea metadata and explicit identity
-mappings. The `0.5.0rc1` development line adds a desktop return for selected Git refs and supported
+mappings. The `0.5.0rc2` development line adds a desktop return for selected Git refs and supported
 metadata to the existing first-import and directory-mapping workflows. The capability matrix records
 the tested scope and outstanding acceptance. [Capability matrix](docs/capability-matrix.md) ·
 [Release roadmap](docs/roadmap.md)
