@@ -55,6 +55,16 @@ async function check(page: Page, control: Locator): Promise<void> {
   await expect(control).toBeChecked();
 }
 
+async function checkReturnDesktop(page: Page): Promise<void> {
+  const original = page.viewportSize();
+  for (const viewport of [{ width: 1024, height: 768 }, { width: 1440, height: 900 }]) {
+    await page.setViewportSize(viewport);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(viewport.width);
+    expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  }
+  if (original) await page.setViewportSize(original);
+}
+
 function record(value: Record<string, unknown>): void {
   if (!evidencePath) throw new Error("browser evidence path is required");
   writeFileSync(evidencePath, JSON.stringify({ status: "passed", secure_session: secureSessionChecked, keyboard_interactions: keyboardInteractions, ...value }));
@@ -615,7 +625,7 @@ test("return-drift displays baseline, desired ref and saved live target conflict
     expect(JSON.parse(await facts.innerText())).toEqual({ ref: observed.ref, object_id });
   }
   await expect(plans.getByRole("button", { name: "Start reviewed plan" })).toBeDisabled();
-  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await checkReturnDesktop(page);
   record({ comparison_verified: true, conflict_blocks_start: true });
 });
 
@@ -629,7 +639,18 @@ test("return-import keeps an ambiguous issue write and its dependent comment hal
   await activate(page, uploaded);
   const panel = page.locator(".package-admission-panel");
   await choose(page, panel.getByLabel("Locally approved target"), "source");
+  const prerequisitesResponse = page.waitForResponse((response) =>
+    response.request().method() === "POST" && response.url().endsWith("/prerequisites"),
+  );
   await activate(page, panel.getByRole("button", { name: "Load prerequisites" }));
+  const provenance = await (await prerequisitesResponse).json();
+  expect(provenance.recipient.instance_key).toBe("source");
+  expect(provenance.forward_reference.digest_sha256).toMatch(/^[a-f0-9]{64}$/);
+  await expect(panel.getByText(provenance.forward_reference.package_id, { exact: true })).toBeVisible();
+  await expect(panel.getByText(provenance.forward_reference.digest_sha256, { exact: true })).toBeVisible();
+  await expect(panel.getByText(
+    `${provenance.recipient.instance_key} · ${provenance.recipient.installation_marker}`, { exact: true },
+  )).toBeVisible();
   await expect(panel.getByRole("heading", { name: "Sender proposal" })).toBeVisible();
 
   const confirmSender = panel.getByRole("button", { name: "Confirm sender locally" });
@@ -679,16 +700,29 @@ test("return-import keeps an ambiguous issue write and its dependent comment hal
   expect(response.ok(), await response.text()).toBeTruthy();
   const prepared = await response.json();
   const plans = page.locator(".plans-panel");
+  const selectedRef = "refs/heads/joint-metadata-return";
+  const gitChange = plans.locator(".operation-list > li").filter({ hasText: "push git ref" })
+    .filter({ has: page.getByText(selectedRef, { exact: true }) });
+  const comparison = gitChange.getByText("Origin and comparison", { exact: true });
+  await activate(page, comparison);
+  await expect(gitChange.getByText("No target values have been recorded for this operation.")).toBeVisible();
   await activate(page, plans.getByRole("button", { name: "Request prerequisite preview" }));
   await expect(plans.locator(".preview-box dd").filter({ hasText: /^passed$/ })).toBeVisible({ timeout: 60_000 });
+  const observed = gitChange.locator('dt:has-text("Last recorded target observation") + dd pre');
+  await expect(observed).toContainText(selectedRef);
+  await expect(observed).toContainText('"object_id": null');
   await activate(page, plans.getByRole("button", { name: "Start reviewed plan" }));
-  await expect(plans.locator(".plan-detail-heading")).toContainText("Blocked", { timeout: 60_000 });
+  await expect(plans.locator(".plan-detail-heading").getByRole("status"))
+    .toContainText("Blocked", { timeout: 60_000 });
   const uncertain = plans.locator(".operation-list > li").filter({ hasText: "create issue" });
   await expect(uncertain.getByText("Reconciliation required — may already be written")).toBeVisible();
   await expect(plans.getByText("Waiting for parent — not sent").first()).toBeVisible();
   await expect(plans.getByRole("button", { name: "Start reviewed plan" })).toBeDisabled();
-  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
-  record({ blocked_without_bindings: true, outcome_unknown: true, blocked_parent: true, plan_id: prepared.plan_id });
+  await checkReturnDesktop(page);
+  record({
+    blocked_without_bindings: true, outcome_unknown: true, blocked_parent: true, plan_id: prepared.plan_id,
+    forward_reference_reviewed: true, git_observation_reviewed_before_start: true,
+  });
 });
 
 test("return-recover verifies a native candidate after restart and confirms locally", async ({ page }) => {
@@ -736,7 +770,15 @@ test("return-recover verifies a native candidate after restart and confirms loca
   await enter(page, issueIndex, String(candidate.issue_index));
   await activate(page, checkTarget);
   await expect(operation.getByRole("heading", { name: "Verified live target" })).toBeFocused();
-  await expect(operation.getByText(candidate.native_author, { exact: true })).toBeVisible();
+  await checkReturnDesktop(page);
+  await expect(operation.getByRole("heading", { name: "Verified live target" })).toBeFocused();
+  const proof = operation.locator(".reconciliation dl");
+  await expect(proof.locator('dt:has-text("Instance") + dd')).toHaveText("source");
+  await expect(proof.locator('dt:has-text("Repository") + dd')).toHaveText("source-export-lab/selected");
+  await expect(proof.locator('dt:has-text("Global ID") + dd')).toHaveText(candidate.native_id);
+  await expect(proof.locator('dt:has-text("Issue number") + dd')).toHaveText(String(candidate.issue_index));
+  await expect(proof.getByText(candidate.native_author, { exact: true })).toBeVisible();
+  await expect(proof.locator("pre")).toContainText(JSON.stringify(candidate.native_body));
   await expect(operation.locator(".reconciliation pre", { hasText: candidate.native_title })).toBeVisible();
   await expect(operation.getByText("Reconciliation required — may already be written")).toBeVisible();
   await activate(page, confirm);
@@ -773,9 +815,10 @@ test("return-resume executes dependent writes after the parent was confirmed loc
   await activate(page, plans.getByRole("button", { name: "Retry prerequisite preview" }));
   await expect(plans.locator(".preview-box dd").filter({ hasText: /^passed$/ })).toBeVisible({ timeout: 60_000 });
   await activate(page, plans.getByRole("button", { name: "Start reviewed plan" }));
-  await expect(plans.locator(".plan-detail-heading")).toContainText("Confirmed", { timeout: 60_000 });
+  await expect(plans.locator(".plan-detail-heading").getByRole("status"))
+    .toContainText("Confirmed", { timeout: 60_000 });
   await expect(plans.getByText("Waiting for parent — not sent")).toHaveCount(0);
-  record({ plan_id: candidate.plan_id, confirmed: true });
+  record({ plan_id: candidate.plan_id, confirmed: true, announced_confirmation: true });
 });
 
 test("return-restart reopens durable comparison and results on A without writing", async ({ page }) => {
@@ -813,4 +856,44 @@ test("return-restart reopens durable comparison and results on A without writing
   await expect(page.locator(".plan-detail-heading")).toContainText("Confirmed");
   expect(mutations).toEqual([]);
   record({ read_only: true, plan_id: selected.plan_id, reconciliation_recorded_at: auditTime });
+});
+
+test("return-replay reopens the same confirmed plan through local package review", async ({ page }) => {
+  await login(page);
+  const plans = await (await page.request.get("/api/v1/plans")).json();
+  const candidates = plans.filter((plan: { status: string; document: { inventory: { request: { mode: string; metadata?: unknown[] } } } }) =>
+    plan.status === "confirmed" && plan.document.inventory.request.mode === "return" &&
+    Boolean(plan.document.inventory.request.metadata?.length),
+  );
+  expect(candidates).toHaveLength(1);
+  const original = candidates[0];
+  const uploaded = page.locator(".package-row").first();
+  await expect(uploaded.locator(".package-status")).toHaveText("Ready for review");
+  await activate(page, uploaded);
+  const panel = page.locator(".package-admission-panel");
+  await choose(page, panel.getByLabel("Locally approved target"), "source");
+  await activate(page, panel.getByRole("button", { name: "Load prerequisites" }));
+  await expect(panel.getByRole("heading", { name: "Sender proposal" })).toBeVisible();
+  const admit = panel.getByRole("button", { name: "Admit package locally" });
+  await activate(page, admit);
+  for (const [login, actor] of [["ldap-reader", "issue-author"], ["ldap-writer", "comment-author"]]) {
+    const identity = panel.locator(".identity-row").filter({ has: page.getByText(login, { exact: true }) });
+    await enter(page, identity.getByLabel(/Author credential reference/), `joint-return-${actor}`);
+  }
+  await activate(page, panel.getByRole("button", { name: "Review plan selection" }));
+  const prepare = panel.getByRole("button", { name: "Prepare draft for Transfer plans" });
+  await expect(prepare).toBeEnabled();
+  const response = page.waitForResponse((value) =>
+    value.request().method() === "POST" && value.url().endsWith("/prepare-plan"),
+  );
+  await activate(page, prepare);
+  expect(await (await response).json()).toMatchObject({
+    plan_id: original.plan_id, digest: original.digest, status: "confirmed",
+  });
+  const plansPanel = page.locator(".plans-panel");
+  await expect(plansPanel.getByText("The confirmed plan was reopened.", { exact: true })).toBeVisible();
+  const detail = plansPanel.locator(".plan-detail");
+  await expect(detail.locator(".plan-detail-heading").getByRole("status")).toContainText("Confirmed");
+  await expect(detail.getByRole("button", { name: "Start reviewed plan" })).toHaveCount(0);
+  record({ same_confirmed_plan: true, plan_id: original.plan_id });
 });

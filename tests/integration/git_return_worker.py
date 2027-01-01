@@ -1161,7 +1161,11 @@ def prepare_joint_target() -> dict[str, Any]:
         "issue_ids": [str(issue["id"]) for issue in existing_issues],
     }
     (A_ROOT / "joint-return-before.json").write_text(json.dumps(snapshot))
-    return {"package_digest": artifact.digest_sha256}
+    return {
+        "package_digest": artifact.digest_sha256,
+        "mapped_issue_index": issue_mapping.target_issue_index,
+        "mapped_comment_id": existing_comment_mapping.target_global_id,
+    }
 
 
 def observe_interrupted_joint_return() -> dict[str, Any]:

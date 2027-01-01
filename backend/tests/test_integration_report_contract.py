@@ -368,6 +368,11 @@ def complete_probe_report() -> dict[str, object]:
                 "issue_confirmed": True,
                 "no_remote_writes_during_confirmation": True,
                 "plan_confirmed": True,
+                "forward_reference_reviewed": True,
+                "git_observation_reviewed_before_start": True,
+                "announced_confirmation": True,
+                "browser_replay_confirmed_without_writes": True,
+                "issue_and_comment_patched_once": True,
                 "read_only_after_restart": True,
             },
             "status": "passed",
@@ -1150,6 +1155,11 @@ def test_source_capture_assertion_is_required(tmp_path: Path, assertion: str) ->
         "no_remote_writes_during_confirmation",
         "reconciliation_recorded_at",
         "reconciliation_recorded_at_after_restart",
+        "forward_reference_reviewed",
+        "git_observation_reviewed_before_start",
+        "announced_confirmation",
+        "browser_replay_confirmed_without_writes",
+        "issue_and_comment_patched_once",
     ],
 )
 def test_desktop_return_recovery_requires_fault_and_confirmation_evidence(

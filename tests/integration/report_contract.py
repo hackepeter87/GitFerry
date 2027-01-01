@@ -795,6 +795,11 @@ def _desktop_return_recovery_evidence(report: dict[str, Any]) -> bool:
                 "issue_confirmed",
                 "no_remote_writes_during_confirmation",
                 "plan_confirmed",
+                "forward_reference_reviewed",
+                "git_observation_reviewed_before_start",
+                "announced_confirmation",
+                "browser_replay_confirmed_without_writes",
+                "issue_and_comment_patched_once",
                 "read_only_after_restart",
             )
         )
