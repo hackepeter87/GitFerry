@@ -659,6 +659,15 @@ def test_attachment_upload_verifies_parent_and_remote_bytes(tmp_path: Path) -> N
     )
     client = MetadataClient()
     app = MetadataApplication(state, client, tmp_path, max_bytes=1024)  # type: ignore[arg-type]
+    app.preflight(operation.operation_id)
+    observation = state.operation_evidence(operation.operation_id)["events"][-1]
+    assert observation["evidence"]["observed_state"] == {
+        "name": "asset.txt",
+        "parent_kind": "issue",
+        "parent_id": "8",
+        "seen_in_preflight": False,
+    }
+    assert client.asset_posts == 0
     with OperationExecutor(state, "asset") as executor:
         confirmed = app.apply(operation.operation_id, executor)
     assert confirmed.status == "confirmed"

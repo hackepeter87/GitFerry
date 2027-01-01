@@ -859,6 +859,13 @@ test("return-restart reopens durable comparison and results on A without writing
 });
 
 test("return-replay reopens the same confirmed plan through local package review", async ({ page }) => {
+  const planMutations: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() !== "GET" && /\/api\/v1\/plans(\/|$)/.test(path)) {
+      planMutations.push(path);
+    }
+  });
   await login(page);
   const plans = await (await page.request.get("/api/v1/plans")).json();
   const candidates = plans.filter((plan: { status: string; document: { inventory: { request: { mode: string; metadata?: unknown[] } } } }) =>
@@ -895,5 +902,6 @@ test("return-replay reopens the same confirmed plan through local package review
   const detail = plansPanel.locator(".plan-detail");
   await expect(detail.locator(".plan-detail-heading").getByRole("status")).toContainText("Confirmed");
   await expect(detail.getByRole("button", { name: "Start reviewed plan" })).toHaveCount(0);
+  expect(planMutations).toEqual([]);
   record({ same_confirmed_plan: true, plan_id: original.plan_id });
 });

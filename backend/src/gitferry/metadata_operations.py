@@ -625,6 +625,13 @@ class MetadataApplication:
                     raise MetadataTargetDrift(
                         "target label name already exists without this mapping"
                     )
+                self.state.record_operation_observation(
+                    operation.operation_id,
+                    {
+                        "name": operation.intent["values"]["name"],
+                        "seen_in_preflight": occupied is not None,
+                    },
+                )
                 return
             mapping = self._mapping(operation.origin_id, operation.target_instance_key)
             if occupied not in (None, mapping.target_global_id, vacating_label_id):
@@ -684,6 +691,16 @@ class MetadataApplication:
                     raise MetadataTargetDrift(
                         "release tag target cannot be represented safely"
                     ) from exc
+                self.state.record_operation_observation(
+                    operation.operation_id,
+                    bounded_observation(
+                        {
+                            "tag_name": wanted["tag_name"],
+                            "name": wanted["name"],
+                            "seen_in_preflight": False,
+                        }
+                    ),
+                )
                 return
             mapping = self._mapping(operation.origin_id, operation.target_instance_key)
             value = self.client.get_release(
@@ -817,6 +834,18 @@ class MetadataApplication:
                 ) from exc
         elif any(item.get("name") == intent["name"] for item in assets):
             raise MetadataTargetDrift("target parent already has an unmapped asset with this name")
+        else:
+            self.state.record_operation_observation(
+                operation.operation_id,
+                bounded_observation(
+                    {
+                        "name": intent["name"],
+                        "parent_kind": parent_kind,
+                        "parent_id": parent_id,
+                        "seen_in_preflight": False,
+                    }
+                ),
+            )
 
     def apply(self, operation_id: str, executor: OperationExecutor) -> OperationRecord:
         operation = self.state.get_operation(operation_id)
