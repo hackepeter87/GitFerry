@@ -353,7 +353,8 @@ class PackageUploads:
             raise ValueError("unsupported extraction staging purpose")
         with self.state.read_connection() as connection:
             receipt = connection.execute(
-                "SELECT staging_token,staging_db_device,staging_db_inode "
+                "SELECT staging_token,staging_db_device,staging_db_inode,archive_size,"
+                "archive_sha256 "
                 "FROM package_uploads WHERE upload_id=?",
                 (upload_id,),
             ).fetchone()
@@ -362,8 +363,25 @@ class PackageUploads:
         token = receipt["staging_token"]
         device, inode = receipt["staging_db_device"], receipt["staging_db_inode"]
         if token is None and device is None and inode is None:
-            # Preserve the pre-marker path for old receipts whose ownership was never enrolled.
-            return None
+            if purpose != "proof":
+                # Preserve the pre-marker path for old package-extraction receipts.
+                return None
+            archive_size, archive_sha256 = (
+                receipt["archive_size"],
+                receipt["archive_sha256"],
+            )
+            if (
+                type(archive_size) is not int
+                or not isinstance(archive_sha256, str)
+                or len(archive_sha256) != 64
+                or any(character not in "0123456789abcdef" for character in archive_sha256)
+            ):
+                raise UploadConflict("historical proof archive identity is unproven")
+            device, inode = self._database_identity()
+            token = hashlib.sha256(
+                f"gitferry-proof-v1\n{upload_id}\n{archive_size}\n{archive_sha256}\n"
+                f"{device}\n{inode}\n".encode("ascii")
+            ).hexdigest()
         if (
             not isinstance(token, str)
             or len(token) != 64

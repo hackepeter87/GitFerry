@@ -486,6 +486,66 @@ service.resume('proof-recheck')
     assert unowned_sentinel.read_text() == "synthetic proof evidence"
 
 
+def test_historical_unenrolled_receipt_recovers_proof_without_claiming_old_paths(
+    tmp_path,
+) -> None:
+    from gitferry.package_trust import TransportTrust
+
+    service, data = setup(tmp_path)
+    receive(service, data, "historical-proof")
+    archive_digest = hashlib.sha256(data).hexdigest()
+    TransportTrust(service.state).approve_legacy(archive_digest, "provision")
+    with service.state.transaction() as connection:
+        connection.execute(
+            "UPDATE package_uploads SET staging_token=NULL,staging_db_device=NULL,"
+            "staging_db_inode=NULL WHERE upload_id=?",
+            ("historical-proof",),
+        )
+    upload_directory = service.paths.work_directory / ".uploads/historical-proof"
+    legacy_temp = upload_directory / "archive-proof-legacy"
+    legacy_temp.mkdir()
+    legacy_sentinel = legacy_temp / "keep"
+    legacy_sentinel.write_text("unowned historical evidence")
+    legacy_part = upload_directory / "archive-proof.part"
+    legacy_part.write_bytes(b"unowned")
+
+    program = """
+import os, sys
+from pathlib import Path
+from gitferry import package_archive
+from gitferry.package_uploads import PackageUploads
+from gitferry.runtime import RuntimePaths
+from gitferry.state_store import StateStore
+root=Path(sys.argv[1]); db=root/'state.sqlite3'
+service=PackageUploads(StateStore(db),RuntimePaths(db,root/'packages',root/'work'),require_trust=True)
+package_archive._extract_member=lambda *_args: os._exit(98)
+service.resume('historical-proof')
+"""
+    crashed = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", program, str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert crashed.returncode == 98, crashed.stderr
+    proof_parent = next(upload_directory.glob(".gitferry-proof-historical-proof-*"))
+
+    service.require_trust = True
+    result = service.resume("historical-proof")
+    assert result["status"] == "ready"
+    assert result["summary"]["transport_trust"]["status"] == "legacy"
+    assert [item.name for item in proof_parent.iterdir()] == [".owner"]
+    assert legacy_sentinel.read_text() == "unowned historical evidence"
+    assert legacy_part.read_bytes() == b"unowned"
+    with service.state.read_connection() as connection:
+        receipt = connection.execute(
+            "SELECT staging_token,staging_db_device,staging_db_inode "
+            "FROM package_uploads WHERE upload_id=?",
+            ("historical-proof",),
+        ).fetchone()
+    assert tuple(receipt) == (None, None, None)
+
+
 def api(tmp_path: Path) -> tuple[TestClient, PackageUploads, bytes, dict[str, str]]:
     service, data = setup(tmp_path)
     auth = AuthService(service.state)
