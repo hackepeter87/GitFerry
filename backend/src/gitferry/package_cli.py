@@ -15,7 +15,7 @@ from gitferry.package_archive import ArchiveEvidence, receive_package_archive, w
 from gitferry.package_trust import archive_policy, configured_signing_key, record_archive_evidence
 from gitferry.runtime import RuntimePaths
 from gitferry.state_store import StateStore, StateStoreError
-from gitferry.transport_trust import TransportTrust
+from gitferry.transport_trust import TransportTrust, transport_writer_lock
 
 
 def configure(parser: argparse.ArgumentParser) -> None:
@@ -30,6 +30,7 @@ def configure(parser: argparse.ArgumentParser) -> None:
     receive.add_argument("--output", type=Path, required=True)
     receive.add_argument("--max-bytes", type=int, default=64 * 1024**3)
     receive.add_argument("--database", type=Path)
+    receive.add_argument("--revalidate-existing", action="store_true")
     trust = actions.add_parser("trust")
     trust.add_argument("--database", type=Path, required=True)
     commands = trust.add_subparsers(dest="trust_action", required=True)
@@ -87,6 +88,8 @@ def _receive(args: argparse.Namespace) -> PackageArtifact:
     managed = args.output.parent.resolve() == paths.package_directory.resolve()
     if managed:
         _identifier(args.output.name)
+    if args.revalidate_existing and not managed:
+        raise PackageError("revalidation requires a managed package reference")
 
     def remember(artifact: PackageArtifact, evidence: ArchiveEvidence) -> None:
         with store.transaction() as connection:
@@ -96,6 +99,10 @@ def _receive(args: argparse.Namespace) -> PackageArtifact:
     with tempfile.TemporaryDirectory(prefix="gitferry-receive-", dir=scratch_root) as temporary:
         snapshot = Path(temporary) / "archive.zip"
         _snapshot_archive(args.path, snapshot, args.max_bytes)
+        if args.revalidate_existing:
+            return _revalidate_existing(
+                store, snapshot, args.output, Path(temporary) / "validated", args.max_bytes
+            )
         return receive_package_archive(
             snapshot,
             args.output,
@@ -103,6 +110,36 @@ def _receive(args: argparse.Namespace) -> PackageArtifact:
             policy=archive_policy(store),
             before_trusted_publish=remember if managed else None,
         )
+
+
+def _revalidate_existing(
+    store: StateStore, snapshot: Path, destination: Path, staging: Path, max_bytes: int
+) -> PackageArtifact:
+    """Bind verified archive evidence to already published, byte-identical CLI files."""
+    proofs: list[ArchiveEvidence] = []
+
+    def collect(_artifact: PackageArtifact, evidence: ArchiveEvidence) -> None:
+        proofs.append(evidence)
+
+    with transport_writer_lock(store):
+        with store.read_connection() as connection:
+            if connection.execute(
+                "SELECT 1 FROM package_uploads WHERE upload_id=?", (destination.name,)
+            ).fetchone():
+                raise PackageError("resume the saved upload through package intake")
+        previous = inspect_package(destination)
+        verified = receive_package_archive(
+            snapshot,
+            staging,
+            max_bytes=max_bytes,
+            policy=archive_policy(store),
+            before_trusted_publish=collect,
+        )
+        if len(proofs) != 1 or previous.files != verified.files:
+            raise PackageError("verified archive differs from the published package files")
+        with store.transaction() as connection:
+            record_archive_evidence(connection, destination.name, previous, proofs[0])
+        return previous
 
 
 def _snapshot_archive(source: Path, destination: Path, limit: int) -> None:

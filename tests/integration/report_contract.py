@@ -855,6 +855,26 @@ def _desktop_return_rejections_evidence(report: dict[str, Any]) -> bool:
     return len({entry["archive_sha256"] for entry in evidence.values()}) == len(expected)
 
 
+def _managed_archive_rejection_evidence(evidence: Any) -> bool:
+    expected = {"tampered", "unapproved", "wrong-purpose", "revoked"}
+    return (
+        isinstance(evidence, dict)
+        and set(evidence) == expected
+        and all(
+            isinstance(entry, dict)
+            and entry.get("status") == "passed"
+            and entry.get("upload_http_status") == 422
+            and entry.get("resume_http_status") == 422
+            and entry.get("admission_http_status") in (400, 409)
+            and entry.get("domain_facts_unchanged") is True
+            and entry.get("no_signed_evidence") is True
+            and entry.get("no_package_publish") is True
+            and entry.get("outbound_writes") == 0
+            for entry in evidence.values()
+        )
+    )
+
+
 def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[str, Any]]:
     """Map every requested regression to an executed assertion or focused unit test."""
 
@@ -1183,6 +1203,9 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                 ),
             )
             and _desktop_return_recovery_evidence(report)
+            and _managed_archive_rejection_evidence(
+                _value(report, "source_exports.managed_archive_rejections")
+            )
             and _value(report, "source_exports.git_return_live_writer.status") == "blocked"
             and all(
                 _value(report, f"source_exports.git_return_live_writer.{key}") is True

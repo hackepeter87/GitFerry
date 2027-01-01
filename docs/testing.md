@@ -1118,8 +1118,9 @@ a matching object. The report preserves each fault mode and outcome separately.
 The isolated file-roundtrip probe uses two independently approved Ed25519 keys
 and two Gitea 28.4.0 instances. The receiver verifies the complete signed
 archive inventory before admission. A locally unapproved key, a key approved
-for a different purpose, and tampered payload bytes are rejected before
-transport facts are admitted or a Gitea write is sent. The source and receiver
+for a different purpose, a revoked key, and tampered payload bytes are checked
+through managed upload, retry and admission on the isolated receiver. The
+checks compare domain state and observe outbound write attempts. The source and receiver
 keep separate SQLite state. Existing manifest-v1/v2 fixtures exercise exact-byte
 compatibility through the signed archive and explicitly approved legacy paths.
 

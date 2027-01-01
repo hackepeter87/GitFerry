@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+from argparse import ArgumentParser
 from pathlib import Path
 from zipfile import ZIP_STORED, ZipFile
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from gitferry import package_archive, package_cli
 from gitferry.application_package import write_package
 from gitferry.package_archive import (
     ArchiveTrustError,
@@ -144,6 +146,75 @@ def test_legacy_requires_explicit_approval_for_exact_archive_bytes(tmp_path):
         receive_package_archive(
             repacked, tmp_path / "repacked", policy=archive_policy(service.state)
         )
+
+
+def _cli_receive(service, archive, monkeypatch, *, revalidate=False):
+    monkeypatch.setenv("GITFERRY_PACKAGE_DIR", str(service.paths.package_directory))
+    monkeypatch.setenv("GITFERRY_WORK_DIR", str(service.paths.work_directory))
+    destination = service.paths.package_directory / "received"
+    parser = ArgumentParser()
+    package_cli.configure(parser)
+    argv = [
+        "receive",
+        str(archive),
+        "--output",
+        str(destination),
+        "--database",
+        str(service.state.path),
+    ]
+    if revalidate:
+        argv.append("--revalidate-existing")
+    return package_cli.execute(parser.parse_args(argv))
+
+
+def test_approved_legacy_cli_package_can_keep_its_published_reference(tmp_path, monkeypatch):
+    source, original, service = _fixture(tmp_path)
+    old_archive = tmp_path / "original.zip"
+    write_package_archive(source, old_archive)
+    destination = service.paths.package_directory / "received"
+    receive_package_archive(old_archive, destination)
+    wrong_source = tmp_path / "wrong-source"
+    wrong_descriptor, _ = with_metadata(wrong_source, 1)
+    write_package(wrong_source, wrong_descriptor)
+    wrong_archive = tmp_path / "wrong.zip"
+    write_package_archive(wrong_source, wrong_archive)
+    trust = TransportTrust(service.state)
+    trust.approve_legacy(hashlib.sha256(wrong_archive.read_bytes()).hexdigest(), "provision")
+    assert _cli_receive(service, wrong_archive, monkeypatch, revalidate=True) == 2
+    with service.state.read_connection() as connection:
+        assert not connection.execute("SELECT 1 FROM transport_archive_evidence").fetchone()
+    assert _cli_receive(service, old_archive, monkeypatch, revalidate=True) == 2
+    trust.approve_legacy(hashlib.sha256(old_archive.read_bytes()).hexdigest(), "provision")
+    original_directory = destination.stat().st_ino
+    assert _cli_receive(service, old_archive, monkeypatch, revalidate=True) == 0
+    assert destination.stat().st_ino == original_directory
+    with service.state.read_connection() as connection:
+        assert verify_package_trust(service.state, connection, "received", original)["status"] == (
+            "legacy"
+        )
+
+
+def test_interrupted_cli_publication_resumes_only_the_reserved_bytes(tmp_path, monkeypatch):
+    source, _, service = _fixture(tmp_path)
+    key, alternate_key = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
+    original, alternate = tmp_path / "original.zip", tmp_path / "alternate.zip"
+    trust = TransportTrust(service.state)
+    for archive, signer in ((original, key), (alternate, alternate_key)):
+        trust.trust_signer(signer.public_key(), "provision")
+        write_package_archive(source, archive, signing_key=signer)
+
+    def stop_before_publish(_staging, _destination):
+        raise OSError("synthetic archive publication failure")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(package_archive, "_rename_noreplace", stop_before_publish)
+        assert _cli_receive(service, original, fault) == 2
+    destination = service.paths.package_directory / "received"
+    assert not destination.exists()
+    assert _cli_receive(service, alternate, monkeypatch) == 2
+    assert not destination.exists()
+    assert _cli_receive(service, original, monkeypatch) == 0
+    assert destination.is_dir()
 
 
 def test_upgraded_upload_recovers_existing_ref_only_after_exact_approval(tmp_path):

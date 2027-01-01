@@ -342,6 +342,19 @@ def complete_probe_report() -> dict[str, object]:
                     ),
                 )
             },
+            "managed_archive_rejections": {
+                case: {
+                    "upload_http_status": 422,
+                    "resume_http_status": 422,
+                    "admission_http_status": 400,
+                    "domain_facts_unchanged": True,
+                    "no_signed_evidence": True,
+                    "no_package_publish": True,
+                    "outbound_writes": 0,
+                    "status": "passed",
+                }
+                for case in ("tampered", "unapproved", "wrong-purpose", "revoked")
+            },
             "git_return_live_writer": {
                 "status": "blocked",
                 "writer_ran": True,
@@ -834,6 +847,21 @@ def test_finalize_accepts_complete_required_evidence(tmp_path: Path) -> None:
     execution = json.loads((results / "report.json").read_text())["execution"]
     assert execution["status"] == "passed"
     assert execution["failed_or_not_executed_checks"] == []
+
+
+@pytest.mark.parametrize("case", ["tampered", "unapproved", "wrong-purpose", "revoked"])
+def test_finalize_requires_each_managed_archive_rejection(tmp_path: Path, case: str) -> None:
+    report = complete_probe_report()
+    del report["source_exports"]["managed_archive_rejections"][case]
+    results = prepare_results(tmp_path, report)
+
+    assert not report_contract().finalize(
+        results,
+        run_status=0,
+        cleanup_status=0,
+        phase="probe-complete",
+        diagnostics_captured=True,
+    )
 
 
 @pytest.mark.parametrize("mutation", ["missing", "false"])

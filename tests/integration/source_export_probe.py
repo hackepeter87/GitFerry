@@ -506,6 +506,7 @@ def run_source_export_probe() -> dict[str, Any]:
     )
     tampered_archive = PACKAGE / "source-export-tampered.zip"
     _tamper_archive(archive_host, tampered_archive)
+    docker_copy(tampered_archive, "gitferry-b:/package/source-export-tampered.zip")
     tampered_rejected = _reject_signed_archive(
         tampered_archive,
         WORK / "tampered-archive-receive",
@@ -543,6 +544,7 @@ def run_source_export_probe() -> dict[str, Any]:
         raise ProbeFailure("target-only archive verification failed")
     target_details = json.loads(target_probe.stdout)
     setup = _target_worker("prepare-browser")
+    managed_archive_rejections = _target_worker("managed-rejections")
     if (
         any(setup["counts"].values())
         or not setup["target_only"]
@@ -910,7 +912,14 @@ def run_source_export_probe() -> dict[str, Any]:
             and joint_archive_evidence["archive_sha256"] == digest
         ),
         "signed_archive_rejections_before_domain_facts": (
-            tampered_rejected and unapproved_rejected and wrong_purpose_rejected
+            tampered_rejected
+            and unapproved_rejected
+            and wrong_purpose_rejected
+            and set(managed_archive_rejections)
+            == {"tampered", "unapproved", "wrong-purpose", "revoked"}
+            and all(
+                entry.get("status") == "passed" for entry in managed_archive_rejections.values()
+            )
         ),
         "source_and_target_databases_independent": (
             captured["source_exports_rows"] == 1
@@ -1322,6 +1331,7 @@ def run_source_export_probe() -> dict[str, Any]:
         "native_payloads": target_package["native_payloads"],
         "source_browser": source_browser,
         "desktop_return_package_rejections": package_rejections,
+        "managed_archive_rejections": managed_archive_rejections,
         "desktop_return_drift": desktop_drift,
         "git_return_live_writer": return_live_writer,
         "desktop_return_recovery": {

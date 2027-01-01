@@ -227,6 +227,120 @@ def _managed_upload(state: StateStore, paths: RuntimePaths) -> dict[str, Any]:
     }
 
 
+def managed_archive_rejections(
+    *,
+    root_directory: Path = ROOT,
+    packages: Path = Path("/package"),
+    public_key: Path = Path("/tmp/source-export-public-key.pem"),
+) -> dict[str, Any]:
+    """Exercise signed archive failures through the authenticated managed upload API."""
+    source_key = serialization.load_pem_public_key(public_key.read_bytes())
+    if not isinstance(source_key, Ed25519PublicKey):
+        raise RuntimeError("source signer public key is invalid")
+    valid_archive = packages / "source-export-real.zip"
+    cases = (
+        ("tampered", packages / "source-export-tampered.zip", "provision", False),
+        ("unapproved", valid_archive, None, False),
+        ("wrong-purpose", valid_archive, "return", False),
+        ("revoked", valid_archive, "provision", True),
+    )
+    evidence: dict[str, Any] = {}
+    send = httpx.Client.send
+    for name, archive, purpose, revoke in cases:
+        root = Path(tempfile.mkdtemp(prefix=f"managed-rejection-{name}-", dir=root_directory))
+        database = root / "state" / "state.sqlite3"
+        paths = RuntimePaths(database, root / "packages", root / "work")
+        for directory in (database.parent, paths.package_directory, paths.work_directory):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state = StateStore(database)
+        database.chmod(0o600)
+        auth = AuthService(state)
+        auth.bootstrap_admin("synthetic.admin", "synthetic integration passphrase")
+        if purpose is not None:
+            trust = TransportTrust(state)
+            key_id = trust.trust_signer(source_key, purpose)
+            if revoke:
+                trust.revoke_signer(key_id, purpose)
+        before = _counts(PackageAdmissions(state, paths))
+        environment = {
+            "GITFERRY_RUNTIME_MANAGED": "1",
+            "GITFERRY_STATE_DB": str(database),
+            "GITFERRY_PACKAGE_DIR": str(paths.package_directory),
+            "GITFERRY_WORK_DIR": str(paths.work_directory),
+            "GITFERRY_SECRET_DIR": str(root / "secrets"),
+            "GITFERRY_CA_DIR": str(root),
+            "GITFERRY_SIGNING_KEY_FILE": str(root_directory / "transport-signing-key.pem"),
+        }
+        archive_size = archive.stat().st_size
+        upload_id = "rejected-" + name
+        outbound_writes = 0
+
+        def observe_send(client, request, **kwargs):
+            nonlocal outbound_writes
+            if request.url.host != "testserver" and request.method not in {"GET", "HEAD"}:
+                outbound_writes += 1
+            return send(client, request, **kwargs)
+
+        with (
+            patch.dict(os.environ, environment, clear=False),
+            patch.object(httpx.Client, "send", observe_send),
+        ):
+            with TestClient(
+                create_app(auth_service=auth, session_cookie_secure=False),
+                base_url="http://testserver",
+            ) as client:
+                headers = {
+                    **_api_login(client),
+                    "content-type": "application/zip",
+                    "x-gitferry-archive-size": str(archive_size),
+                }
+                with archive.open("rb") as stream:
+                    uploaded = client.put(
+                        f"/api/v1/package-uploads/{upload_id}", content=stream, headers=headers
+                    )
+                rejected = client.post(
+                    f"/api/v1/package-uploads/{upload_id}/resume",
+                    json={},
+                    headers=_api_login(client),
+                )
+                admission = client.post(
+                    f"/api/v1/packages/{upload_id}/admit",
+                    json={
+                        "target_instance_key": TARGET,
+                        "profile_revision": 1,
+                        "expected_digest": "0" * 64,
+                    },
+                    headers=_api_login(client),
+                )
+        after = _counts(PackageAdmissions(state, paths))
+        with state.read_connection() as connection:
+            evidence_rows = connection.execute(
+                "SELECT count(*) FROM transport_archive_evidence"
+            ).fetchone()[0]
+        package_entries = list(paths.package_directory.iterdir())
+        evidence[name] = {
+            "upload_http_status": uploaded.status_code,
+            "resume_http_status": rejected.status_code,
+            "admission_http_status": admission.status_code,
+            "domain_facts_unchanged": before == after,
+            "no_signed_evidence": evidence_rows == 0,
+            "no_package_publish": not package_entries,
+            "outbound_writes": outbound_writes,
+            "status": "passed"
+            if (
+                uploaded.status_code == 422
+                and rejected.status_code == 422
+                and admission.status_code in {400, 409}
+                and before == after
+                and evidence_rows == 0
+                and not package_entries
+                and outbound_writes == 0
+            )
+            else "failed",
+        }
+    return evidence
+
+
 def _initialize() -> tuple[PackageAdmissions, str, dict[str, Any]]:
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     for directory in (DATABASE.parent, ROOT / "packages", ROOT / "work", ROOT / "secrets"):
@@ -1218,6 +1332,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     actions = {
         "initial": initial,
+        "managed-rejections": managed_archive_rejections,
         "replay": replay,
         "prepare-browser": prepare_browser,
         "trust-own-return-signer": trust_own_return_signer,

@@ -160,6 +160,18 @@ validation on the same saved upload. This keeps the original package reference a
 compares the retained ZIP with its already-published files. Create a fresh signed
 export when the old source archive is no longer an available download.
 
+For an existing CLI package, keep its original managed directory and run
+`gitferry packages receive ORIGINAL.zip --output PACKAGE_ROOT/REF --database STATE.sqlite3 --revalidate-existing`
+after approving the exact archive under the receiver's current trust policy. A
+matching archive records evidence for the same package and plan reference.
+Revalidation scans the archive in private staging and preserves all published
+files and their digests.
+
+If publication was interrupted after reserving a new reference, repeat
+`packages receive` with the exact original archive and output path. To receive a
+different archive, choose a new reference. This preserves any reserved verification
+evidence and still requires the current local signer or exact legacy approval.
+
 The existing standalone `gitferry transport verify` command still inspects v1/v2
 manifest files unchanged. Standalone legacy admission requires an explicit
 `approve-legacy` entry for the exact manifest byte digest and purpose. Signed
