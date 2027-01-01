@@ -11,6 +11,7 @@ const pendingMeta = ref<{ name: string; size: number }>();
 const busy = ref(false);
 const cancelBusy = ref(false);
 const activeUploadId = ref("");
+const activeResumeId = ref("");
 const loading = ref(true);
 const error = ref("");
 const notice = ref("");
@@ -82,15 +83,18 @@ async function inspect(upload: PackageUpload): Promise<void> {
 
 async function resume(): Promise<void> {
   if (!selected.value || busy.value) return;
+  const upload = selected.value;
+  const canStop = upload.status === "failed" && Boolean(upload.archive_sha256);
   const request = ++detailRequest;
+  activeResumeId.value = canStop ? upload.upload_id : "";
   busy.value = true; error.value = "";
   try {
-    const value = await resumePackageUpload(selected.value.upload_id);
+    const value = await resumePackageUpload(upload.upload_id);
     if (disposed || request !== detailRequest) return;
     selected.value = value; replace(value); emit("selected-package", value);
     notice.value = value.status === "ready" ? "Package validation completed. Review its scope below." : "Validation checked. Review the current status below.";
   } catch (cause) { if (!disposed && request === detailRequest) handleError(cause, "Validation could not be resumed."); }
-  finally { busy.value = false; }
+  finally { busy.value = false; activeResumeId.value = ""; }
 }
 
 async function cancel(uploadId = activeUploadId.value || selected.value?.upload_id): Promise<void> {
@@ -156,7 +160,7 @@ function eventTime(value: string): string {
     <p v-else-if="!uploads.length" class="empty">No target packages have been uploaded.</p>
     <div v-else class="package-layout">
       <nav aria-label="Package uploads" class="package-list"><button v-for="upload in uploads" :key="upload.upload_id" type="button" class="package-row" :disabled="busy" :class="{ selected: selected?.upload_id === upload.upload_id }" @click="inspect(upload)"><span><strong>{{ upload.upload_id }}</strong><small>{{ formatBytes(upload.archive_size) }}</small></span><span class="package-status" :data-status="upload.status">{{ statusLabel(upload) }}</span></button></nav>
-      <article v-if="selected" class="package-detail" aria-labelledby="package-detail-title"><div class="package-detail-heading"><div><p class="kicker">Selected upload</p><h3 id="package-detail-title">{{ selected.upload_id }}</h3><p class="supporting">Status: <strong>{{ statusLabel(selected) }}</strong></p></div><div class="package-actions"><button v-if="selected.archive_sha256 && (selected.status !== 'ready' || !selected.summary?.transport_trust)" type="button" :disabled="busy || cancelBusy" @click="resume">Restart validation</button><button v-if="selected.status === 'receiving' || selected.status === 'validating'" type="button" :disabled="cancelBusy" @click="cancel(selected.upload_id)">{{ cancelBusy ? "Cancelling…" : "Cancel upload" }}</button></div></div>
+      <article v-if="selected" class="package-detail" aria-labelledby="package-detail-title"><div class="package-detail-heading"><div><p class="kicker">Selected upload</p><h3 id="package-detail-title">{{ selected.upload_id }}</h3><p class="supporting">Status: <strong>{{ statusLabel(selected) }}</strong></p></div><div class="package-actions"><button v-if="selected.archive_sha256 && (selected.status !== 'ready' || !selected.summary?.transport_trust)" type="button" :disabled="busy || cancelBusy" @click="resume">Restart validation</button><button v-if="activeResumeId === selected.upload_id" type="button" :disabled="cancelBusy" @click="cancel(activeResumeId)">{{ cancelBusy ? "Stopping…" : "Stop validation" }}</button><button v-if="selected.status === 'receiving' || selected.status === 'validating'" type="button" :disabled="cancelBusy" @click="cancel(selected.upload_id)">{{ cancelBusy ? "Cancelling…" : "Cancel upload" }}</button></div></div>
         <p v-if="selected.error_code" class="alert" role="alert">{{ validationMessage(selected.error_code) }}</p>
         <p v-if="selected.transport_trust || selected.summary?.transport_trust" class="trust-result" role="status">Trust at receipt: <strong>{{ (selected.transport_trust ?? selected.summary?.transport_trust)?.status === 'signed' ? 'Signed archive' : 'Exact legacy archive exception' }}</strong> · {{ (selected.transport_trust ?? selected.summary?.transport_trust)?.purpose }}<span v-if="(selected.transport_trust ?? selected.summary?.transport_trust)?.key_id"> · signer {{ (selected.transport_trust ?? selected.summary?.transport_trust)?.key_id }}</span><span v-if="(selected.transport_trust ?? selected.summary?.transport_trust)?.archive_sha256"> · SHA-256 <code>{{ (selected.transport_trust ?? selected.summary?.transport_trust)?.archive_sha256 }}</code></span></p>
         <p v-else class="supporting">Transport trust result is not available for this upload.</p>

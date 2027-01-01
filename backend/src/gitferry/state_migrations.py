@@ -910,10 +910,12 @@ CREATE TABLE source_export_deliveries (
 );
 INSERT INTO source_export_deliveries (
     export_id,status,candidate_digest,archive_sha256,archive_size,error_code,
-    created_at,updated_at,signer_key_id
+    created_at,updated_at,signer_key_id,publish_started
 )
 SELECT export_id,status,candidate_digest,archive_sha256,archive_size,error_code,
-       created_at,updated_at,signer_key_id
+       created_at,updated_at,signer_key_id,
+       CASE WHEN status='running' AND candidate_digest IS NOT NULL AND archive_size IS NOT NULL
+            THEN 1 ELSE 0 END
 FROM source_export_deliveries_v24;
 DROP TABLE source_export_deliveries_v24;
 

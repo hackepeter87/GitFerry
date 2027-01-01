@@ -959,8 +959,10 @@ class PackageUploads:
                         row is not None
                         and row["archive_sha256"] is not None
                         and row["status"] == "failed"
-                        and row["error_code"] == "upload-cancelled"
                     ):
+                        from_status = (
+                            "cancelled" if row["error_code"] == "upload-cancelled" else "failed"
+                        )
                         updated = now()
                         connection.execute(
                             "UPDATE package_uploads SET status='validating',error_code=NULL,"
@@ -969,15 +971,12 @@ class PackageUploads:
                             (updated, upload_id, row["status"]),
                         )
                         self._record_event(
-                            connection, upload_id, "resume", "cancelled", "validating", updated
+                            connection, upload_id, "resume", from_status, "validating", updated
                         )
-                    elif row is not None and row["archive_sha256"] is not None:
-                        if row["status"] == "validating":
-                            self._record_event(
-                                connection, upload_id, "resume", "validating", "validating"
-                            )
-                        elif row["status"] == "failed":
-                            self._record_event(connection, upload_id, "resume", "failed", "failed")
+                    elif row is not None and row["status"] == "validating":
+                        self._record_event(
+                            connection, upload_id, "resume", "validating", "validating"
+                        )
                 return self._validate(upload_id, after_publish_hook=after_publish_hook)
             except (CapacityPreflightError, CapacityShortfallError):
                 self.state.end_executor_session(executor.executor_id)
@@ -988,11 +987,11 @@ class PackageUploads:
     ) -> dict[str, Any]:
         job = self.get(upload_id)
         self._check_not_cancelled(upload_id)
-        validate_data_mount(self.paths)
-        directory = self._directory(upload_id)
-        validate_data_mount(self.paths, directory)
-        archive = directory / "archive.zip"
         try:
+            validate_data_mount(self.paths)
+            directory = self._directory(upload_id)
+            validate_data_mount(self.paths, directory)
+            archive = directory / "archive.zip"
             if job["archive_sha256"] is None:
                 raise UploadConflict("upload incomplete; select the file and retry")
             if not archive.exists() and not archive.is_symlink():

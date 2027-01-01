@@ -324,7 +324,10 @@ def test_unproven_candidate_is_reported_without_aborting_cleanup(
     external_link.unlink(missing_ok=True)
 
 
-def test_crash_left_receiving_part_is_removed_and_marked_failed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_crash_left_incomplete_part_expires_without_erasing_cancel_history(
+    tmp_path: Path, cancelled: bool
+) -> None:
     service, data = setup(tmp_path)
     (tmp_path / "source.zip").write_bytes(data)
     program = """
@@ -345,6 +348,8 @@ with service.receiving('crash-left',int(sys.argv[2])) as sink:
 
     part = tmp_path / "work" / ".uploads" / "crash-left" / INCOMING_PART_NAME
     assert part.exists()
+    if cancelled:
+        assert service.cancel("crash-left")["error_code"] == "upload-cancelled"
     with service.state.transaction() as connection:
         connection.execute(
             "UPDATE package_uploads SET updated_at='2000-01-01T00:00:00+00:00' "
@@ -356,15 +361,19 @@ with service.receiving('crash-left',int(sys.argv[2])) as sink:
     assert result["removed"] == ["crash-left"]
     assert result["failures"] == []
     assert not part.exists()
-    assert service.get("crash-left")["status"] == "failed"
-    assert service.get("crash-left")["error_code"] == "upload-staging-expired"
-    assert "staging_token" not in service.get("crash-left")
-    event = service.get("crash-left")["events"][-1]
+    receipt = service.get("crash-left")
+    assert receipt["status"] == "failed"
+    assert receipt["error_code"] == ("upload-cancelled" if cancelled else "upload-staging-expired")
+    assert "staging_token" not in receipt
+    event = receipt["events"][-1]
     assert (event["action"], event["from_status"], event["to_status"]) == (
         "staging_expired",
-        "receiving",
-        "failed",
+        "cancelled" if cancelled else "receiving",
+        "cancelled" if cancelled else "failed",
     )
+    if cancelled:
+        assert receipt["events"][-2]["action"] == "cancel"
+        assert receive(service, data, "crash-left")["status"] == "ready"
 
 
 def test_retry_refreshes_expiry_before_part_and_crash_is_not_immediately_expired(

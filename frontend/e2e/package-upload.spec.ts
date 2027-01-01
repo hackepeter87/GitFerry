@@ -80,6 +80,54 @@ test("shows cancellation and restarts validation from the retained archive", asy
   expect(resumed).toBe(true);
 });
 
+test("can stop the exact cancelled upload while resumed validation is pending", async ({ page }) => {
+  const cancelled = { ...ready, upload_id: "upload-cancelled", status: "failed", summary: null, error_code: "upload-cancelled" };
+  let releaseResume!: () => void;
+  const heldResume = new Promise<void>((resolve) => { releaseResume = resolve; });
+  let markResumeStarted!: () => void;
+  const resumeStarted = new Promise<void>((resolve) => { markResumeStarted = resolve; });
+  let stoppedId = "";
+  await page.route("**/api/v1/package-uploads/upload-cancelled", (route) => route.fulfill({ json: cancelled }));
+  await page.route("**/api/v1/package-uploads/upload-cancelled/resume", async (route) => {
+    markResumeStarted();
+    await heldResume;
+    await route.fulfill({ status: 409, json: { error: { code: "upload_cancelled", message: "Upload cancelled" } } });
+  });
+  await page.route("**/api/v1/package-uploads/upload-cancelled/cancel", async (route) => {
+    stoppedId = new URL(route.request().url()).pathname.split("/").at(-2)!;
+    await route.fulfill({ json: cancelled });
+  });
+  await open(page, [cancelled]);
+  await page.getByRole("button", { name: /upload-cancelled/ }).click();
+  await page.getByRole("button", { name: "Restart validation" }).click();
+  await resumeStarted;
+  await page.getByRole("button", { name: "Stop validation" }).click();
+  await expect(page.getByText("Validation cancelled. The confirmed archive is retained; restart validation to continue.", { exact: true })).toBeVisible();
+  expect(stoppedId).toBe("upload-cancelled");
+  releaseResume();
+  await expect(page.getByRole("button", { name: "Stop validation" })).toHaveCount(0);
+});
+
+test("does not offer Stop while rechecking an already ready upload", async ({ page }) => {
+  let releaseResume!: () => void;
+  const heldResume = new Promise<void>((resolve) => { releaseResume = resolve; });
+  let markResumeStarted!: () => void;
+  const resumeStarted = new Promise<void>((resolve) => { markResumeStarted = resolve; });
+  await page.route("**/api/v1/package-uploads/upload-01234567-89ab-cdef-0123-456789abcdef", (route) => route.fulfill({ json: ready }));
+  await page.route("**/api/v1/package-uploads/upload-01234567-89ab-cdef-0123-456789abcdef/resume", async (route) => {
+    markResumeStarted();
+    await heldResume;
+    await route.fulfill({ json: ready });
+  });
+  await open(page, [ready]);
+  await page.getByRole("button", { name: /upload-01234567-89ab-cdef-0123-456789abcdef/ }).click();
+  await page.getByRole("button", { name: "Restart validation" }).click();
+  await resumeStarted;
+  await expect(page.getByRole("button", { name: "Stop validation" })).toHaveCount(0);
+  releaseResume();
+  await expect(page.getByText("Package validation completed.")).toBeVisible();
+});
+
 
 test("a second completed file receives a new upload ID", async ({ page }) => {
   const ids: string[] = [];

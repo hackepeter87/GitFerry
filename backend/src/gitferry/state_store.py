@@ -1034,12 +1034,21 @@ class StateStore:
         connection = self._connect()
         try:
             connection.execute(
-                "DELETE FROM executor_lease WHERE singleton = 1 AND owner_id = ?", (owner_id,)
+                "DELETE FROM executor_lease WHERE singleton = 1 AND owner_id = ? "
+                "AND NOT EXISTS (SELECT 1 FROM operations WHERE status = 'executing' "
+                "AND executor_id = ?)",
+                (owner_id, owner_id),
             )
         finally:
             connection.close()
 
-    def claim_operation(self, operation_id: str, executor_id: str) -> OperationRecord:
+    def claim_operation(
+        self,
+        operation_id: str,
+        executor_id: str,
+        *,
+        before_claim: Callable[[sqlite3.Connection], None] | None = None,
+    ) -> OperationRecord:
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -1066,6 +1075,8 @@ class StateStore:
                     f"operation {operation_id} cannot be claimed from status {status}"
                 )
             self._require_plan_dependencies(connection, operation_id)
+            if before_claim is not None:
+                before_claim(connection)
             now = _now()
             connection.execute(
                 "UPDATE operations SET status = 'executing', executor_id = ?, updated_at = ? "

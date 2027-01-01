@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -12,7 +13,7 @@ import httpx
 import pytest
 from gitferry.operations import ExecutorBusy, OperationExecutor
 from gitferry.plan_runner import PlanRunner
-from gitferry.state_store import OriginKey, TargetConfirmation
+from gitferry.state_store import OperationBlocked, OriginKey, TargetConfirmation
 from gitferry.transfer_plans import PlanService
 from test_transfer_plans import _plan, _store
 
@@ -135,6 +136,79 @@ def test_preflight_failure_has_no_writes_and_single_executor(tmp_path: Path) -> 
         == "local execution failed (ValueError); inspect selected operation evidence"
     )
     assert store.get_operation("op-1").status == "prepared"
+
+
+def test_cancel_committed_before_journal_claim_prevents_remote_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, evidence = _store(tmp_path)
+    service = PlanService(store)
+    plan = _plan(service, evidence)
+    plan_id = plan["plan_id"]
+    service.queue(plan_id, plan["digest"])
+    original_claim = store.claim_operation
+
+    def cancel_after_preflight(*args: Any, **kwargs: Any):
+        assert store.get_operation("op-1").status == "prepared"
+        assert service.cancel(plan_id)["cancel_requested"]
+        return original_claim(*args, **kwargs)
+
+    class Adapter:
+        def preflight(self, plan: dict[str, Any]) -> None:
+            pass
+
+        def apply(self, plan: dict[str, Any], executor: OperationExecutor) -> None:
+            def unexpected_write(intent: dict[str, Any]) -> TargetConfirmation:
+                pytest.fail("a cancellation committed before claim must prevent the write")
+
+            executor.execute("op-1", unexpected_write)
+
+    monkeypatch.setattr(store, "claim_operation", cancel_after_preflight)
+    stopped = PlanRunner(service, lambda _: nullcontext(Adapter())).run(plan_id)
+    assert stopped["status"] == "cancelled"
+    assert store.get_operation("op-1").status == "prepared"
+
+
+@pytest.mark.parametrize("unknown_recording_fails", [False, True])
+def test_local_confirm_failure_preserves_restart_reconciliation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unknown_recording_fails: bool
+) -> None:
+    store, evidence = _store(tmp_path)
+    service = PlanService(store)
+    plan = _plan(service, evidence)
+    plan_id = plan["plan_id"]
+    service.queue(plan_id, plan["digest"])
+    writes: list[str] = []
+
+    def lose_database_write(*args: Any, **kwargs: Any) -> None:
+        raise sqlite3.OperationalError("synthetic local write failure")
+
+    class Adapter:
+        def preflight(self, plan: dict[str, Any]) -> None:
+            pass
+
+        def apply(self, plan: dict[str, Any], executor: OperationExecutor) -> None:
+            def post(intent: dict[str, Any]) -> TargetConfirmation:
+                writes.append(intent["title"])
+                return TargetConfirmation("100", 1, "2026-01-01T00:00:00Z")
+
+            executor.execute("op-1", post)
+
+    with monkeypatch.context() as faults:
+        faults.setattr(store, "confirm_operation", lose_database_write)
+        if unknown_recording_fails:
+            faults.setattr(store, "mark_outcome_unknown", lose_database_write)
+        stopped = PlanRunner(service, lambda _: nullcontext(Adapter())).run(plan_id)
+    expected_plan = "failed" if unknown_recording_fails else "blocked"
+    expected_operation = "executing" if unknown_recording_fails else "outcome_unknown"
+    assert stopped["status"] == expected_plan
+    assert store.get_operation("op-1").status == expected_operation
+    restarted_store = type(store)(store.path)
+    with OperationExecutor(restarted_store, "synthetic-restarted") as executor:
+        assert restarted_store.get_operation("op-1").status == "outcome_unknown"
+        with pytest.raises(OperationBlocked, match="reconciliation required"):
+            executor.execute("op-1", lambda intent: pytest.fail("replayed remote write"))
+    assert writes == ["hello"]
 
 
 def test_lost_response_remains_unknown_and_cancel_stops_before_write(tmp_path: Path) -> None:

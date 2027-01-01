@@ -334,6 +334,110 @@ def test_version_24_upgrade_preserves_confirmed_signed_delivery(tmp_path) -> Non
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+@pytest.mark.parametrize("phase", ["staged", "published"])
+def test_schema_24_candidate_migrates_past_cancel_barrier_and_recovers(
+    tmp_path, monkeypatch, phase: str
+) -> None:
+    import shutil
+
+    import gitferry.package_archive as archive_module
+
+    current_root = tmp_path / "current"
+    current_root.mkdir()
+    service = jobs(current_root, monkeypatch)
+    export_id = f"migration-{phase}"
+    service.create(export_id, requested())
+    service.exports.run(export_id)
+    package = service.paths.package_directory / export_id
+    with service.state.read_connection() as connection:
+        capture_row = tuple(
+            connection.execute(
+                "SELECT * FROM source_exports WHERE export_id=?", (export_id,)
+            ).fetchone()
+        )
+
+    database = tmp_path / f"schema-24-{phase}.sqlite3"
+    package_root = tmp_path / f"packages-{phase}"
+    work_root = tmp_path / f"work-{phase}"
+    package_root.mkdir()
+    work_root.mkdir()
+    shutil.copytree(package, package_root / export_id)
+    delivery = work_root / ".downloads" / export_id
+    delivery.mkdir(parents=True)
+    archive_path = delivery / ("package.zip" if phase == "published" else "candidate.zip")
+    archive_module.write_package_archive(
+        package_root / export_id,
+        archive_path,
+        artifact=inspect_package(package_root / export_id),
+    )
+    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    size = archive_path.stat().st_size
+
+    with sqlite3.connect(database) as connection:
+        for version in range(1, 25):
+            connection.executescript(MIGRATIONS[version])
+            connection.execute("INSERT INTO schema_migrations VALUES (?,?)", (version, "synthetic"))
+        connection.execute("PRAGMA user_version=24")
+        connection.execute("INSERT INTO source_exports VALUES (?,?,?,?,?,?,?,?,?,?)", capture_row)
+        connection.execute(
+            "INSERT INTO source_export_deliveries(export_id,status,candidate_digest,"
+            "archive_sha256,archive_size,error_code,created_at,updated_at,signer_key_id) "
+            "VALUES (?,'running',?,NULL,?,NULL,?,?,NULL)",
+            (export_id, digest, size, capture_row[8], capture_row[9]),
+        )
+
+    paths = RuntimePaths(database, package_root, work_root)
+    recovered = SourceExportJobs(StateStore(database), paths)
+    pending = recovered.cancel(export_id)
+    assert pending["status"] == "running"
+    assert not pending["cancel_requested"] and pending["publish_started"]
+
+    ready = recovered.run_next()
+    assert ready is not None and ready["status"] == "ready"
+    assert ready["archive_sha256"] == digest and ready["archive_size"] == size
+    with recovered.open_download(export_id)[0] as stream:
+        assert hashlib.sha256(stream.read()).hexdigest() == digest
+
+
+def test_schema_24_unpaired_candidate_does_not_claim_publish_barrier(tmp_path) -> None:
+    database = tmp_path / "schema-24-unpaired.sqlite3"
+    with sqlite3.connect(database) as connection:
+        for version in range(1, 25):
+            connection.executescript(MIGRATIONS[version])
+            connection.execute("INSERT INTO schema_migrations VALUES (?,?)", (version, "synthetic"))
+        connection.execute("PRAGMA user_version=24")
+        connection.execute(
+            "INSERT INTO source_exports VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                "unpaired",
+                "a" * 64,
+                "{}",
+                "{}",
+                "captured",
+                "b" * 64,
+                "c" * 64,
+                None,
+                "synthetic",
+                "synthetic",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO source_export_deliveries(export_id,status,candidate_digest,"
+            "archive_size,created_at,updated_at) VALUES ('unpaired','running',?,NULL,?,?)",
+            ("d" * 64, "synthetic", "synthetic"),
+        )
+
+    package_root, work_root = tmp_path / "packages", tmp_path / "work"
+    package_root.mkdir()
+    work_root.mkdir()
+    recovered = SourceExportJobs(
+        StateStore(database), RuntimePaths(database, package_root, work_root)
+    )
+    pending = recovered.cancel("unpaired")
+    assert pending["status"] == "running" and pending["cancel_requested"]
+    assert not pending["publish_started"]
+
+
 def test_existing_executor_excludes_export_job(tmp_path, monkeypatch) -> None:
     service = jobs(tmp_path, monkeypatch)
     service.create("exclusive", requested())

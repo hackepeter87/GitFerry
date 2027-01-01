@@ -245,6 +245,40 @@ def test_cancel_after_archive_preserves_confirmed_bytes_and_resume_reuses_them(t
     )
 
 
+def test_failed_archive_retry_is_visible_and_can_be_cancelled(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    upload_id = "failed-validation-retry"
+
+    def fail_verification() -> None:
+        raise OSError("synthetic verification interruption")
+
+    with pytest.raises(OSError, match="verification interruption"):
+        with service.receiving(upload_id, len(data)) as sink:
+            sink.write(data)
+            sink.finish(after_publish_hook=fail_verification)
+    receipt = service.get(upload_id)
+    assert receipt["status"] == "failed"
+    assert receipt["archive_sha256"] == hashlib.sha256(data).hexdigest()
+
+    def cancel_during_retry() -> None:
+        active = service.get(upload_id)
+        assert active["status"] == "validating"
+        event = active["events"][-1]
+        assert (event["action"], event["from_status"], event["to_status"]) == (
+            "resume",
+            "failed",
+            "validating",
+        )
+        service.cancel(upload_id)
+
+    with pytest.raises(UploadCancelled):
+        service.resume(upload_id, after_publish_hook=cancel_during_retry)
+    assert service.get(upload_id)["error_code"] == "upload-cancelled"
+    completed = service.resume(upload_id)
+    assert completed["status"] == "ready"
+    assert completed["archive_sha256"] == receipt["archive_sha256"]
+
+
 def test_cancel_after_digest_receipt_resumes_from_confirmed_staging_candidate(tmp_path) -> None:
     service, data = setup(tmp_path)
     directory = service._directory("cancel-before-publish")
