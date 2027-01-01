@@ -472,6 +472,30 @@ class PackageUploads:
             _sync_directory(parent)
         return parent
 
+    def _retire_empty_extraction_parent(self, parent: Path) -> None:
+        """Retire the owned workspace after normal extraction or rejection."""
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        refuse_mounted_subtree(parent)
+        directory_fd = os.open(parent, flags)
+        try:
+            if set(os.listdir(directory_fd)) != {".owner"}:
+                return
+            record = self._read_staging_marker_at(directory_fd, name=".owner")
+            if record is None:
+                return
+            (token, device, inode), _ = record
+            if (
+                not parent.name.endswith(f"-{token}")
+                or (device, inode) != self._database_identity()
+            ):
+                raise UploadConflict("upload extraction ownership is unproven")
+            os.unlink(".owner", dir_fd=directory_fd)
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        parent.rmdir()
+        _sync_directory(parent.parent)
+
     def _retire_archive_staging_alias(
         self,
         directory: Path,
@@ -928,18 +952,22 @@ class PackageUploads:
                             shutil.rmtree(proof_work)
             else:
                 extraction_parent = self._prepare_extraction_parent(upload_id)
-                artifact = receive_package_archive(
-                    archive,
-                    destination,
-                    max_bytes=self.max_bytes,
-                    before_publish=None if self.require_trust else remember,
-                    policy=archive_policy(self.state) if self.require_trust else None,
-                    before_trusted_publish=remember if self.require_trust else None,
-                    before_extract=self._extraction_capacity_callback(
-                        "package", "package-expansion"
-                    ),
-                    staging_parent=extraction_parent,
-                )
+                try:
+                    artifact = receive_package_archive(
+                        archive,
+                        destination,
+                        max_bytes=self.max_bytes,
+                        before_publish=None if self.require_trust else remember,
+                        policy=archive_policy(self.state) if self.require_trust else None,
+                        before_trusted_publish=remember if self.require_trust else None,
+                        before_extract=self._extraction_capacity_callback(
+                            "package", "package-expansion"
+                        ),
+                        staging_parent=extraction_parent,
+                    )
+                finally:
+                    if extraction_parent is not None:
+                        self._retire_empty_extraction_parent(extraction_parent)
             if after_publish_hook is not None:
                 after_publish_hook()
             document = artifact.document

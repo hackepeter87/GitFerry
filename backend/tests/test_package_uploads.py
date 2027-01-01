@@ -308,7 +308,8 @@ def test_process_orphaned_extraction_is_recovered_under_enrolled_parent(tmp_path
     assert [item.name for item in parents[0].iterdir()] != [".owner"]
 
     assert service.resume("orphan")["status"] == "ready"
-    assert [item.name for item in parents[0].iterdir()] == [".owner"]
+    assert not parents[0].exists()
+    assert (service.paths.package_directory / "orphan" / "package.json").is_file()
 
 
 def test_unexpected_extraction_parent_symlink_is_preserved_and_rejected(tmp_path) -> None:
@@ -380,7 +381,8 @@ def test_empty_extraction_parent_after_crash_is_enrolled_on_retry(tmp_path) -> N
     assert list(parent.iterdir()) == []
 
     assert service.resume("orphan")["status"] == "ready"
-    assert [item.name for item in parent.iterdir()] == [".owner"]
+    assert not parent.exists()
+    assert (service.paths.package_directory / "orphan" / "package.json").is_file()
 
 
 def test_partial_token_bound_extraction_marker_is_restarted(tmp_path) -> None:
@@ -391,7 +393,8 @@ def test_partial_token_bound_extraction_marker_is_restarted(tmp_path) -> None:
     assert pending.read_bytes().startswith(b"gitferry-upload-v1")
 
     assert service.resume("orphan")["status"] == "ready"
-    assert [item.name for item in parent.iterdir()] == [".owner"]
+    assert not parent.exists()
+    assert (service.paths.package_directory / "orphan" / "package.json").is_file()
 
 
 def test_foreign_extraction_parent_child_is_preserved_and_rejected(tmp_path) -> None:
