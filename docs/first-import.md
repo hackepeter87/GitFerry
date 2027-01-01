@@ -98,7 +98,7 @@ The export signs the archive with the configured local key. Receipt verifies the
 complete file inventory against local signer trust, then validates manifest
 relationships and author references before publishing the directory. Earlier
 unsigned archives require a local exception for the exact byte digest. The
-archive limit is 64 GiB and at most 4,096 ZIP members. These are safety
+archive limit is 64 GiB. Signed archives allow at most 4,096 ZIP members. Historical archives retain the 10,000-member cap. These are safety
 limits; measured transfer capacity is qualified separately. Compression, links,
 special files, undeclared files, duplicate names and path traversal are rejected.
 Existing destinations are preserved. Reports say `validated-files-only` and

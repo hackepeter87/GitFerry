@@ -30,6 +30,7 @@ test("manages public signer keys and exact legacy exceptions in the authenticate
   });
 
   await page.goto("/");
+  await page.getByRole("button", { name: "Manage transport trust" }).click();
   await expect(page.getByRole("heading", { name: "Transport trust" })).toBeVisible();
   await expect(page.getByText("key-synthetic", { exact: true })).toBeVisible();
   await expect(page.getByText(archiveHash)).toBeVisible();
@@ -64,6 +65,7 @@ test("explains malformed signer keys and archive digests", async ({ page }) => {
   await page.route("**/api/v1/packages", (route) => route.fulfill({ json: [] }));
   await page.route("**/api/v1/transport-trust", (route) => route.fulfill({ json: { signers: [], legacy: [] } }));
   await page.goto("/");
+  await page.getByRole("button", { name: "Manage transport trust" }).click();
   await page.getByRole("button", { name: "Add signer" }).click();
   await expect(page.getByRole("alert")).toContainText("base64 encoded raw Ed25519 public key");
   await page.getByRole("button", { name: "Add archive exception" }).click();

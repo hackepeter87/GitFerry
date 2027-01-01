@@ -54,10 +54,12 @@ def key_id(public_key: Ed25519PublicKey) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def validate_inventory_names(names: Iterable[str]) -> tuple[str, ...]:
+def validate_inventory_names(
+    names: Iterable[str], *, limit: int = MAX_INVENTORY_FILES
+) -> tuple[str, ...]:
     """Validate portable member names and reject aliases and file-prefix conflicts."""
     values = tuple(names)
-    if len(values) > MAX_INVENTORY_FILES:
+    if len(values) > limit:
         raise PackageError("transport inventory contains too many files")
     folded: dict[str, str] = {}
     component_paths: dict[str, str] = {}

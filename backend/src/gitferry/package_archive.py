@@ -32,6 +32,7 @@ from gitferry.transport import MAX_MANIFEST_BYTES, ManifestValidationError, _par
 from gitferry.transport_envelope import (
     ENVELOPE_NAME,
     MAX_ENVELOPE_BYTES,
+    MAX_INVENTORY_FILES,
     SIGNATURE_BYTES,
     SIGNATURE_NAME,
     EnvelopeContext,
@@ -44,6 +45,7 @@ from gitferry.transport_envelope import (
 PACKAGE_NAME = "package.json"
 PACKAGE_DIGEST_NAME = "package.sha256"
 _CHUNK = 1024 * 1024
+_MAX_LEGACY_ARCHIVE_FILES = 10000
 
 
 class ArchiveTrustError(PackageError):
@@ -147,7 +149,10 @@ def write_package_archive(
     """Stream a validated package directory into an uncompressed ZIP archive."""
     artifact = inspect_package(directory)
     controls: tuple[str, ...] = (ENVELOPE_NAME, SIGNATURE_NAME) if signing_key is not None else ()
-    validate_inventory_names((*artifact.files, *controls))
+    validate_inventory_names(
+        (*artifact.files, *controls),
+        limit=MAX_INVENTORY_FILES if controls else _MAX_LEGACY_ARCHIVE_FILES,
+    )
     signed = (
         create_envelope(
             artifact.files,
@@ -317,7 +322,7 @@ def receive_package_archive(
     destination: Path,
     *,
     max_bytes: int = 64 * 1024**3,
-    max_files: int = 10000,
+    max_files: int = _MAX_LEGACY_ARCHIVE_FILES,
     before_publish: Callable[[PackageArtifact], None] | None = None,
     policy: ArchivePolicy | None = None,
     before_trusted_publish: Callable[[PackageArtifact, ArchiveEvidence], None] | None = None,
@@ -367,7 +372,12 @@ def receive_package_archive(
                         raise PackageError(f"duplicate ZIP member: {name}")
                     members[name] = info
                     advertised += info.file_size
-                validate_inventory_names(members)
+                member_limit = (
+                    min(max_files, MAX_INVENTORY_FILES)
+                    if ENVELOPE_NAME in members or SIGNATURE_NAME in members
+                    else max_files
+                )
+                validate_inventory_names(members, limit=member_limit)
                 if advertised > max_bytes:
                     raise PackageError("archive exceeds byte limit")
                 evidence, verified = _inspect_archive_trust(

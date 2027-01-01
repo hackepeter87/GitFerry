@@ -129,7 +129,8 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
             store = service(request).store
             runtime = getattr(request.app.state, "runtime", None)
             paths = RuntimePaths.from_environment() if runtime is None else runtime.paths
-            plan = prepare_operator_plan(store, paths, await _json_body(request))
+            values = await _json_body(request)
+            plan = await run_in_threadpool(prepare_operator_plan, store, paths, values)
             return _reconciliation_actions(service(request).store, plan)
         except TransportTrustBusy:
             raise AuthBoundaryError(

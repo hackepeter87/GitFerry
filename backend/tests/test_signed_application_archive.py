@@ -164,3 +164,18 @@ def test_upgraded_upload_recovers_existing_ref_only_after_exact_approval(tmp_pat
     assert restored["package_digest"] == original.digest_sha256
     assert restored["summary"]["transport_trust"]["status"] == "legacy"
     assert published.stat().st_ino == inode
+
+
+def test_signed_archive_preserves_long_package_id(tmp_path):
+    source = tmp_path / "source"
+    descriptor, _ = with_metadata(source, 2)
+    descriptor["package_id"] = "a" * 128
+    source_package = write_package(source, descriptor)
+    state = StateStore(tmp_path / "recipient.sqlite3")
+    key = Ed25519PrivateKey.generate()
+    TransportTrust(state).trust_signer(key.public_key(), "provision")
+    archive = tmp_path / "signed.zip"
+    write_package_archive(source, archive, signing_key=key)
+    received = receive_package_archive(archive, tmp_path / "received", policy=archive_policy(state))
+    assert received.digest_sha256 == source_package.digest_sha256
+    assert received.document["package_id"] == descriptor["package_id"]

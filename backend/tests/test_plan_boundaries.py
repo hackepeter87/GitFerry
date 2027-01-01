@@ -391,3 +391,23 @@ def test_raw_http_plan_preparation_cannot_omit_package_verification(tmp_path):
         assert client.get("/api/v1/plans").json() == []
     with state.read_connection() as connection:
         assert connection.execute("SELECT COUNT(*) FROM operations").fetchone()[0] == 0
+
+
+def test_http_plan_preparation_runs_outside_the_asgi_event_loop(tmp_path, monkeypatch):
+    import asyncio
+
+    import pytest
+    from gitferry import plan_api
+
+    state, request = configured_plan(tmp_path)
+    actual_prepare = plan_api.prepare_operator_plan
+
+    def observed_prepare(*args):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        return actual_prepare(*args)
+
+    monkeypatch.setattr(plan_api, "prepare_operator_plan", observed_prepare)
+    client, csrf = _client(state)
+    response = client.post("/api/v1/plans/prepare", json=request, headers={"x-gitferry-csrf": csrf})
+    assert response.status_code == 200

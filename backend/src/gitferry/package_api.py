@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
+from starlette.concurrency import run_in_threadpool
 
 from gitferry.application_package import PackageError
 from gitferry.auth_api import (
@@ -172,7 +173,7 @@ async def _run(
 ) -> dict[str, Any]:
     try:
         value = await _json_body(request)
-        return operation(_service(request), value)
+        return await run_in_threadpool(operation, _service(request), value)
     except AuthBoundaryError:
         raise
     except ReturnBaselineMismatch:
