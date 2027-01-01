@@ -91,12 +91,14 @@ ASSERTIONS = frozenset(
         "git_return_existing_branch_fast_forward",
         "git_return_clone_reachable_object",
         "git_return_selected_drift_blocks_before_push",
+        "git_return_live_writer_after_preflight",
         "git_return_protected_ref_blocks_before_push",
         "git_return_lost_response_requires_exact_recovery",
         "git_return_replay_restart_no_duplicate",
         "git_return_control_and_network_isolation",
         "git_joint_return_v6_file_only",
         "git_joint_return_desktop_unknown_resolution",
+        "git_joint_reconciliation_timestamp_persisted",
         "git_joint_return_desktop_package_rejections",
         "git_joint_return_metadata_identity_and_parent",
         "git_joint_return_git_ref_and_control",
@@ -451,6 +453,7 @@ def run_source_export_probe() -> dict[str, Any]:
     docker_copy("gitferry-b:/state/package-admission/git-return-real.zip", return_archive)
     docker_copy(return_archive, "gitferry-a:/state/source-export/git-return-real.zip")
     return_drift = _git_return_worker("gitferry-a", "drift-a")
+    return_live_writer = _git_return_worker("gitferry-a", "live-writer-a")
     drift_evidence = WORK / "return-drift-operator.json"
     drift_evidence.write_text(json.dumps(return_drift), encoding="utf-8")
     drift_snapshot = _git_return_worker("gitferry-a", "admission-snapshot-a")
@@ -559,6 +562,7 @@ def run_source_export_probe() -> dict[str, Any]:
             {
                 "export": return_export,
                 "drift": return_drift,
+                "live_writer": return_live_writer,
                 "desktop_drift": desktop_drift,
                 "protected": return_protected,
                 "crash": return_crash,
@@ -856,6 +860,16 @@ def run_source_export_probe() -> dict[str, Any]:
         and return_drift["cleanup_restored"]
         and return_drift["persisted_after_live_ref_restored"]
     )
+    assertions["git_return_live_writer_after_preflight"] = (
+        return_live_writer["status"] == "blocked"
+        and return_live_writer["writer_ran"]
+        and return_live_writer["lease_rejected"]
+        and return_live_writer["rejected_push_halted"]
+        and return_live_writer["writer_ref_persisted"]
+        and return_live_writer["other_refs_unchanged"]
+        and return_live_writer["cleanup_restored"]
+        and return_live_writer["control_unchanged"]
+    )
     assertions["git_return_protected_ref_blocks_before_push"] = (
         return_protected["status"] == "blocked" and return_protected["no_push"]
     )
@@ -909,6 +923,11 @@ def run_source_export_probe() -> dict[str, Any]:
                 joint_restart,
             )
         )
+    )
+    reconciliation_recorded_at = joint_recovery.get("reconciliation_recorded_at")
+    assertions["git_joint_reconciliation_timestamp_persisted"] = (
+        bool(reconciliation_recorded_at)
+        and joint_restart.get("reconciliation_recorded_at") == reconciliation_recorded_at
     )
     assertions["git_joint_return_desktop_unknown_resolution"] = (
         joint_fault_writes
@@ -1085,6 +1104,7 @@ def run_source_export_probe() -> dict[str, Any]:
         "source_browser": source_browser,
         "desktop_return_package_rejections": package_rejections,
         "desktop_return_drift": desktop_drift,
+        "git_return_live_writer": return_live_writer,
         "desktop_return_recovery": {
             "issue_post": marked_issue_posts[0],
             "verified_create_response": operator["verified_create_response"],
@@ -1093,6 +1113,10 @@ def run_source_export_probe() -> dict[str, Any]:
             "wrong_candidate_rejected": joint_recovery["wrong_candidate_rejected"],
             "verified_before_confirmation": joint_recovery["target_verified_before_confirmation"],
             "issue_confirmed": joint_recovery["issue_confirmed"],
+            "reconciliation_recorded_at": reconciliation_recorded_at,
+            "reconciliation_recorded_at_after_restart": joint_restart.get(
+                "reconciliation_recorded_at"
+            ),
             "no_remote_writes_during_confirmation": joint_recovery_read_only,
             "plan_confirmed": joint_resume["confirmed"],
             "read_only_after_restart": joint_no_remote_writes_after_restart,

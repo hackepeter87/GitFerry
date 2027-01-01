@@ -80,6 +80,10 @@ async function refresh(): Promise<void> {
         <pre>{{ format(details.observation.facts) }}</pre>
       </dd>
       <dd v-else>No target values have been recorded for this operation.</dd>
+      <template v-if="details.reconciliation">
+        <dt>Confirmed by explicit reconciliation</dt>
+        <dd><time :datetime="details.reconciliation.created_at">{{ details.reconciliation.created_at }}</time></dd>
+      </template>
     </dl>
   </details>
 </template>

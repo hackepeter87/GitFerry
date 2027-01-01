@@ -69,8 +69,14 @@ vulnerability database into an empty, run-local cache before scanning; no Docker
 scanner installation is required for anonymously accessible public registries. Registry
 authentication may still be necessary for private candidates or when anonymous rate limits apply.
 
-The generated `report.json` records tag, resolved digest, platform, Node/Python/Java/OpenSSL/glibc,
-Git and Python-linked SQLite observations and relevant Debian or Alpine packages. The Alpine runtime
+The generated `report.json` records tag, resolved digest, platform, Node, Bun, Python, Java,
+OpenSSL, glibc, Git and Python-linked SQLite observations and relevant Debian or Alpine packages.
+For OCI builds, the Bun frontend stage installs from the existing npm lockfile in frozen mode
+with package lifecycle scripts disabled. Developer and CI frontend checks continue to use Node/npm
+and the same lockfile. The OCI frontend and Python stages apply distribution updates before
+installing project dependencies. Retain the scans of the immutable upstream bases and independently
+scan the exact built frontend stage and final runtime. Compare any findings with their installed
+package revisions and vendor advisories. The Alpine runtime
 installs patched distribution packages during the build and removes the Python installation tooling
 after checking the installed dependencies. Keep the upstream base and final OCI archive scans separate.
 Separate Trivy JSON files retain the scanner

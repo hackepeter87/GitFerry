@@ -187,12 +187,14 @@ def test_reconciliation_previews_then_rechecks_and_commits_only_current_proof(
     client, csrf = _client(state)
     root = f"/api/v1/plans/{plan['plan_id']}"
     url = f"{root}/operations/{operation_id}/reconciliation"
+    evidence_url = f"{root}/operations/{operation_id}/evidence"
     candidate = {"digest": plan["digest"], "target_global_id": "123", "target_issue_index": 8}
     headers = {"x-gitferry-csrf": csrf}
     with client:
         operations = client.get(root).json()["operations"]
         assert operations[0]["reconciliation"] == {"requires_issue_index": True}
         assert operations[1]["reconciliation"] is None
+        assert client.get(evidence_url).json()["reconciliation"] is None
         assert client.post(f"{url}/preview", json=candidate).status_code == 403
         assert client.post(f"{url}/confirm", json=candidate, headers=headers).status_code == 422
         assert not checks
@@ -219,6 +221,11 @@ def test_reconciliation_previews_then_rechecks_and_commits_only_current_proof(
         assert state.get_object_mapping(issue["origin_id"], "target").target_global_id == "123"
         assert client.post(f"{url}/confirm", json=confirmation, headers=headers).status_code == 409
         assert checks == [("123", 8)] * 4
+        evidence = client.get(evidence_url).json()
+        assert evidence["reconciliation"] == {
+            "created_at": state.operation_evidence(operation_id)["events"][-1]["created_at"]
+        }
+        assert proof["proof_digest"] not in str(evidence)
 
     event = StateStore(state.path).operation_evidence(operation_id)["events"][-1]
     assert event["reason"] == "explicit reconciliation"

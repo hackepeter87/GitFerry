@@ -406,12 +406,19 @@ class PlanService:
                 "ORDER BY event_id DESC LIMIT 1",
                 (operation_id,),
             ).fetchone()
+            reconciliation = connection.execute(
+                "SELECT created_at FROM operation_events WHERE operation_id=? AND "
+                "from_status='outcome_unknown' AND to_status='confirmed' AND "
+                "reason='explicit reconciliation' ORDER BY event_id DESC LIMIT 1",
+                (operation_id,),
+            ).fetchone()
             return {
                 "origin": dict(origin) if origin else None,
                 "target": dict(target) if target else None,
                 "parent": (
                     {"origin_id": parent_id, **dict(parent)} if parent is not None else None
                 ),
+                "reconciliation": dict(reconciliation) if reconciliation else None,
                 "observation": (
                     {
                         "facts": json.loads(observation["facts"]),

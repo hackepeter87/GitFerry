@@ -19,6 +19,7 @@ from typing import Any
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*:[A-Za-z0-9][A-Za-z0-9._-]*$")
 PACKAGE_PREFIXES = (
+    "busybox",
     "ca-certificates",
     "git",
     "libc6",
@@ -44,14 +45,24 @@ else
   printf 'os_id=unknown\n'
   printf 'os_version=unknown\n'
 fi
-if command -v node >/dev/null 2>&1; then
-  node_version=$(node --version)
-  node_openssl=$(node -p 'process.versions.openssl')
-  printf 'node=%s\nnode_openssl=%s\n' "$node_version" "$node_openssl"
+if command -v bun >/dev/null 2>&1; then
+  bun_version=$(bun --version)
+  bun_revision=$(bun --revision)
+  printf 'bun=%s\nbun_revision=%s\n' "$bun_version" "$bun_revision"
 else
-  printf 'node=not-installed\n'
-  printf 'node_openssl=not-installed\n'
+  printf 'bun=not-installed\nbun_revision=not-installed\n'
 fi
+# Some Bun images expose a Node compatibility alias, not a Node executable.
+node_version=not-installed
+node_openssl=not-installed
+if command -v node >/dev/null 2>&1; then
+  node_bun_alias=$(node -p 'process.versions.bun || ""')
+  if [ -z "$node_bun_alias" ]; then
+    node_version=$(node --version)
+    node_openssl=$(node -p 'process.versions.openssl')
+  fi
+fi
+printf 'node=%s\nnode_openssl=%s\n' "$node_version" "$node_openssl"
 if command -v python >/dev/null 2>&1; then
   python_version=$(python --version 2>&1)
   python_openssl=$(python -c 'import ssl; print(ssl.OPENSSL_VERSION)')
@@ -179,6 +190,8 @@ def parse_probe(output: str) -> tuple[dict[str, str], list[dict[str, str]]]:
         "os_version",
         "node",
         "node_openssl",
+        "bun",
+        "bun_revision",
         "python",
         "python_openssl",
         "python_sqlite",

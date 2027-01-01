@@ -772,8 +772,12 @@ def _desktop_return_recovery_evidence(report: dict[str, Any]) -> bool:
     evidence = _value(report, "source_exports.desktop_return_recovery")
     if not isinstance(evidence, dict):
         return False
+    recorded = evidence.get("reconciliation_recorded_at")
     return (
-        evidence.get("issue_post")
+        isinstance(recorded, str)
+        and bool(re.match(r"^\d{4}-\d{2}-\d{2}T", recorded))
+        and recorded == evidence.get("reconciliation_recorded_at_after_restart")
+        and evidence.get("issue_post")
         == {
             "method": "POST",
             "path": "/api/v1/repos/source-export-lab/selected/issues",
@@ -1151,12 +1155,14 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                         "git_return_ref_object_exact",
                         "git_return_existing_branch_fast_forward",
                         "git_return_selected_drift_blocks_before_push",
+                        "git_return_live_writer_after_preflight",
                         "git_return_protected_ref_blocks_before_push",
                         "git_return_lost_response_requires_exact_recovery",
                         "git_return_replay_restart_no_duplicate",
                         "git_return_control_and_network_isolation",
                         "git_joint_return_v6_file_only",
                         "git_joint_return_desktop_unknown_resolution",
+                        "git_joint_reconciliation_timestamp_persisted",
                         "git_joint_return_desktop_package_rejections",
                         "git_joint_return_metadata_identity_and_parent",
                         "git_joint_return_git_ref_and_control",
@@ -1169,6 +1175,19 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                 ),
             )
             and _desktop_return_recovery_evidence(report)
+            and _value(report, "source_exports.git_return_live_writer.status") == "blocked"
+            and all(
+                _value(report, f"source_exports.git_return_live_writer.{key}") is True
+                for key in (
+                    "writer_ran",
+                    "lease_rejected",
+                    "rejected_push_halted",
+                    "writer_ref_persisted",
+                    "other_refs_unchanged",
+                    "cleanup_restored",
+                    "control_unchanged",
+                )
+            )
             and _desktop_return_rejections_evidence(report)
             and all(
                 _value(report, f"source_exports.desktop_return_drift.{key}") is True

@@ -19,6 +19,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import plan_worker
@@ -501,6 +502,7 @@ def _run_return_plan(
     plan: dict[str, Any],
     *,
     crash_after_remote: bool = False,
+    adapter_type: type[DiagnosticReturnAdapter] = DiagnosticReturnAdapter,
 ) -> dict[str, Any]:
     service.queue(plan["plan_id"], plan["digest"])
     plan_worker.ROOT = A_ROOT
@@ -509,9 +511,7 @@ def _run_return_plan(
     adapters: list[DiagnosticReturnAdapter] = []
 
     def adapter(_: dict[str, Any]) -> DiagnosticReturnAdapter:
-        created = DiagnosticReturnAdapter(
-            state, paths, LocalReferences(A_ROOT / "secrets", A_ROOT / "ca")
-        )
+        created = adapter_type(state, paths, LocalReferences(A_ROOT / "secrets", A_ROOT / "ca"))
         adapters.append(created)
         return created
 
@@ -578,6 +578,101 @@ def drift_return() -> dict[str, Any]:
         "control_unchanged": control == _git_refs(A_ROOT, A_URL, CONTROL_REPOSITORY),
         "target_unreachable": _unreachable("target", 3000),
     }
+
+
+def live_writer_return() -> dict[str, Any]:
+    state, paths, _, plan, _ = _prepare_return_plan()
+    isolated_database = paths.state_database.with_name("git-return-live-writer.sqlite3")
+    isolated_database.touch(mode=0o600, exist_ok=False)
+    with state.read_connection() as source, closing(sqlite3.connect(isolated_database)) as copy:
+        source.backup(copy)
+    writer_state = StateStore(isolated_database)
+    service = PlanService(writer_state)
+    before = _git_refs(A_ROOT, A_URL, REPOSITORY)
+    control = _git_refs(A_ROOT, A_URL, CONTROL_REPOSITORY)
+    selected_ref = "refs/heads/offline-return"
+    if selected_ref in before:
+        raise RuntimeError("live-writer probe requires the synthetic return ref to be absent")
+    writer_oid = before["refs/heads/main"]
+    (selected,) = [step for step in plan["operations"] if step["intent"].get("ref") == selected_ref]
+    desired_oid = selected["intent"]["new_oid"]
+    if writer_oid == desired_oid or selected["intent"]["old_oid"] is not None:
+        raise RuntimeError("live-writer probe requires distinct commits and a create-ref intent")
+    operation_id = selected["operation_id"]
+    document = plan["document"]
+    plan = service.create(
+        target_instance_key=document["target_instance_key"],
+        profile_revision=document["profile_revision"],
+        evidence_digest=document["evidence_digest"],
+        round_key=document["round_key"],
+        inventory=document["inventory"],
+        operation_ids=[operation_id],
+        dependencies={operation_id: []},
+        required_bytes=document["required_bytes"],
+    )
+    evidence = {"writer_ran": False, "lease_rejected": False}
+
+    class LiveWriterAdapter(DiagnosticReturnAdapter):
+        def preflight(self, selected_plan: dict[str, Any]) -> None:
+            super().preflight(selected_plan)
+            if self.bundles is None:
+                raise RuntimeError("return bundle pusher was not initialized")
+            original_run = self.bundles._run_git
+
+            def write_after_preflight(
+                args: list[str], *, cwd: Path | None
+            ) -> subprocess.CompletedProcess[str]:
+                if args and args[0] == "push" and not evidence["writer_ran"]:
+                    if (
+                        f"--force-with-lease={selected_ref}:" not in args
+                        or f"{desired_oid}:{selected_ref}" not in args
+                    ):
+                        raise RuntimeError("unexpected GitFerry push in the live-writer probe")
+                    _git_set_return_ref(A_ROOT, A_URL)
+                    evidence["writer_ran"] = True
+                    run = subprocess.run
+
+                    def observe_push(*command: Any, **settings: Any) -> Any:
+                        try:
+                            return run(*command, **settings)
+                        except subprocess.CalledProcessError as exc:
+                            evidence["lease_rejected"] = any(
+                                line.startswith("!\t")
+                                and line.split("\t", 2)[1].endswith(f":{selected_ref}")
+                                and line.endswith("[rejected] (stale info)")
+                                for line in (exc.stdout or "").splitlines()
+                                if line.count("\t") == 2
+                            )
+                            raise
+
+                    with patch.object(subprocess, "run", side_effect=observe_push):
+                        return original_run(["push", "--porcelain", *args[1:]], cwd=cwd)
+                return original_run(args, cwd=cwd)
+
+            self.bundles._run_git = write_after_preflight
+
+    try:
+        result = _run_return_plan(
+            writer_state, paths, service, plan, adapter_type=LiveWriterAdapter
+        )
+        after_writer = _git_refs(A_ROOT, A_URL, REPOSITORY)
+    finally:
+        if evidence["writer_ran"]:
+            _git_set_return_ref(A_ROOT, A_URL, delete=True)
+    restored = _git_refs(A_ROOT, A_URL, REPOSITORY)
+    evidence.update(
+        {
+            "writer_ref_persisted": after_writer.get(selected_ref) == writer_oid,
+            "other_refs_unchanged": {ref: oid for ref, oid in before.items() if ref != selected_ref}
+            == {ref: oid for ref, oid in after_writer.items() if ref != selected_ref},
+            "cleanup_restored": restored == before,
+            "control_unchanged": control == _git_refs(A_ROOT, A_URL, CONTROL_REPOSITORY),
+            "rejected_push_halted": result["status"] == "blocked"
+            and StateStore(isolated_database).get_operation(operation_id).status
+            == "outcome_unknown",
+        }
+    )
+    return {"status": result["status"], **evidence}
 
 
 def protected_return() -> dict[str, Any]:
@@ -1544,6 +1639,7 @@ def main() -> None:
         "apply-a": apply_return,
         "replay-a": replay_return,
         "drift-a": drift_return,
+        "live-writer-a": live_writer_return,
         "protected-a": protected_return,
         "crash-a": crash_return,
         "recover-a": recover_return,

@@ -342,7 +342,19 @@ def complete_probe_report() -> dict[str, object]:
                     ),
                 )
             },
+            "git_return_live_writer": {
+                "status": "blocked",
+                "writer_ran": True,
+                "lease_rejected": True,
+                "rejected_push_halted": True,
+                "writer_ref_persisted": True,
+                "other_refs_unchanged": True,
+                "cleanup_restored": True,
+                "control_unchanged": True,
+            },
             "desktop_return_recovery": {
+                "reconciliation_recorded_at": "2027-01-01T10:00:00+00:00",
+                "reconciliation_recorded_at_after_restart": "2027-01-01T10:00:00+00:00",
                 "issue_post": {
                     "method": "POST",
                     "path": "/api/v1/repos/source-export-lab/selected/issues",
@@ -448,12 +460,14 @@ def complete_probe_report() -> dict[str, object]:
                     "git_return_ref_object_exact",
                     "git_return_existing_branch_fast_forward",
                     "git_return_selected_drift_blocks_before_push",
+                    "git_return_live_writer_after_preflight",
                     "git_return_protected_ref_blocks_before_push",
                     "git_return_lost_response_requires_exact_recovery",
                     "git_return_replay_restart_no_duplicate",
                     "git_return_control_and_network_isolation",
                     "git_joint_return_v6_file_only",
                     "git_joint_return_desktop_unknown_resolution",
+                    "git_joint_reconciliation_timestamp_persisted",
                     "git_joint_return_desktop_package_rejections",
                     "git_joint_return_metadata_identity_and_parent",
                     "git_joint_return_git_ref_and_control",
@@ -1101,12 +1115,14 @@ def test_create_recovery_requires_matching_endpoint_and_lost_response_marker(
         "git_return_ref_object_exact",
         "git_return_existing_branch_fast_forward",
         "git_return_selected_drift_blocks_before_push",
+        "git_return_live_writer_after_preflight",
         "git_return_protected_ref_blocks_before_push",
         "git_return_lost_response_requires_exact_recovery",
         "git_return_replay_restart_no_duplicate",
         "git_return_control_and_network_isolation",
         "git_joint_return_v6_file_only",
         "git_joint_return_desktop_unknown_resolution",
+        "git_joint_reconciliation_timestamp_persisted",
         "git_joint_return_desktop_package_rejections",
         "git_joint_return_metadata_identity_and_parent",
         "git_joint_return_git_ref_and_control",
@@ -1132,6 +1148,8 @@ def test_source_capture_assertion_is_required(tmp_path: Path, assertion: str) ->
         "unknown_after_restart",
         "wrong_candidate_rejected",
         "no_remote_writes_during_confirmation",
+        "reconciliation_recorded_at",
+        "reconciliation_recorded_at_after_restart",
     ],
 )
 def test_desktop_return_recovery_requires_fault_and_confirmation_evidence(
@@ -1139,6 +1157,19 @@ def test_desktop_return_recovery_requires_fault_and_confirmation_evidence(
 ) -> None:
     report = complete_probe_report()
     del report["source_exports"]["desktop_return_recovery"][missing]
+    assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
+
+
+def test_desktop_return_recovery_rejects_mismatched_audit_timestamp(tmp_path: Path) -> None:
+    report = complete_probe_report()
+    evidence = report["source_exports"]["desktop_return_recovery"]
+    evidence["reconciliation_recorded_at_after_restart"] = "2027-01-01T11:00:00+00:00"
+    assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
+
+
+def test_live_git_writer_requires_verified_rejection(tmp_path: Path) -> None:
+    report = complete_probe_report()
+    report["source_exports"]["git_return_live_writer"]["lease_rejected"] = False
     assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
 
 
