@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
@@ -31,6 +32,10 @@ from .state_store import TargetConfirmation
 
 class GiteaBundleError(RuntimeError):
     """Bundle validation or publication failed; a write outcome may be unknown."""
+
+
+class GitStorageUnavailable(GiteaBundleError):
+    """Git reported that its local or remote storage limit was reached."""
 
 
 class GitReturnRefDrift(GiteaBundleError):
@@ -87,8 +92,16 @@ class GiteaBundlePusher(AbstractContextManager["GiteaBundlePusher"]):
             self.base_url = normalize_url(self.base_url)
         except ProfileValidationError:
             raise GiteaBundleError("base URL must be HTTPS without credentials or query") from None
-        if not self.username or not self.token:
-            raise GiteaBundleError("local Git credentials are required")
+        if (
+            not self.username
+            or not self.token
+            or any(
+                character in value
+                for character in "\r\n\0"
+                for value in (self.username, self.token)
+            )
+        ):
+            raise GiteaBundleError("valid local Git credentials are required")
 
     def _repository_url(self, repository: str) -> str:
         if not _REPOSITORY.fullmatch(repository):
@@ -522,73 +535,77 @@ class GiteaBundlePusher(AbstractContextManager["GiteaBundlePusher"]):
         }
 
     def _run_git(self, args: list[str], *, cwd: Path | None) -> subprocess.CompletedProcess[str]:
-        script_path: Path | None = None
+        # Pass the token only in the child environment. Git executes the static
+        # credential helper without creating an executable on the work mount.
+        helper = (
+            'credential.helper=!f() { if test "$1" = get; then '
+            """printf 'password=%s\\n\\n' "$GITFERRY_GIT_TOKEN"; fi; }; f"""
+        )
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "TMPDIR": os.fspath(self.work_root),
+            "LC_ALL": "C",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GITFERRY_GIT_TOKEN": self.token,
+        }
+        if self.ca_file is not None:
+            env["GIT_SSL_CAINFO"] = str(self.ca_file)
+        elif os.environ.get("SSL_CERT_FILE"):
+            env["GIT_SSL_CAINFO"] = os.environ["SSL_CERT_FILE"]
+        command = [
+            "git",
+            "-c",
+            f"credential.username={self.username}",
+            "-c",
+            "credential.helper=",
+            "-c",
+            helper,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "http.followRedirects=false",
+            "-c",
+            "http.sslVerify=true",
+            "--no-optional-locks",
+            *args,
+        ]
         try:
-            with tempfile.NamedTemporaryFile(
-                "w", prefix="gitferry-askpass-", delete=False, dir=self.work_root
-            ) as script:
-                script.write("#!/bin/sh\nprintf '%s\\n' \"$GITFERRY_ASKPASS_TOKEN\"\n")
-                script_path = Path(script.name)
-            script_path.chmod(0o700)
-            env = {
-                "PATH": os.environ.get("PATH", ""),
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_CONFIG_SYSTEM": os.devnull,
-                "GIT_TERMINAL_PROMPT": "0",
-                "GIT_ASKPASS": str(script_path),
-                "GITFERRY_ASKPASS_TOKEN": self.token,
-            }
-            if self.ca_file is not None:
-                env["GIT_SSL_CAINFO"] = str(self.ca_file)
-            elif os.environ.get("SSL_CERT_FILE"):
-                env["GIT_SSL_CAINFO"] = os.environ["SSL_CERT_FILE"]
-            command = [
-                "git",
-                "-c",
-                f"credential.username={self.username}",
-                "-c",
-                "credential.helper=",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "http.followRedirects=false",
-                "-c",
-                "http.sslVerify=true",
-                "--no-optional-locks",
-                *args,
-            ]
-            try:
-                return subprocess.run(  # noqa: S603
-                    command,
-                    cwd=cwd,
-                    env=env,
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=_GIT_TIMEOUT,
-                )
-            except subprocess.CalledProcessError as exc:
-                reason = "command failure"
-                diagnostic = (exc.stderr or "").lower()
-                for marker, category in (
-                    ("certificate", "TLS verification failed"),
-                    ("authentication", "authentication rejected"),
-                    ("could not read", "credentials unavailable"),
-                    ("not found", "repository unavailable"),
-                    ("unable to access", "remote unavailable"),
-                ):
-                    if marker in diagnostic:
-                        reason = category
-                        break
-                raise GiteaBundleError(
-                    f"git {args[0]} failed (exit status {exc.returncode}; {reason})"
-                ) from None
-            except (OSError, subprocess.TimeoutExpired):
-                raise GiteaBundleError(f"git {args[0]} failed") from None
-        finally:
-            if script_path is not None:
-                script_path.unlink(missing_ok=True)
+            return subprocess.run(  # noqa: S603
+                command,
+                cwd=cwd,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=_GIT_TIMEOUT,
+            )
+        except subprocess.CalledProcessError as exc:
+            reason = "command failure"
+            diagnostic = (exc.stderr or "").lower()
+            if "no space left on device" in diagnostic or "disk quota exceeded" in diagnostic:
+                raise GitStorageUnavailable("Git reported a storage capacity failure") from None
+            for marker, category in (
+                ("certificate", "TLS verification failed"),
+                ("authentication", "authentication rejected"),
+                ("could not read", "credentials unavailable"),
+                ("not found", "repository unavailable"),
+                ("unable to access", "remote unavailable"),
+            ):
+                if marker in diagnostic:
+                    reason = category
+                    break
+            raise GiteaBundleError(
+                f"git {args[0]} failed (exit status {exc.returncode}; {reason})"
+            ) from None
+        except OSError as exc:
+            if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise GitStorageUnavailable("Git reported a storage capacity failure") from None
+            raise GiteaBundleError(f"git {args[0]} failed") from None
+        except subprocess.TimeoutExpired:
+            raise GiteaBundleError(f"git {args[0]} failed") from None
 
 
 __all__ = ["GiteaBundleError", "GiteaBundlePusher"]

@@ -96,6 +96,7 @@ def create_git_bundle(
 
     temporary_path: Optional[Path] = None  # noqa: UP045
     try:
+        environment = {**os.environ, "TMPDIR": os.fspath(target.parent)}
         with tempfile.NamedTemporaryFile(
             dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False
         ) as temporary:
@@ -103,6 +104,7 @@ def create_git_bundle(
         subprocess.run(  # noqa: S603
             ["git", "bundle", "create", os.fspath(temporary_path), "--all"],  # noqa: S607
             cwd=source_repository,
+            env=environment,
             check=True,
             capture_output=True,
             text=True,
@@ -113,6 +115,7 @@ def create_git_bundle(
         subprocess.run(  # noqa: S603
             ["git", "bundle", "verify", os.fspath(temporary_path)],  # noqa: S607
             cwd=source_repository,
+            env=environment,
             check=True,
             capture_output=True,
             text=True,

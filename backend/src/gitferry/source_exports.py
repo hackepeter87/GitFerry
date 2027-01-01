@@ -30,7 +30,7 @@ from gitferry.asset_return import (
 from gitferry.connection_probe import ConnectionUnavailable, LocalReferences, probe_connection
 from gitferry.connection_profiles import ProfileConflict, ProfileService, _identifier
 from gitferry.content_inventory import InventoryDocument, InventoryError, export_classes
-from gitferry.gitea_bundles import GiteaBundleError, GiteaBundlePusher
+from gitferry.gitea_bundles import GiteaBundleError, GiteaBundlePusher, GitStorageUnavailable
 from gitferry.gitea_provisioning import ProvisioningTargetConflict, _repository_segments
 from gitferry.inventory_jobs import InventoryJobs
 from gitferry.label_assignment_return import build_assignment_returns, issue_origin_id
@@ -40,13 +40,24 @@ from gitferry.operations import OperationExecutor
 from gitferry.package_archive import _rename_noreplace, _sync_directory
 from gitferry.provisioning import BundleIntent
 from gitferry.release_return import build_release_returns, forward_selects_releases
-from gitferry.runtime import RuntimePaths
+from gitferry.runtime import (
+    RuntimePaths,
+    RuntimeStorageError,
+    refuse_mounted_subtree,
+    validate_data_mount,
+)
 from gitferry.source_catalog import _SourceReferences
 from gitferry.source_export_state import record_source_capture
 from gitferry.source_package import build_return_package, build_source_documents
 from gitferry.source_snapshot import SourceSnapshotError, capture_source
 from gitferry.state_codec import canonical_json, now, origin_id
 from gitferry.state_store import StateStore
+from gitferry.storage_capacity import (
+    CapacityCheck,
+    CapacityDemand,
+    CapacityPreflightError,
+    CapacityShortfallError,
+)
 from gitferry.transport import ManifestConflict, write_transport
 
 
@@ -185,9 +196,11 @@ class SourceExports:
         references: LocalReferences | None = None,
         *,
         require_transport_trust: bool = False,
+        capacity_check: CapacityCheck | None = None,
     ):
         self.state, self.paths = state, paths
         self.require_transport_trust = require_transport_trust
+        self.capacity_check = capacity_check
         self.references = references or LocalReferences()
         self.profiles = ProfileService(state)
         try:
@@ -196,6 +209,29 @@ class SourceExports:
             raise SourceExportConflict("export Git size limit must be a positive integer") from None
         if self.max_git_bytes <= 0:
             raise SourceExportConflict("export Git size limit must be a positive integer")
+
+    def _check_capture_capacity(self, work: Path, inventory: InventoryDocument | None) -> None:
+        if self.capacity_check is None:
+            return
+        expected = 64 * 1024**2
+        if inventory is not None:
+            for repository in inventory.repositories:
+                expected += 3 * (repository.git_size_estimate_bytes or 0)
+                expected += 2 * sum(
+                    item.size_bytes or 0
+                    for observation in repository.classes
+                    if observation.content_class in repository.requested_classes
+                    for item in observation.objects
+                )
+        demands = [CapacityDemand("work", "source-capture", work, expected)]
+        roots = {"work": self.paths.work_directory}
+        if self.paths.data_mount is not None:
+            state = self.paths.state_database.parent
+            demands.append(CapacityDemand("state", "capture-journal", state, 64 * 1024**2))
+            roots["state"] = state
+        report = self.capacity_check(demands, roots)
+        if not report.fits:
+            raise CapacityShortfallError(report)
 
     def get(self, export_id: str) -> dict[str, Any]:
         _identifier(export_id)
@@ -274,7 +310,7 @@ class SourceExports:
         if request["version"] in (1, 5, 6):
             return None  # Existing bounded exports remain explicit legacy selections.
         try:
-            service = InventoryJobs(self.state, self.references)
+            service = InventoryJobs(self.state, self.references, paths=self.paths)
             job = service.get(request["inventory_id"])
             expected = {
                 key: request[key]
@@ -322,6 +358,14 @@ class SourceExports:
         if root.is_symlink() or not root.is_dir():
             raise SourceExportConflict("source capture needs existing owned runtime directories")
 
+    def _remove_capture_work(self, work: Path) -> None:
+        if work.is_symlink() or (work.exists() and not work.is_dir()):
+            raise RuntimeStorageError("source work path is not a managed directory")
+        if work.exists():
+            validate_data_mount(self.paths, work)
+            refuse_mounted_subtree(work)
+            shutil.rmtree(work)
+
     def run(
         self, export_id: str, *, after_publish_hook: Callable[[], None] | None = None
     ) -> dict[str, Any]:
@@ -333,18 +377,22 @@ class SourceExports:
     ) -> dict[str, Any]:
         """Run while the caller owns this state's OperationExecutor lock."""
         _identifier(export_id)
+        validate_data_mount(self.paths)
         self._root(self.paths.package_directory)
         self._root(self.paths.work_directory)
         destination = self.paths.package_directory / export_id
         work = self.paths.work_directory / export_id
+        if work.is_dir():
+            validate_data_mount(self.paths, work)
+        if destination.is_dir():
+            validate_data_mount(self.paths, destination)
         job = self.get(export_id)
         if job["status"] == "captured":
             if work.is_symlink() or (work.exists() and not work.is_dir()):
                 raise SourceExportConflict("source work path is not an owned directory")
             if inspect_package(destination).digest_sha256 != job["package_digest"]:
                 raise SourceExportConflict("confirmed source package bytes changed")
-            if work.exists():
-                shutil.rmtree(work)
+            self._remove_capture_work(work)
             return job
         try:
             if work.is_symlink() or (work.exists() and not work.is_dir()):
@@ -355,8 +403,7 @@ class SourceExports:
                 # bytes matching the saved candidate and original local intent.
                 record_source_capture(self.state, inspect_package(destination), export_id)
                 return self.get(export_id)
-            if work.exists():
-                shutil.rmtree(work)
+            self._remove_capture_work(work)
             work.mkdir(mode=0o700)
             with self.state.transaction() as connection:
                 connection.execute(
@@ -366,6 +413,7 @@ class SourceExports:
                 )
             artifact = self._capture(job, work)
             self._check_local(export_id)
+            validate_data_mount(self.paths, artifact.directory)
             with self.state.transaction() as connection:
                 connection.execute(
                     "UPDATE source_exports SET candidate_digest=?, updated_at=? WHERE export_id=?",
@@ -386,22 +434,33 @@ class SourceExports:
             if after_publish_hook is not None:
                 after_publish_hook()
             record_source_capture(self.state, inspect_package(destination), export_id)
-        except Exception:
+        except Exception as error:
+            code = "source-capture-not-confirmed"
+            if isinstance(error, CapacityShortfallError):
+                code = "export-storage-insufficient"
+            elif isinstance(error, GitStorageUnavailable):
+                code = "export-git-storage-failed"
+            elif isinstance(error, (CapacityPreflightError, RuntimeStorageError)):
+                code = "export-storage-unavailable"
             with self.state.transaction() as connection:
                 connection.execute(
                     "UPDATE source_exports SET status='failed', "
-                    "error_code='source-capture-not-confirmed', updated_at=? "
+                    "error_code=?, updated_at=? "
                     "WHERE export_id=? AND status!='captured'",
-                    (now(), export_id),
+                    (code, now(), export_id),
                 )
             raise
         finally:
-            shutil.rmtree(work, ignore_errors=True)
+            if not work.is_symlink() and work.is_dir():
+                self._remove_capture_work(work)
         return self.get(export_id)
 
     def _capture(self, job: dict[str, Any], work: Path) -> PackageArtifact:
         request = job["request"]
-        inventory = self._inventory(request, reobserve=True)
+        inventory = self._inventory(request)
+        self._check_capture_capacity(work, inventory)
+        if inventory is not None:
+            self._inventory(request, reobserve=True)
         source = request["source_instance_key"]
         profile = self.profiles.get(source)
         self.profiles._check_revision(profile, request["source_profile_revision"])

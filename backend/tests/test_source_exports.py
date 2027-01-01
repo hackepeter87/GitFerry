@@ -21,7 +21,9 @@ from gitferry.source_exports import SourceExportConflict, SourceExports
 from gitferry.source_package import build_return_package, build_source_documents
 from gitferry.source_snapshot import capture_source
 from gitferry.state_store import OriginKey
+from gitferry.storage_capacity import CapacityReport, CapacityShortfall, CapacityShortfallError
 from test_connection_probe import setup
+from test_inventory_jobs import _document
 
 STAMP = "2026-11-21T12:00:00Z"
 
@@ -199,6 +201,75 @@ def mock_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     )
     monkeypatch.setattr(exports, "GiteaBundlePusher", EmptyGit)
     return calls
+
+
+def test_capture_capacity_blocks_before_remote_capture_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = configure(tmp_path)
+    calls = mock_reads(monkeypatch)
+    service.prepare(requested(), export_id="capacity")
+
+    def reject(demands, managed_roots):
+        (demand,) = demands
+        assert demand.path == service.paths.work_directory / "capacity"
+        assert demand.label == "source-capture" and demand.bytes == 64 * 1024**2
+        assert managed_roots == {"work": service.paths.work_directory}
+        return CapacityReport(
+            (),
+            (
+                CapacityShortfall(
+                    "volume-1", ("work:source-capture",), demand.bytes, 0, demand.bytes
+                ),
+            ),
+        )
+
+    service.capacity_check = reject
+    with pytest.raises(CapacityShortfallError):
+        service.run("capacity")
+    assert calls == []
+    assert service.get("capacity")["error_code"] == "export-storage-insufficient"
+    assert not (service.paths.package_directory / "capacity").exists()
+    assert not (service.paths.work_directory / "capacity").exists()
+    service.capacity_check = None
+    assert service.run("capacity")["status"] == "captured"
+
+
+def test_capacity_checks_saved_inventory_before_native_reobservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = configure(tmp_path)
+    saved = _document(
+        {"inventory_id": "native", "created_at": STAMP, "request": {"requested_classes": ["lfs"]}}
+    )
+    saved.repositories[0].git_size_estimate_bytes = 4_096
+    attempts: list[bool] = []
+
+    def inventory(_request, *, reobserve: bool = False):
+        attempts.append(reobserve)
+        if reobserve:
+            pytest.fail("native inventory started before the capacity check")
+        return saved
+
+    def reject(demands, _roots):
+        (demand,) = demands
+        assert demand.bytes == 64 * 1024**2 + 3 * 4_096
+        return CapacityReport(
+            (),
+            (
+                CapacityShortfall(
+                    "volume-1", ("work:source-capture",), demand.bytes, 0, demand.bytes
+                ),
+            ),
+        )
+
+    service.capacity_check = reject
+    monkeypatch.setattr(service, "_inventory", inventory)
+    with pytest.raises(CapacityShortfallError):
+        service._capture(
+            {"request": {"version": 3, "include_lfs": True}}, service.paths.work_directory
+        )
+    assert attempts == [False]
 
 
 def test_capture_records_origins_baselines_and_claims_without_approving_authors(

@@ -88,7 +88,9 @@ def create_app(
                     require_trust=True,
                     capacity_check=preflight_capacity,
                 )
-                application.state.inventory_jobs = InventoryJobs(application.state.runtime.store)
+                application.state.inventory_jobs = InventoryJobs(
+                    application.state.runtime.store, paths=application.state.runtime.paths
+                )
                 application.state.plan_worker = BackgroundPlanWorker(
                     runner,
                     run_export=application.state.export_jobs.run_next,

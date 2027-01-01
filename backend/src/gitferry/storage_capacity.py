@@ -6,9 +6,10 @@ import os
 import re
 import stat
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 MAX_CAPACITY_BYTES = (1 << 63) - 1
 DEFAULT_SAFETY_MARGIN_BYTES = 256 * 1024 * 1024
@@ -78,6 +79,44 @@ class CapacityReport:
     @property
     def fits(self) -> bool:
         return not self.shortfalls
+
+
+CapacityCheck = Callable[[Sequence[CapacityDemand], Mapping[str, Path]], CapacityReport]
+
+
+class StorageUsage(TypedDict):
+    roles: list[str]
+    capacity_bytes: int
+    occupied_bytes: int
+    available_bytes: int
+
+
+def storage_usage(managed_roots: Mapping[str, Path]) -> list[StorageUsage]:
+    """Return filesystem capacity without exposing host paths or device IDs."""
+    volumes: dict[int, StorageUsage] = {}
+    for role, root in sorted(managed_roots.items()):
+        _validate_name(role, "managed root role")
+        path = _private_directory(root, "managed storage root")
+        try:
+            device = path.stat().st_dev
+            values = os.statvfs(path)
+        except OSError as error:
+            raise CapacityPreflightError("storage volume capacity is unavailable") from error
+        previous = volumes.get(device)
+        roles = [*previous["roles"], role] if previous is not None else [role]
+        available = _bounded_int(values.f_bavail * values.f_frsize, "available bytes")
+        if previous is not None and previous["available_bytes"] <= available:
+            previous["roles"] = roles
+            continue
+        volumes[device] = {
+            "roles": roles,
+            "capacity_bytes": _bounded_int(values.f_blocks * values.f_frsize, "volume bytes"),
+            "occupied_bytes": _bounded_int(
+                (values.f_blocks - values.f_bfree) * values.f_frsize, "occupied bytes"
+            ),
+            "available_bytes": available,
+        }
+    return list(volumes.values())
 
 
 def preflight_capacity(

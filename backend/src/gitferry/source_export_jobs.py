@@ -6,12 +6,13 @@ import hashlib
 import os
 import stat
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from gitferry.application_package import PackageArtifact, _digest, inspect_package
 from gitferry.connection_probe import LocalReferences
+from gitferry.gitea_bundles import GitStorageUnavailable
 from gitferry.operations import OperationExecutor
 from gitferry.package_archive import (
     ArchiveTrustError,
@@ -20,19 +21,17 @@ from gitferry.package_archive import (
     write_package_archive,
 )
 from gitferry.package_trust import configured_signing_key
-from gitferry.runtime import RuntimePaths
+from gitferry.runtime import RuntimePaths, RuntimeStorageError, validate_data_mount
 from gitferry.source_exports import SourceExportConflict, SourceExports
 from gitferry.state_codec import now
 from gitferry.state_store import StateStore
 from gitferry.storage_capacity import (
+    CapacityCheck,
     CapacityDemand,
     CapacityPreflightError,
-    CapacityReport,
     CapacityShortfallError,
 )
 from gitferry.transport_envelope import key_id
-
-CapacityCheck = Callable[[Sequence[CapacityDemand], Mapping[str, Path]], CapacityReport]
 
 
 class SourceExportJobs:
@@ -49,7 +48,11 @@ class SourceExportJobs:
         self.require_signing = require_signing
         self.capacity_check = capacity_check
         self.exports = SourceExports(
-            state, paths, references, require_transport_trust=require_signing
+            state,
+            paths,
+            references,
+            require_transport_trust=require_signing,
+            capacity_check=capacity_check,
         )
 
     def _check_archive_capacity(
@@ -125,6 +128,7 @@ class SourceExportJobs:
     def _directory(self, export_id: str, *, create: bool) -> Path:
         # Dot-prefixed namespace cannot collide with a CLI export identifier.
         root = self.paths.work_directory
+        validate_data_mount(self.paths)
         self.exports._root(root)
         for part in (".downloads", export_id):
             root = root / part
@@ -132,6 +136,8 @@ class SourceExportJobs:
                 raise SourceExportConflict("download storage is not an owned directory")
             if create:
                 root.mkdir(mode=0o700, exist_ok=True)
+            if root.is_dir():
+                validate_data_mount(self.paths, root)
         return root
 
     def run_next(
@@ -224,19 +230,15 @@ class SourceExportJobs:
                         (digest, size, now(), export_id),
                     )
             except Exception as exc:
-                code = (
-                    "export-signing-unavailable"
-                    if isinstance(exc, ArchiveTrustError)
-                    else (
-                        "export-storage-insufficient"
-                        if isinstance(exc, CapacityShortfallError)
-                        else (
-                            "export-storage-unavailable"
-                            if isinstance(exc, CapacityPreflightError)
-                            else "export-delivery-not-confirmed"
-                        )
-                    )
-                )
+                code = "export-delivery-not-confirmed"
+                if isinstance(exc, ArchiveTrustError):
+                    code = "export-signing-unavailable"
+                elif isinstance(exc, CapacityShortfallError):
+                    code = "export-storage-insufficient"
+                elif isinstance(exc, (CapacityPreflightError, RuntimeStorageError)):
+                    code = "export-storage-unavailable"
+                elif isinstance(exc, GitStorageUnavailable):
+                    code = "export-git-storage-failed"
                 with self.state.transaction() as connection:
                     connection.execute(
                         "UPDATE source_export_deliveries SET status='failed',"

@@ -27,9 +27,16 @@ from gitferry.content_inventory import (
 )
 from gitferry.gitea_provisioning import ProvisioningTargetConflict, _repository_segments
 from gitferry.operations import OperationExecutor
+from gitferry.runtime import RuntimePaths, RuntimeStorageError, validate_data_mount
 from gitferry.source_catalog import _SourceReferences
 from gitferry.state_codec import canonical_json, now
 from gitferry.state_store import StateStore
+from gitferry.storage_capacity import (
+    CapacityDemand,
+    CapacityPreflightError,
+    CapacityShortfallError,
+    preflight_capacity,
+)
 
 
 class _Repository(BaseModel):
@@ -76,10 +83,17 @@ def parse_request(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class InventoryJobs:
-    def __init__(self, state: StateStore, references: LocalReferences | None = None):
+    def __init__(
+        self,
+        state: StateStore,
+        references: LocalReferences | None = None,
+        *,
+        paths: RuntimePaths | None = None,
+    ):
         self.state = state
         self.profiles = ProfileService(state)
         self.references = references or LocalReferences()
+        self.paths = paths
 
     def get(self, inventory_id: str) -> dict[str, Any]:
         _identifier(inventory_id)
@@ -212,6 +226,8 @@ class InventoryJobs:
                 document = self._native_payloads(
                     document, profile, evidence["login"], token, context
                 )
+            except (CapacityPreflightError, CapacityShortfallError, RuntimeStorageError):
+                raise
             except Exception as exc:
                 raise _InventoryStageError("native_payloads") from exc
         try:
@@ -235,7 +251,20 @@ class InventoryJobs:
 
         # Managed runtimes supply their configured work volume; standalone callers
         # retain the same private local state parent rather than a hidden host path.
-        work_root = Path(os.environ.get("GITFERRY_WORK_DIR", str(self.state.path.parent)))
+        if self.paths is None:
+            work_root = Path(os.environ.get("GITFERRY_WORK_DIR", str(self.state.path.parent)))
+        else:
+            validate_data_mount(self.paths)
+            work_root = self.paths.work_directory
+            largest_repository = max(
+                (repo.git_size_estimate_bytes or 0 for repo in document.repositories), default=0
+            )
+            demand = CapacityDemand(
+                "work", "native-inventory", work_root, 2 * largest_repository + 64 * 1024**2
+            )
+            report = preflight_capacity((demand,), {"work": work_root})
+            if not report.fits:
+                raise CapacityShortfallError(report)
         if work_root.is_symlink() or not work_root.is_dir():
             raise InventoryError("native inventory needs an existing local work directory")
         try:
@@ -334,6 +363,10 @@ class InventoryJobs:
                 error_code = (
                     exc.error_code if isinstance(exc, _InventoryStageError) else "inventory_failed"
                 )
+                if isinstance(exc, CapacityShortfallError):
+                    error_code = "inventory_failed_storage_insufficient"
+                elif isinstance(exc, (CapacityPreflightError, RuntimeStorageError)):
+                    error_code = "inventory_failed_storage_unavailable"
                 with self.state.transaction() as connection:
                     connection.execute(
                         "UPDATE source_inventory_jobs SET "
