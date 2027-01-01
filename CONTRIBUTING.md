@@ -8,6 +8,11 @@ See the [issue contract and bounded audit](docs/issue-contract.md) for required 
 evidence flags and read-only GitHub export commands. The [delivery index](tasks/plan.md)
 records dependency direction and actual completed delivery PRs; GitHub owns live status.
 
+This workflow follows the public task queue, self-review and maintainer handoff patterns from
+[Speicherstadt's Werkbank](https://github.com/Speicherstadt/werkbank#ablauf). You can contribute with
+ordinary GitHub and Git tools. If you have no AI review tool, ask for the required independent
+review in your PR after your own checks.
+
 ## Find and claim work
 
 Start with [available issues](https://github.com/hackepeter87/GitFerry/issues?q=is%3Aissue+is%3Aopen+is%3Aunlocked+label%3A%22help+wanted%22+no%3Aassignee).
@@ -61,6 +66,30 @@ Commit messages use `feat:`, `fix:`, `test:`, `docs:`, `refactor:`, or `chore:` 
 test cannot replace a required real-Gitea integration test. Never add productive credentials, real
 internal domains, personal data, database exports, package contents, or machine-specific paths.
 Write public contributions in English. If you used an AI tool, identify it in the PR and describe what you reviewed and tested. Contributions follow the repository's [Apache-2.0 license](LICENSE).
+
+## Triage and maintain contributions
+
+| Who | Responsibility |
+| --- | --- |
+| Contributor | Claim a ready issue, implement and test it, and keep the draft PR or issue up to date. |
+| Independent reviewer | Check the actual head SHA against the issue and evidence. Record findings with locations, impact and a way to reproduce them when practical. |
+| Maintainer or authorized collaborator | Keep the public queue usable, handle fork workflow approvals when GitHub requests them, confirm review and required checks, merge and verify the resulting revision. |
+
+Only mark an issue `help wanted` once an outside contributor can act on its scope and acceptance
+criteria, with suitable access to synthetic fixtures and no unresolved dependency. Use
+`good first issue` for bounded tasks with a clear starting point. Keep GitHub Assignees current.
+If work stalls, ask for a handoff in the issue and coordinate reassignment there. A claim reserves
+work on the issue and does not grant repository access.
+
+GitHub currently requires a maintainer with write access to approve workflow runs from first-time
+contributors. While approval is pending, the contributor can record local results and request
+review. The maintainer checks the proposed workflow changes and the exact PR head before using
+**Approve workflows to run**. Fork checks use the repository's existing security and merge
+controls. See [GitHub's fork approval guide](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks).
+
+A maintainer can reuse an independent review that covers the current head and the required checks.
+Ask for another review when a new commit changes the reviewed work or required coverage is missing.
+Leave the issue open until the integrated change passes its acceptance gates.
 
 ## Release candidates
 

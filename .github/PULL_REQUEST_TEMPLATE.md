@@ -28,7 +28,7 @@ Environment, exact versions, and limitations:
 
 - Reviewed commit SHA:
 - Acceptance criteria checked and remaining:
-- Independent review link, reviewed SHA, and disposition of findings:
+- Independent review link, reviewed SHA, and disposition of findings (or review requested):
 - AI assistance, if used, and author verification:
 - Before/after desktop screenshots and keyboard/error-state evidence, if applicable:
 
