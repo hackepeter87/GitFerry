@@ -20,6 +20,7 @@ from gitferry.auth_api import (
 )
 from gitferry.connection_profiles import ProfileValidationError
 from gitferry.operations import ExecutorBusy
+from gitferry.package_archive import ArchiveTrustError
 from gitferry.package_uploads import PackageUploads, UploadConflict, UploadLimit
 from gitferry.plan_api import _json_body
 from gitferry.state_store import StateStoreError
@@ -44,6 +45,13 @@ def _error(error: Exception) -> AuthBoundaryError:
     if isinstance(error, UploadConflict):
         return AuthBoundaryError(
             409, "upload_conflict", "Upload conflicts with saved evidence or is incomplete"
+        )
+    if isinstance(error, ArchiveTrustError):
+        return AuthBoundaryError(
+            422,
+            "archive_trust_required",
+            "The archive signature or local approval could not be verified. "
+            "Check the approved signer or the exact legacy archive digest.",
         )
     if isinstance(error, (PackageError, ProfileValidationError, ValueError)):
         return AuthBoundaryError(

@@ -40,6 +40,7 @@ from gitferry.source_export_api import create_source_export_router
 from gitferry.source_export_jobs import SourceExportJobs
 from gitferry.state_migrations import SCHEMA_VERSION
 from gitferry.transfer_plans import PlanService
+from gitferry.transport_trust_api import create_transport_trust_router
 
 # Uvicorn configures ``uvicorn.error`` for production output.  A child logger
 # keeps the allowlisted request record visible while the raw access logger is
@@ -69,14 +70,20 @@ def create_app(
                 runner = PlanRunner(
                     service,
                     lambda _plan: GiteaPlanAdapter(
-                        application.state.runtime.store, application.state.runtime.paths
+                        application.state.runtime.store,
+                        application.state.runtime.paths,
+                        require_transport_trust=True,
                     ),
                 )
                 application.state.export_jobs = SourceExportJobs(
-                    application.state.runtime.store, application.state.runtime.paths
+                    application.state.runtime.store,
+                    application.state.runtime.paths,
+                    require_signing=True,
                 )
                 application.state.package_uploads = PackageUploads(
-                    application.state.runtime.store, application.state.runtime.paths
+                    application.state.runtime.store,
+                    application.state.runtime.paths,
+                    require_trust=True,
                 )
                 application.state.inventory_jobs = InventoryJobs(application.state.runtime.store)
                 application.state.plan_worker = BackgroundPlanWorker(
@@ -175,6 +182,7 @@ def create_app(
     application.include_router(create_source_export_router(cookie_settings))
     application.include_router(create_inventory_router(cookie_settings))
     application.include_router(create_package_upload_router(cookie_settings))
+    application.include_router(create_transport_trust_router(cookie_settings))
     application.post(
         "/api/v1/blueprints/validate",
         dependencies=[Depends(admin_csrf_dependency(cookie_settings))],

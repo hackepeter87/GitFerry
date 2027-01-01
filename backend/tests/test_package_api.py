@@ -156,7 +156,7 @@ def test_stale_package_plan_review_has_safe_re_review_error(tmp_path: Path, monk
 def test_authenticated_real_admission_does_not_create_operations_or_approve_authors(
     tmp_path: Path, monkeypatch
 ) -> None:
-    service, ref = received(tmp_path, monkeypatch)
+    service, ref = received(tmp_path, monkeypatch, trusted=True)
     auth = AuthService(service.state)
     auth.bootstrap_admin("synthetic.admin", "correct synthetic passphrase")
     app = create_app(auth_service=auth)

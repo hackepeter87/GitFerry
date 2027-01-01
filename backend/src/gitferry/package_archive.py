@@ -16,7 +16,11 @@ import tempfile
 import uuid
 import zipfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any, BinaryIO
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from gitferry.application_package import (
     PackageArtifact,
@@ -24,10 +28,55 @@ from gitferry.application_package import (
     inspect_package,
     package_path,
 )
+from gitferry.transport import MAX_MANIFEST_BYTES, ManifestValidationError, _parse
+from gitferry.transport_envelope import (
+    ENVELOPE_NAME,
+    MAX_ENVELOPE_BYTES,
+    MAX_INVENTORY_FILES,
+    SIGNATURE_BYTES,
+    SIGNATURE_NAME,
+    EnvelopeContext,
+    VerifiedEnvelope,
+    create_envelope,
+    validate_inventory_names,
+    verify_envelope,
+)
 
 PACKAGE_NAME = "package.json"
 PACKAGE_DIGEST_NAME = "package.sha256"
 _CHUNK = 1024 * 1024
+_MAX_LEGACY_ARCHIVE_FILES = 10000
+
+
+class ArchiveTrustError(PackageError):
+    """The archive did not meet the local transport trust policy."""
+
+
+@dataclass(frozen=True)
+class ArchivePolicy:
+    lookup: Callable[[str, str], Ed25519PublicKey]
+    allow_legacy: Callable[[str, str], None]
+
+
+@dataclass(frozen=True)
+class ArchiveEvidence:
+    archive_sha256: str
+    purpose: str
+    envelope: bytes | None = None
+    signature: bytes | None = None
+    key_id: str | None = None
+
+
+def transport_purpose(document: dict[str, Any]) -> str:
+    return "return" if document.get("mode") == "return" else "provision"
+
+
+def envelope_context(document: dict[str, Any]) -> EnvelopeContext:
+    return {
+        "package_id": document["package_id"],
+        "schema_version": document["schema_version"],
+        "created_at": document["created_at"],
+    }
 
 
 def _safe_name(name: str) -> str:
@@ -94,9 +143,26 @@ def _rename_noreplace(staging: Path, destination: Path) -> None:
         raise OSError(error, os.strerror(error))
 
 
-def write_package_archive(directory: Path, destination: Path) -> None:
+def write_package_archive(
+    directory: Path, destination: Path, *, signing_key: Ed25519PrivateKey | None = None
+) -> None:
     """Stream a validated package directory into an uncompressed ZIP archive."""
     artifact = inspect_package(directory)
+    controls: tuple[str, ...] = (ENVELOPE_NAME, SIGNATURE_NAME) if signing_key is not None else ()
+    validate_inventory_names(
+        (*artifact.files, *controls),
+        limit=MAX_INVENTORY_FILES if controls else _MAX_LEGACY_ARCHIVE_FILES,
+    )
+    signed = (
+        create_envelope(
+            artifact.files,
+            signing_key,
+            purpose=transport_purpose(artifact.document),
+            package=envelope_context(artifact.document),
+        )
+        if signing_key is not None
+        else None
+    )
     if destination.resolve().is_relative_to(directory.resolve()):
         raise PackageError("archive destination must be outside the source package")
     if destination.exists() or destination.is_symlink():
@@ -140,6 +206,10 @@ def write_package_archive(directory: Path, destination: Path) -> None:
                         target.write(chunk)
                 if (size, digest.hexdigest()) != artifact.files[name]:
                     raise PackageError(f"package file changed while archiving: {name}")
+            if signed is not None:
+                envelope, signature = signed
+                archive.writestr(zipfile.ZipInfo(ENVELOPE_NAME), envelope)
+                archive.writestr(zipfile.ZipInfo(SIGNATURE_NAME), signature)
             archive.close()
             stream.flush()
             os.fsync(stream.fileno())
@@ -149,18 +219,83 @@ def write_package_archive(directory: Path, destination: Path) -> None:
         raise
 
 
-def _extract_member(
-    source: zipfile.ZipFile, info: zipfile.ZipInfo, target: Path, limit: int, used: list[int]
-) -> None:
+def _validate_zip_member(info: zipfile.ZipInfo) -> str:
     name = _safe_name(info.orig_filename)
     if info.is_dir() or info.compress_type != zipfile.ZIP_STORED or info.flag_bits & 0x1:
         raise PackageError(f"unsafe ZIP member: {name}")
     mode = (info.external_attr >> 16) & 0o170000
     if mode and mode != 0o100000:
         raise PackageError(f"ZIP member is not a regular file: {name}")
+    return name
+
+
+def _read_member(source: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) -> bytes:
+    if info.file_size > limit:
+        raise PackageError("archive control file exceeds its limit")
+    with source.open(info, "r") as stream:
+        return stream.read(limit + 1)
+
+
+def _archive_digest(stream: BinaryIO, expected_size: int) -> str:
+    digest = hashlib.sha256()
+    remaining = expected_size
+    while remaining:
+        chunk = stream.read(min(_CHUNK, remaining))
+        if not chunk:
+            raise PackageError("archive ended before its recorded size")
+        remaining -= len(chunk)
+        digest.update(chunk)
+    if stream.read(1):
+        raise PackageError("archive grew during verification")
+    return digest.hexdigest()
+
+
+def _inspect_archive_trust(
+    source: zipfile.ZipFile,
+    infos: dict[str, zipfile.ZipInfo],
+    policy: ArchivePolicy | None,
+    archive_sha256: str,
+) -> tuple[ArchiveEvidence | None, VerifiedEnvelope | None]:
+    controls = {ENVELOPE_NAME, SIGNATURE_NAME}
+    present = controls.intersection(infos)
+    if present and (present != controls or policy is None):
+        raise ArchiveTrustError("a signed archive requires both controls and local trust")
+    if policy is None:
+        return None, None
+    try:
+        if PACKAGE_NAME not in infos:
+            raise PackageError("archive has no package descriptor")
+        purpose = transport_purpose(
+            _parse(_read_member(source, infos[PACKAGE_NAME], MAX_MANIFEST_BYTES))
+        )
+        if not present:
+            policy.allow_legacy(archive_sha256, purpose)
+            return ArchiveEvidence(archive_sha256, purpose), None
+        raw = _read_member(source, infos[ENVELOPE_NAME], MAX_ENVELOPE_BYTES)
+        signature = _read_member(source, infos[SIGNATURE_NAME], SIGNATURE_BYTES)
+        verified = verify_envelope(raw, signature, policy.lookup, purpose=purpose)
+        if set(verified.files) != set(infos) - controls or any(
+            infos[name].file_size != size for name, (size, _) in verified.files.items()
+        ):
+            raise PackageError("signed inventory differs from archive contents")
+        return ArchiveEvidence(archive_sha256, purpose, raw, signature, verified.key_id), verified
+    except (PackageError, ManifestValidationError) as exc:
+        raise ArchiveTrustError("archive signature or local trust verification failed") from exc
+
+
+def _extract_member(
+    source: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    name: str,
+    target: Path,
+    limit: int,
+    used: list[int],
+    expected: tuple[int, str] | None,
+) -> None:
     path = target / PurePosixPath(name)
     path.parent.mkdir(parents=True, exist_ok=True)
     count = 0
+    digest = hashlib.sha256()
     try:
         with source.open(info, "r") as src, path.open("xb") as dst:
             for chunk in iter(lambda: src.read(_CHUNK), b""):
@@ -168,6 +303,8 @@ def _extract_member(
                 used[0] += len(chunk)
                 if count > info.file_size or used[0] > limit:
                     raise PackageError("archive exceeds byte limit")
+                if expected is not None:
+                    digest.update(chunk)
                 dst.write(chunk)
             dst.flush()
             os.fsync(dst.fileno())
@@ -176,6 +313,8 @@ def _extract_member(
         raise
     if count != info.file_size:
         raise PackageError(f"ZIP member size mismatch: {name}")
+    if expected is not None and (count, digest.hexdigest()) != expected:
+        raise ArchiveTrustError("signed payload bytes differ from inventory")
 
 
 def receive_package_archive(
@@ -183,10 +322,14 @@ def receive_package_archive(
     destination: Path,
     *,
     max_bytes: int = 64 * 1024**3,
-    max_files: int = 10000,
+    max_files: int = _MAX_LEGACY_ARCHIVE_FILES,
     before_publish: Callable[[PackageArtifact], None] | None = None,
+    policy: ArchivePolicy | None = None,
+    before_trusted_publish: Callable[[PackageArtifact, ArchiveEvidence], None] | None = None,
 ) -> PackageArtifact:
     """Safely receive a stored ZIP archive into a new package directory."""
+    if before_trusted_publish is not None and policy is None:
+        raise ValueError("trusted publication requires an archive policy")
     if max_bytes < 0 or max_files < 1:
         raise PackageError("archive limits must be positive")
     if destination.exists() or destination.is_symlink():
@@ -204,6 +347,8 @@ def receive_package_archive(
                 raise PackageError("archive source is not a regular file")
             if details.st_size > max_bytes:
                 raise PackageError("archive exceeds byte limit")
+            archive_sha256 = _archive_digest(input_stream, details.st_size) if policy else ""
+            input_stream.seek(0)
             # CPython's bounded EOCD reader handles ZIP64 without materializing entries.
             # Limit the central directory before ZipFile builds its in-memory index.
             read_end = getattr(zipfile, "_EndRecData", None)
@@ -219,26 +364,45 @@ def receive_package_archive(
                 infos = archive.infolist()
                 if len(infos) > max_files:
                     raise PackageError("archive contains too many files")
-                names: set[str] = set()
+                members: dict[str, zipfile.ZipInfo] = {}
                 advertised = 0
                 for info in infos:
-                    name = _safe_name(info.orig_filename)
-                    if name in names:
+                    name = _validate_zip_member(info)
+                    if name in members:
                         raise PackageError(f"duplicate ZIP member: {name}")
-                    names.add(name)
-                    if (
-                        info.is_dir()
-                        or info.compress_type != zipfile.ZIP_STORED
-                        or info.flag_bits & 0x1
-                    ):
-                        raise PackageError(f"unsafe ZIP member: {name}")
+                    members[name] = info
                     advertised += info.file_size
+                member_limit = (
+                    min(max_files, MAX_INVENTORY_FILES)
+                    if ENVELOPE_NAME in members or SIGNATURE_NAME in members
+                    else max_files
+                )
+                validate_inventory_names(members, limit=member_limit)
                 if advertised > max_bytes:
                     raise PackageError("archive exceeds byte limit")
+                evidence, verified = _inspect_archive_trust(
+                    archive, members, policy, archive_sha256
+                )
                 used = [0]
-                for info in infos:
-                    _extract_member(archive, info, staging, max_bytes, used)
+                for name, info in members.items():
+                    if name not in {ENVELOPE_NAME, SIGNATURE_NAME}:
+                        expected = verified.files[name] if verified is not None else None
+                        _extract_member(archive, info, name, staging, max_bytes, used, expected)
+            final_details = os.fstat(input_stream.fileno())
+            if (details.st_size, details.st_mtime_ns, details.st_ctime_ns) != (
+                final_details.st_size,
+                final_details.st_mtime_ns,
+                final_details.st_ctime_ns,
+            ):
+                raise PackageError("archive source changed during receipt")
         artifact = inspect_package(staging)
+        if verified is not None and (
+            artifact.files != verified.files
+            or verified.package != envelope_context(artifact.document)
+        ):
+            raise ArchiveTrustError("signed inventory or context differs from the consumed package")
+        if evidence is not None and evidence.purpose != transport_purpose(artifact.document):
+            raise ArchiveTrustError("archive purpose differs from its inner package")
         for directory in sorted(
             (path for path in staging.rglob("*") if path.is_dir()),
             key=lambda path: len(path.parts),
@@ -248,6 +412,8 @@ def receive_package_archive(
         _sync_directory(staging)
         if before_publish is not None:
             before_publish(artifact)
+        if before_trusted_publish is not None and evidence is not None:
+            before_trusted_publish(artifact, evidence)
         _rename_noreplace(staging, destination)
         _sync_directory(destination.parent)
         return PackageArtifact(

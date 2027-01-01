@@ -93,7 +93,7 @@ def _selection(value: str) -> dict[str, str]:
 def execute(args: argparse.Namespace) -> int:
     try:
         paths = _paths(args.database)
-        service = SourceExports(StateStore(args.database), paths)
+        service = SourceExports(StateStore(args.database), paths, require_transport_trust=True)
         action = args.export_action
         result: dict[str, Any] | list[dict[str, Any]]
         if action == "prepare":

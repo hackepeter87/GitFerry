@@ -21,6 +21,11 @@ from unittest.mock import patch
 import httpx
 import plan_worker
 from browser_runtime import process_exited, serve
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from fastapi.testclient import TestClient
 from gitferry.api import create_app
 from gitferry.auth import AuthService
@@ -29,11 +34,13 @@ from gitferry.connection_profiles import ConnectionProfile, ProfileService
 from gitferry.gitea_plan_adapter import GiteaPlanAdapter
 from gitferry.issue_operations import issue_values
 from gitferry.package_admission import PackageAdmissionConflict, PackageAdmissions
+from gitferry.package_uploads import PackageUploads
 from gitferry.plan_runner import PlanRunner
 from gitferry.runtime import RuntimePaths
 from gitferry.state_store import StateStore
 from gitferry.transfer_plans import PlanService
 from gitferry.transport_state import get_import_observation
+from gitferry.transport_trust import TransportTrust
 from native_browser_fixture import verify as verify_native_browser
 
 ROOT = Path("/state/package-admission")
@@ -106,6 +113,39 @@ def _references() -> LocalReferences:
     return LocalReferences(ROOT / "secrets", ROOT)
 
 
+def _ensure_signing_key() -> None:
+    signing_key = ROOT / "transport-signing-key.pem"
+    if signing_key.exists():
+        return
+    private = Ed25519PrivateKey.generate()
+    signing_key.write_bytes(
+        private.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    signing_key.chmod(0o600)
+    public_path = ROOT / "transport-public-key.pem"
+    public_path.write_bytes(
+        private.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+    public_path.chmod(0o644)
+
+
+def _trust_source_signers(state: StateStore) -> tuple[str, str]:
+    source_key = serialization.load_pem_public_key(
+        Path("/tmp/source-export-public-key.pem").read_bytes()
+    )
+    if not isinstance(source_key, Ed25519PublicKey):
+        raise RuntimeError("source signer public key is invalid")
+    trust = TransportTrust(state)
+    return trust.trust_signer(source_key, "provision"), trust.trust_signer(source_key, "return")
+
+
 def _unreachable(host: str, port: int) -> bool:
     try:
         with socket.create_connection((host, port), timeout=2):
@@ -148,6 +188,7 @@ def _managed_upload(state: StateStore, paths: RuntimePaths) -> dict[str, Any]:
         "GITFERRY_WORK_DIR": str(paths.work_directory),
         "GITFERRY_SECRET_DIR": str(ROOT / "secrets"),
         "GITFERRY_CA_DIR": str(ROOT),
+        "GITFERRY_SIGNING_KEY_FILE": str(ROOT / "transport-signing-key.pem"),
     }
     with patch.dict(os.environ, environment, clear=False):
         with TestClient(
@@ -186,6 +227,120 @@ def _managed_upload(state: StateStore, paths: RuntimePaths) -> dict[str, Any]:
     }
 
 
+def managed_archive_rejections(
+    *,
+    root_directory: Path = ROOT,
+    packages: Path = Path("/package"),
+    public_key: Path = Path("/tmp/source-export-public-key.pem"),
+) -> dict[str, Any]:
+    """Exercise signed archive failures through the authenticated managed upload API."""
+    source_key = serialization.load_pem_public_key(public_key.read_bytes())
+    if not isinstance(source_key, Ed25519PublicKey):
+        raise RuntimeError("source signer public key is invalid")
+    valid_archive = packages / "source-export-real.zip"
+    cases = (
+        ("tampered", packages / "source-export-tampered.zip", "provision", False),
+        ("unapproved", valid_archive, None, False),
+        ("wrong-purpose", valid_archive, "return", False),
+        ("revoked", valid_archive, "provision", True),
+    )
+    evidence: dict[str, Any] = {}
+    send = httpx.Client.send
+    for name, archive, purpose, revoke in cases:
+        root = Path(tempfile.mkdtemp(prefix=f"managed-rejection-{name}-", dir=root_directory))
+        database = root / "state" / "state.sqlite3"
+        paths = RuntimePaths(database, root / "packages", root / "work")
+        for directory in (database.parent, paths.package_directory, paths.work_directory):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state = StateStore(database)
+        database.chmod(0o600)
+        auth = AuthService(state)
+        auth.bootstrap_admin("synthetic.admin", "synthetic integration passphrase")
+        if purpose is not None:
+            trust = TransportTrust(state)
+            key_id = trust.trust_signer(source_key, purpose)
+            if revoke:
+                trust.revoke_signer(key_id, purpose)
+        before = _counts(PackageAdmissions(state, paths))
+        environment = {
+            "GITFERRY_RUNTIME_MANAGED": "1",
+            "GITFERRY_STATE_DB": str(database),
+            "GITFERRY_PACKAGE_DIR": str(paths.package_directory),
+            "GITFERRY_WORK_DIR": str(paths.work_directory),
+            "GITFERRY_SECRET_DIR": str(root / "secrets"),
+            "GITFERRY_CA_DIR": str(root),
+            "GITFERRY_SIGNING_KEY_FILE": str(root_directory / "transport-signing-key.pem"),
+        }
+        archive_size = archive.stat().st_size
+        upload_id = "rejected-" + name
+        outbound_writes = 0
+
+        def observe_send(client, request, **kwargs):
+            nonlocal outbound_writes
+            if request.url.host != "testserver" and request.method not in {"GET", "HEAD"}:
+                outbound_writes += 1
+            return send(client, request, **kwargs)
+
+        with (
+            patch.dict(os.environ, environment, clear=False),
+            patch.object(httpx.Client, "send", observe_send),
+        ):
+            with TestClient(
+                create_app(auth_service=auth, session_cookie_secure=False),
+                base_url="http://testserver",
+            ) as client:
+                headers = {
+                    **_api_login(client),
+                    "content-type": "application/zip",
+                    "x-gitferry-archive-size": str(archive_size),
+                }
+                with archive.open("rb") as stream:
+                    uploaded = client.put(
+                        f"/api/v1/package-uploads/{upload_id}", content=stream, headers=headers
+                    )
+                rejected = client.post(
+                    f"/api/v1/package-uploads/{upload_id}/resume",
+                    json={},
+                    headers=_api_login(client),
+                )
+                admission = client.post(
+                    f"/api/v1/packages/{upload_id}/admit",
+                    json={
+                        "target_instance_key": TARGET,
+                        "profile_revision": 1,
+                        "expected_digest": "0" * 64,
+                    },
+                    headers=_api_login(client),
+                )
+        after = _counts(PackageAdmissions(state, paths))
+        with state.read_connection() as connection:
+            evidence_rows = connection.execute(
+                "SELECT count(*) FROM transport_archive_evidence"
+            ).fetchone()[0]
+        package_entries = list(paths.package_directory.iterdir())
+        evidence[name] = {
+            "upload_http_status": uploaded.status_code,
+            "resume_http_status": rejected.status_code,
+            "admission_http_status": admission.status_code,
+            "domain_facts_unchanged": before == after,
+            "no_signed_evidence": evidence_rows == 0,
+            "no_package_publish": not package_entries,
+            "outbound_writes": outbound_writes,
+            "status": "passed"
+            if (
+                uploaded.status_code == 422
+                and rejected.status_code == 422
+                and admission.status_code in {400, 409}
+                and before == after
+                and evidence_rows == 0
+                and not package_entries
+                and outbound_writes == 0
+            )
+            else "failed",
+        }
+    return evidence
+
+
 def _initialize() -> tuple[PackageAdmissions, str, dict[str, Any]]:
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     for directory in (DATABASE.parent, ROOT / "packages", ROOT / "work", ROOT / "secrets"):
@@ -197,6 +352,8 @@ def _initialize() -> tuple[PackageAdmissions, str, dict[str, Any]]:
         shutil.copyfile(directory_ca, ROOT / "directory.pem")
     _mint_user_tokens(ROOT / "secrets")
     state = StateStore(DATABASE)
+    _ensure_signing_key()
+    _trust_source_signers(state)
     DATABASE.chmod(0o600)
     paths = RuntimePaths(DATABASE, ROOT / "packages", ROOT / "work")
     before_upload = _counts(PackageAdmissions(state, paths))
@@ -603,6 +760,7 @@ def prepare_browser() -> dict[str, Any]:
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     for directory in (DATABASE.parent, ROOT / "packages", ROOT / "work", ROOT / "secrets"):
         directory.mkdir(mode=0o700, exist_ok=True)
+    _ensure_signing_key()
     shutil.copyfile("/tmp/package-admission-trusted.pem", ROOT / "trusted.pem")
     shutil.copyfile("/tmp/package-admission-trusted.key", ROOT / "trusted.key")
     directory_ca = Path("/run/directory-ca/ca.pem")
@@ -610,6 +768,7 @@ def prepare_browser() -> dict[str, Any]:
         shutil.copyfile(directory_ca, ROOT / "directory.pem")
     _mint_user_tokens(ROOT / "secrets")
     state = StateStore(DATABASE)
+    trusted_source_key, trusted_source_return_key = _trust_source_signers(state)
     DATABASE.chmod(0o600)
     AuthService(state).bootstrap_admin("synthetic.admin", "synthetic integration passphrase")
     service = PackageAdmissions(state, RuntimePaths(DATABASE, ROOT / "packages", ROOT / "work"))
@@ -618,9 +777,20 @@ def prepare_browser() -> dict[str, Any]:
         raise RuntimeError("browser setup unexpectedly contains application authority")
     return {
         "counts": counts,
+        "trusted_source_key_id": trusted_source_key,
+        "trusted_source_purpose": "provision",
+        "trusted_source_return_key_id": trusted_source_return_key,
         "target_only": _unreachable("source", 3000),
         "external_unreachable": _unreachable("1.1.1.1", 80),
     }
+
+
+def trust_own_return_signer() -> dict[str, str]:
+    public = serialization.load_pem_public_key((ROOT / "transport-public-key.pem").read_bytes())
+    if not isinstance(public, Ed25519PublicKey):
+        raise RuntimeError("local return signer public key is invalid")
+    key_id = TransportTrust(StateStore(DATABASE)).trust_signer(public, "return")
+    return {"status": "approved", "purpose": "return", "key_id": key_id}
 
 
 def serve_browser() -> None:
@@ -632,6 +802,7 @@ def serve_browser() -> None:
             "GITFERRY_WORK_DIR": str(ROOT / "work"),
             "GITFERRY_SECRET_DIR": str(ROOT / "secrets"),
             "GITFERRY_CA_DIR": str(ROOT),
+            "GITFERRY_SIGNING_KEY_FILE": str(ROOT / "transport-signing-key.pem"),
         }
     )
     plan_worker.ROOT, plan_worker.URL = ROOT, URL
@@ -714,6 +885,11 @@ def browser_upload_evidence() -> dict[str, Any]:
         "archive_sha256": row["archive_sha256"],
         "resumed_status": resumed.json()["status"],
         "counts_unchanged": counts == after,
+        "transport_trust": PackageUploads(
+            state,
+            RuntimePaths(DATABASE, ROOT / "packages", ROOT / "work"),
+            require_trust=True,
+        ).get(row["upload_id"])["summary"]["transport_trust"],
     }
     # Boolean derives from the complete asserted snapshot above, not a placeholder.
     (ROOT / "browser-upload.json").write_text(json.dumps(result))
@@ -1156,8 +1332,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     actions = {
         "initial": initial,
+        "managed-rejections": managed_archive_rejections,
         "replay": replay,
         "prepare-browser": prepare_browser,
+        "trust-own-return-signer": trust_own_return_signer,
         "start-browser": start_browser,
         "stop-browser": stop_browser,
         "browser-upload": browser_upload_evidence,

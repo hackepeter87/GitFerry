@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
+from starlette.concurrency import run_in_threadpool
 
 from gitferry.application_package import PackageError
 from gitferry.auth_api import (
@@ -21,6 +22,7 @@ from gitferry.package_admission import (
     PackagePlanReviewStale,
     ReturnBaselineMismatch,
 )
+from gitferry.package_archive import ArchiveTrustError
 from gitferry.plan_api import _json_body
 from gitferry.state_store import (
     MappingConflict,
@@ -30,6 +32,7 @@ from gitferry.state_store import (
 )
 from gitferry.transfer_plans import PlanConflict
 from gitferry.transport import ManifestConflict
+from gitferry.transport_trust import TransportTrustBusy
 
 
 def _admin_read(settings: AuthCookieSettings) -> Callable[[Request], None]:
@@ -43,7 +46,7 @@ def _admin_read(settings: AuthCookieSettings) -> Callable[[Request], None]:
 def _service(request: Request) -> PackageAdmissions:
     runtime = getattr(request.app.state, "runtime", None)
     if runtime is not None:
-        return PackageAdmissions(runtime.store, runtime.paths)
+        return PackageAdmissions(runtime.store, runtime.paths, require_trust=True)
     raise AuthBoundaryError(503, "state_unavailable", "Local state is unavailable")
 
 
@@ -170,7 +173,7 @@ async def _run(
 ) -> dict[str, Any]:
     try:
         value = await _json_body(request)
-        return operation(_service(request), value)
+        return await run_in_threadpool(operation, _service(request), value)
     except AuthBoundaryError:
         raise
     except ReturnBaselineMismatch:
@@ -197,6 +200,15 @@ async def _run(
     ):
         raise AuthBoundaryError(
             409, "package_conflict", "Package admission cannot be completed"
+        ) from None
+    except TransportTrustBusy:
+        raise AuthBoundaryError(409, "writer_busy", "Another local operation is active") from None
+    except ArchiveTrustError:
+        raise AuthBoundaryError(
+            409,
+            "archive_trust_required",
+            "Current local trust does not authorize this archive. "
+            "Review its original file and signer.",
         ) from None
     except (PackageError, ValueError, KeyError, TypeError):
         raise AuthBoundaryError(

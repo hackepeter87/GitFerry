@@ -9,6 +9,7 @@ import PlansPanel from "./PlansPanel.vue";
 import PackageUploadsPanel from "./PackageUploadsPanel.vue";
 import SourceSelectionPanel from "./SourceSelectionPanel.vue";
 import PackageAdmissionPanel from "./PackageAdmissionPanel.vue";
+import TransportTrustPanel from "./TransportTrustPanel.vue";
 import type { PackageUpload, TransferPlan } from "./api";
 
 type View = "loading" | "bootstrap" | "login" | "admin" | "unavailable";
@@ -23,6 +24,7 @@ const usernameInput = ref<HTMLInputElement>();
 const passwordInput = ref<HTMLInputElement>();
 const selectedPackage = ref<PackageUpload>();
 const preparedPlan = ref<TransferPlan>();
+const transportTrustOpen = ref(false);
 
 onMounted(initialize);
 
@@ -203,6 +205,10 @@ function handlePreparedPlan(plan: TransferPlan): void { preparedPlan.value = pla
       <DirectoryPanel @session-expired="handlePanelSessionExpired" />
       <SourceSelectionPanel @session-expired="handlePanelSessionExpired" />
       <PackageUploadsPanel @session-expired="handlePanelSessionExpired" @selected-package="handleSelectedPackage" />
+      <section class="transport-trust-entry" aria-label="Transport trust settings">
+        <button type="button" :aria-expanded="transportTrustOpen" aria-controls="transport-trust-panel" @click="transportTrustOpen = !transportTrustOpen">{{ transportTrustOpen ? "Close transport trust settings" : "Manage transport trust" }}</button>
+        <TransportTrustPanel v-if="transportTrustOpen" id="transport-trust-panel" @session-expired="handlePanelSessionExpired" />
+      </section>
       <PackageAdmissionPanel :upload="selectedPackage" @session-expired="handlePanelSessionExpired" @prepared-plan="handlePreparedPlan" />
       <PlansPanel :prepared-plan="preparedPlan" @session-expired="handlePanelSessionExpired" />
     </section>

@@ -23,7 +23,7 @@ from gitferry.gitea_comments import CommentTargetConflict
 from gitferry.gitea_metadata import MetadataTargetConflict
 from gitferry.gitea_provisioning import ProvisioningTargetConflict
 from gitferry.operations import ExecutorBusy
-from gitferry.plan_application import prepare_transfer_plan
+from gitferry.package_admission import prepare_operator_plan
 from gitferry.plan_reconciliation import (
     ISSUE_WRITES,
     reconcile_plan_operation,
@@ -31,8 +31,10 @@ from gitferry.plan_reconciliation import (
     reconciliation_missing_create_response,
 )
 from gitferry.profile_api import MAX_CONFIGURATION_BYTES, parse_configuration
+from gitferry.runtime import RuntimePaths
 from gitferry.state_store import OperationBlocked, StateStore, StateStoreError
 from gitferry.transfer_plans import PlanConflict, PlanService
+from gitferry.transport_trust import TransportTrustBusy
 
 
 def _admin_read(settings: AuthCookieSettings) -> Callable[[Request], None]:
@@ -124,9 +126,17 @@ def create_plan_router(settings: AuthCookieSettings) -> APIRouter:
     @router.post("/prepare", dependencies=write)
     async def prepare(request: Request) -> dict[str, Any]:
         try:
-            plan = prepare_transfer_plan(service(request).store, await _json_body(request))
+            store = service(request).store
+            runtime = getattr(request.app.state, "runtime", None)
+            paths = RuntimePaths.from_environment() if runtime is None else runtime.paths
+            values = await _json_body(request)
+            plan = await run_in_threadpool(prepare_operator_plan, store, paths, values)
             return _reconciliation_actions(service(request).store, plan)
-        except (ValueError, KeyError, OperationBlocked, ProvisioningTargetConflict):
+        except TransportTrustBusy:
+            raise AuthBoundaryError(
+                409, "writer_busy", "Another local operation is active"
+            ) from None
+        except (ValueError, KeyError, OperationBlocked, ProvisioningTargetConflict, PlanConflict):
             raise AuthBoundaryError(
                 422, "invalid_plan", "Transfer plan selection is invalid or unavailable"
             ) from None

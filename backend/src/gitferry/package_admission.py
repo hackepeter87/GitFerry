@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import nullcontext
 from typing import Any
 
 from gitferry.application_package import (
@@ -15,6 +16,7 @@ from gitferry.application_package import (
 )
 from gitferry.connection_profiles import _identifier
 from gitferry.package_inventory import inventory_report
+from gitferry.package_trust import verify_package_trust
 from gitferry.runtime import RuntimePaths
 from gitferry.state_codec import canonical_json, now
 from gitferry.state_store import StateStore
@@ -28,6 +30,7 @@ from gitferry.transport_state import (
     _portable_origin,
     _record_in_connection,
 )
+from gitferry.transport_trust import transport_writer_lock
 
 
 class PackageAdmissionConflict(PackageError):
@@ -513,8 +516,18 @@ def _return_facts(
 
 
 class PackageAdmissions:
-    def __init__(self, state: StateStore, paths: RuntimePaths):
+    def __init__(self, state: StateStore, paths: RuntimePaths, *, require_trust: bool = False):
         self.state, self.paths = state, paths
+        self.require_trust = require_trust
+
+    def trust_report(
+        self, connection: sqlite3.Connection, package_ref: str, artifact: PackageArtifact
+    ) -> dict[str, Any]:
+        if not self.require_trust:
+            return {}
+        return {
+            "transport_trust": verify_package_trust(self.state, connection, package_ref, artifact)
+        }
 
     def artifact(self, package_ref: str) -> PackageArtifact:
         _identifier(package_ref)
@@ -537,6 +550,7 @@ class PackageAdmissions:
             self.paths, self.state, artifact, forward_package=forward_package
         )
         with self.state.transaction() as connection:
+            trust_report = self.trust_report(connection, package_ref, artifact)
             authority = _authority(connection, target_instance_key, profile_revision)
             connection.execute("SAVEPOINT package_review")
             try:
@@ -552,7 +566,10 @@ class PackageAdmissions:
                 connection.execute("ROLLBACK TO package_review")
                 connection.execute("RELEASE package_review")
         report.update(
-            status="reviewed", profile_revision=profile_revision, authority_digest=authority
+            status="reviewed",
+            profile_revision=profile_revision,
+            authority_digest=authority,
+            **trust_report,
         )
         return report
 
@@ -577,6 +594,7 @@ class PackageAdmissions:
             self.paths, self.state, artifact, forward_package=forward_package
         )
         with self.state.transaction() as connection:
+            trust_report = self.trust_report(connection, package_ref, artifact)
             _authority(connection, target_instance_key, profile_revision)
             report = _facts(
                 connection,
@@ -586,7 +604,7 @@ class PackageAdmissions:
                 return_baselines=return_baselines,
                 forward_package=forward_package,
             )
-        report["status"] = "admitted-facts-only"
+        report.update(status="admitted-facts-only", **trust_report)
         return report
 
     def verify_receipt(
@@ -596,6 +614,7 @@ class PackageAdmissions:
         if artifact.digest_sha256 != expected_digest:
             raise PackageAdmissionConflict("package bytes changed after admission")
         with self.state.read_connection() as connection:
+            self.trust_report(connection, package_ref, artifact)
             receipt = connection.execute(
                 "SELECT * FROM package_receipts WHERE package_id=?",
                 (artifact.document["package_id"],),
@@ -673,73 +692,97 @@ class PackageAdmissions:
         from gitferry.plan_application import parse_plan_request, prepare_transfer_plan
         from gitferry.transfer_plans import PlanService
 
-        review = self.plan_review(
-            package_ref,
-            target_instance_key=target_instance_key,
-            profile_revision=profile_revision,
-            include_metadata=include_metadata,
-            apply_members=apply_members,
-            author_credential_refs=author_credential_refs,
-        )
-        if review["review_digest"] != expected_review_digest:
-            raise PackagePlanReviewStale("local package selection changed; review it again")
-        selection = review["selection"]
-        artifact = self.artifact(package_ref)
-        if artifact.document["schema_version"] == 6 and selection.get("no_changes"):
-            raise PackageAdmissionConflict("the reviewed return selection contains no changes")
-        if any(
-            selection[key]
-            for key in (
-                "missing_bindings",
-                "missing_credentials",
-                "waiting_parents",
-                "blocked_operations",
-                "return_conflicts",
+        guard = transport_writer_lock(self.state) if self.require_trust else nullcontext()
+        with guard:
+            review = self.plan_review(
+                package_ref,
+                target_instance_key=target_instance_key,
+                profile_revision=profile_revision,
+                include_metadata=include_metadata,
+                apply_members=apply_members,
+                author_credential_refs=author_credential_refs,
             )
-        ):
-            raise PackageAdmissionConflict("local package prerequisites remain unresolved")
-        self.verify_receipt(
-            package_ref,
-            target_instance_key=target_instance_key,
-            expected_digest=review["digest_sha256"],
-        )
-        if artifact.digest_sha256 != review["digest_sha256"]:
-            raise PackageAdmissionConflict("package changed after plan review")
-        if artifact.document["schema_version"] in (5, 6):
-            includes_labels = any(
-                item["kind"] == "label" for item in selection["request"].get("content", [])
+            if review["review_digest"] != expected_review_digest:
+                raise PackagePlanReviewStale("local package selection changed; review it again")
+            selection = review["selection"]
+            artifact = self.artifact(package_ref)
+            if artifact.document["schema_version"] == 6 and selection.get("no_changes"):
+                raise PackageAdmissionConflict("the reviewed return selection contains no changes")
+            if any(
+                selection[key]
+                for key in (
+                    "missing_bindings",
+                    "missing_credentials",
+                    "waiting_parents",
+                    "blocked_operations",
+                    "return_conflicts",
+                )
+            ):
+                raise PackageAdmissionConflict("local package prerequisites remain unresolved")
+            self.verify_receipt(
+                package_ref,
+                target_instance_key=target_instance_key,
+                expected_digest=review["digest_sha256"],
             )
-            for existing in PlanService(self.state).list():
-                request = existing["document"]["inventory"]["request"]
-                if (
-                    request.get("mode") == "return"
-                    and request.get("package_digest") == artifact.digest_sha256
-                    and request.get("target_instance_key") == target_instance_key
-                ):
-                    if artifact.document["schema_version"] == 5:
-                        return existing
-                    # Recompute dependencies for unconfirmed label plans. PlanService
-                    # reuses the saved draft when its current graph has the same digest.
-                    current_authority = (
-                        not includes_labels
-                        and existing["profile_revision"] == profile_revision
-                        and existing["evidence_digest"] == review["authority_digest"]
-                    )
+            if artifact.digest_sha256 != review["digest_sha256"]:
+                raise PackageAdmissionConflict("package changed after plan review")
+            if artifact.document["schema_version"] in (5, 6):
+                includes_labels = any(
+                    item["kind"] == "label" for item in selection["request"].get("content", [])
+                )
+                for existing in PlanService(self.state).list():
+                    request = existing["document"]["inventory"]["request"]
                     if (
-                        existing["status"] == "confirmed" or current_authority
-                    ) and parse_plan_request(request) == parse_plan_request(selection["request"]):
-                        return existing
-        native_payloads = None
-        if artifact.document["schema_version"] in (3, 4):
-            native_payloads = [
-                {key: item[key] for key in ("repository", "lfs", "wiki")}
-                for item in artifact.document["repositories"]
-            ]
-        return prepare_transfer_plan(
-            self.state,
-            selection["request"],
-            expected_profile_revision=profile_revision,
-            content_inventory=review["content_inventory"],
-            native_payloads=native_payloads,
-            reviewed_metadata_return=artifact.document["schema_version"] == 6,
+                        request.get("mode") == "return"
+                        and request.get("package_digest") == artifact.digest_sha256
+                        and request.get("target_instance_key") == target_instance_key
+                    ):
+                        if artifact.document["schema_version"] == 5:
+                            return existing
+                        # Recompute dependencies for unconfirmed label plans. PlanService
+                        # reuses the saved draft when its current graph has the same digest.
+                        current_authority = (
+                            not includes_labels
+                            and existing["profile_revision"] == profile_revision
+                            and existing["evidence_digest"] == review["authority_digest"]
+                        )
+                        if (
+                            existing["status"] == "confirmed" or current_authority
+                        ) and parse_plan_request(request) == parse_plan_request(
+                            selection["request"]
+                        ):
+                            return existing
+            native_payloads = None
+            if artifact.document["schema_version"] in (3, 4):
+                native_payloads = [
+                    {key: item[key] for key in ("repository", "lfs", "wiki")}
+                    for item in artifact.document["repositories"]
+                ]
+            return prepare_transfer_plan(
+                self.state,
+                selection["request"],
+                expected_profile_revision=profile_revision,
+                content_inventory=review["content_inventory"],
+                native_payloads=native_payloads,
+                reviewed_metadata_return=artifact.document["schema_version"] == 6,
+            )
+
+
+def prepare_operator_plan(
+    state: StateStore, paths: RuntimePaths, value: dict[str, Any]
+) -> dict[str, Any]:
+    """Protect the raw plan entry points as well as the guided package path."""
+    from gitferry.plan_application import parse_plan_request, prepare_transfer_plan
+
+    request = parse_plan_request(value)
+    if request.package_ref is None:
+        return prepare_transfer_plan(state, value)
+    if request.package_digest is None:
+        raise PackageAdmissionConflict("package plans require a verified package digest")
+    with transport_writer_lock(state):
+        PackageAdmissions(state, paths, require_trust=True).verify_receipt(
+            request.package_ref,
+            target_instance_key=request.target_instance_key,
+            expected_digest=request.package_digest,
         )
+        return prepare_transfer_plan(state, value)

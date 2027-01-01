@@ -19,6 +19,11 @@ from unittest.mock import patch
 import httpx
 import plan_worker
 from browser_runtime import process_exited, serve
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from fastapi.testclient import TestClient
 from gitferry.api import create_app
 from gitferry.application_package import inspect_package
@@ -29,6 +34,7 @@ from gitferry.runtime import RuntimePaths
 from gitferry.source_export_jobs import SourceExportJobs
 from gitferry.source_exports import SourceExports
 from gitferry.state_store import OperationBlocked, OperationRecord, StateStore, TargetConfirmation
+from gitferry.transport_trust import TransportTrust
 from native_browser_fixture import seed as seed_native_browser
 
 ROOT = Path("/state/source-export")
@@ -142,6 +148,52 @@ def _service() -> SourceExports:
     )
 
 
+def _ensure_signing_key() -> Path:
+    path = ROOT / "transport-signing-key.pem"
+    if not path.exists():
+        private = Ed25519PrivateKey.generate()
+        path.write_bytes(
+            private.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        path.chmod(0o600)
+        public_path = ROOT / "transport-public-key.pem"
+        public_path.write_bytes(
+            private.public_key().public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        )
+        public_path.chmod(0o644)
+    os.environ["GITFERRY_SIGNING_KEY_FILE"] = str(path)
+    return path
+
+
+def approve_legacy_return_variants() -> dict[str, int]:
+    digests = json.loads(
+        Path("/tmp/gitferry-legacy-return-variant-digests.json").read_text(encoding="utf-8")
+    )
+    if set(digests) != {"stale", "wrong-installation"}:
+        raise RuntimeError("legacy exceptions are limited to the two domain-negative fixtures")
+    trust = TransportTrust(StateStore(DATABASE))
+    for digest in digests.values():
+        trust.approve_legacy(digest, "return")
+    return {"approved": len(digests)}
+
+
+def trust_return_signer() -> dict[str, str]:
+    public = serialization.load_pem_public_key(
+        Path("/tmp/package-admission-public-key.pem").read_bytes()
+    )
+    if not isinstance(public, Ed25519PublicKey):
+        raise RuntimeError("return signer public key is invalid")
+    identity = TransportTrust(StateStore(DATABASE)).trust_signer(public, "return")
+    return {"status": "approved", "purpose": "return", "key_id": identity}
+
+
 def _unreachable(host: str, port: int) -> bool:
     import socket
 
@@ -163,6 +215,7 @@ def _api_application(state: StateStore):
             "GITFERRY_WORK_DIR": str(WORK_DIR),
             "GITFERRY_SECRET_DIR": str(ROOT / "secrets"),
             "GITFERRY_CA_DIR": str(ROOT / "ca"),
+            "GITFERRY_SIGNING_KEY_FILE": str(ROOT / "transport-signing-key.pem"),
         }
     )
     DATABASE.chmod(0o600)
@@ -209,6 +262,7 @@ def capture() -> dict[str, Any]:
     shutil.rmtree(ROOT, ignore_errors=True)
     for directory in (DATABASE.parent, PACKAGE_DIR, WORK_DIR, ROOT / "secrets", ROOT / "ca"):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _ensure_signing_key()
     token = _token()
     _setup_source_repository(token)
     label = _admin_request(
@@ -242,6 +296,10 @@ def capture() -> dict[str, Any]:
     (ROOT / "secrets" / "source-token").write_text(token, encoding="ascii")
     (ROOT / "secrets" / "source-token").chmod(0o600)
     state = StateStore(DATABASE)
+    own_public = serialization.load_pem_public_key((ROOT / "transport-public-key.pem").read_bytes())
+    if not isinstance(own_public, Ed25519PublicKey):
+        raise RuntimeError("local signer public key is invalid")
+    own_key_id = TransportTrust(state).trust_signer(own_public, "return")
     AuthService(state).bootstrap_admin("synthetic.admin", "synthetic integration passphrase")
     DATABASE.chmod(0o600)
     profiles = ProfileService(state)
@@ -285,7 +343,7 @@ def capture() -> dict[str, Any]:
             },
         )
         (ROOT / "remote-events.jsonl").unlink(missing_ok=True)
-        return {"status": "prepared"}
+        return {"status": "prepared", "trusted_own_return_key_id": own_key_id}
 
 
 def capture_result() -> dict[str, Any]:
@@ -396,6 +454,7 @@ def serve_browser(
             "GITFERRY_WORK_DIR": str(WORK_DIR),
             "GITFERRY_SECRET_DIR": str(ROOT / "secrets"),
             "GITFERRY_CA_DIR": str(ROOT / "ca"),
+            "GITFERRY_SIGNING_KEY_FILE": str(ROOT / "transport-signing-key.pem"),
         }
     )
     plan_worker.ROOT, plan_worker.URL = ROOT, "http://source:3000"
@@ -489,6 +548,8 @@ def main() -> None:
     actions = {
         "capture": capture_result,
         "prepare-browser": capture,
+        "trust-return-signer": trust_return_signer,
+        "approve-legacy-return-variants": approve_legacy_return_variants,
         "replay": replay,
         "start-browser": start_browser,
         "start-browser-return-fault": lambda: start_browser(interrupt_return_confirmation=True),
@@ -500,6 +561,7 @@ def main() -> None:
     parser.add_argument("--drift-state", action="store_true")
     args = parser.parse_args()
     if args.mode == "serve-browser":
+        _ensure_signing_key()
         serve_browser(
             interrupt_return_confirmation=args.interrupt_return_confirmation,
             drift_state=args.drift_state,

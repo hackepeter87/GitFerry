@@ -9,9 +9,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from gitferry.application_package import PackageError, inspect_package, write_package
 from gitferry.cli import main
 from gitferry.package_archive import receive_package_archive, write_package_archive
+from gitferry.state_store import StateStore
+from gitferry.transport_trust import TransportTrust
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -131,7 +135,7 @@ def test_file_roundtrip_preserves_existing_manifest_bytes_and_author_relation(
 
 
 def test_bundle_only_package_and_cli_receipt_need_no_fabricated_metadata(
-    tmp_path: Path, capsys: Any
+    tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "source"
     (source / "bundles").mkdir(parents=True)
@@ -145,8 +149,34 @@ def test_bundle_only_package_and_cli_receipt_need_no_fabricated_metadata(
     }
     write_package(source, document)
     archive = tmp_path / "transfer.zip"
+    key = Ed25519PrivateKey.generate()
+    key_path = tmp_path / "signer.pem"
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    key_path.chmod(0o600)
+    monkeypatch.setenv("GITFERRY_SIGNING_KEY_FILE", str(key_path))
+    database = tmp_path / "trust.sqlite3"
+    TransportTrust(StateStore(database)).trust_signer(key.public_key(), "provision")
     assert main(["packages", "pack", str(source), "--output", str(archive)]) == 0
-    assert main(["packages", "receive", str(archive), "--output", str(tmp_path / "received")]) == 0
+    assert (
+        main(
+            [
+                "packages",
+                "receive",
+                str(archive),
+                "--output",
+                str(tmp_path / "received"),
+                "--database",
+                str(database),
+            ]
+        )
+        == 0
+    )
     assert (tmp_path / "received/bundles/selected.bundle").read_bytes() == payload
     assert all(
         json.loads(line)["execution_authorized"] is False

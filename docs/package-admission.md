@@ -1,14 +1,15 @@
 # Receive a package and prepare a local first-import plan
 
-The receiving application uses its own SQLite database (schema 16), local connection profiles
-and credential references. A source export contains portable facts, not permission to write to
-the target. Current application-package v2 receipts may include `inventory/document.json`, its
-byte SHA-256 and semantic/content digest, plus the `include_members` decision.
-This operator path supports the shared core; the complete guided browser workflow is still in
-development under [Issue #10](https://github.com/hackepeter87/GitFerry/issues/10).
+The receiving application uses its own SQLite database, connection profiles,
+credential references and local signer registry. The signed envelope authenticates
+the archived bytes and signer for a purpose. Local identity and target
+configuration decisions still govern which writes can occur.
 
-1. Receive the generated archive using the existing `gitferry packages receive` command into a
-   new directory under `GITFERRY_PACKAGE_DIR`. Use its directory name as `--package-ref`.
+1. Approve the sender's public Ed25519 key for **provision** or **return** in
+   **Transport trust** on the receiving desktop. Obtain and check the public key
+   through a separate trusted channel. Upload the archive to the receiving
+   application. For the operator CLI, receive it into a new directory under
+   `GITFERRY_PACKAGE_DIR` and use its directory name as `--package-ref`.
 2. Register the known sender installation and approve the local target connection using the
    existing connection workflow. Names and URLs alone do not establish installation identity.
 3. Review and admit the files with the exact digest reported by the review:
@@ -133,3 +134,46 @@ SQLite schema 16 adds the durable inventory and upload receipt state; package v1
 v1/v2 remain unchanged.
 See [ADR 0017](decisions/0017-durable-package-upload-receipt.md) for publication and restart
 boundaries, and [testing](testing.md) for executed evidence.
+
+
+## Signer lifecycle and earlier package versions
+
+Configure the exporting runtime with a private PKCS8 PEM Ed25519 key mounted at
+`GITFERRY_SIGNING_KEY_FILE`. Use a file owned by the runtime user or safely
+mounted for that user with read access limited to its owner. Keep it outside the
+state and export volumes. In the operator CLI, trust decisions use the local
+receiver database:
+
+```sh
+gitferry packages trust --database STATE.sqlite3 approve-signer provision PUBLIC_KEY_BASE64
+gitferry packages trust --database STATE.sqlite3 list
+gitferry packages trust --database STATE.sqlite3 revoke-signer provision KEY_FINGERPRINT
+gitferry packages trust --database STATE.sqlite3 approve-legacy provision EXACT_ARCHIVE_SHA256
+```
+
+The public key is the base64 encoding of the raw 32-byte Ed25519 public key. Key
+rotation requires both sides to apply their own local decisions. Keep incoming
+packages untrusted until their signer and purpose are confirmed. If an earlier
+unsigned archive is intentionally allowed, verify the SHA-256 of the entire
+archive through a trusted channel, approve it for the intended purpose, and rerun
+validation on the same saved upload. This keeps the original package reference and
+compares the retained ZIP with its already-published files. Create a fresh signed
+export when the old source archive is no longer an available download.
+
+For an existing CLI package, keep its original managed directory and run
+`gitferry packages receive ORIGINAL.zip --output PACKAGE_ROOT/REF --database STATE.sqlite3 --revalidate-existing`
+after approving the exact archive under the receiver's current trust policy. A
+matching archive records evidence for the same package and plan reference.
+Revalidation scans the archive in private staging and preserves all published
+files and their digests.
+
+If publication was interrupted after reserving a new reference, repeat
+`packages receive` with the exact original archive and output path. To receive a
+different archive, choose a new reference. This preserves any reserved verification
+evidence and still requires the current local signer or exact legacy approval.
+
+The existing standalone `gitferry transport verify` command still inspects v1/v2
+manifest files unchanged. Standalone legacy admission requires an explicit
+`approve-legacy` entry for the exact manifest byte digest and purpose. Signed
+application packages use `gitferry packages receive` or the desktop upload.
+See [ADR 0031](decisions/0031-signed-transport-envelope.md).

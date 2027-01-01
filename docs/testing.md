@@ -1070,8 +1070,8 @@ live author and content proof before confirmation. The proxy log stays unchanged
 confirmation. A separate resume step writes the dependent objects, and the final Gitea readback
 shows one issue POST and the expected parent and child mappings.
 
-The same desktop integration checks three classes of return-package rejection before any target
-write:
+The v6 return proof qualified three classes of return-package rejection before any target
+write. The signed-package coverage below describes its updated fixtures:
 
 - A ZIP with a modified Git bundle of the original size fails upload validation with HTTP 422.
 - A structurally valid archive with a different original Git baseline fails local package
@@ -1112,3 +1112,28 @@ of the intended target. After a process exit with a durably verified response, t
 object can be confirmed through the authenticated plan API, then replayed without further
 writes. When the response is lost, the operation stays unknown even if the operator presents
 a matching object. The report preserves each fault mode and outcome separately.
+
+## Signed transport archive
+
+The isolated file-roundtrip probe uses two independently approved Ed25519 keys
+and two Gitea 28.4.0 instances. The receiver verifies the complete signed
+archive inventory before admission. A locally unapproved key, a key approved
+for a different purpose, a revoked key, and tampered payload bytes are checked
+through managed upload, retry and admission on the isolated receiver. The
+checks compare domain state and observe outbound write attempts. The source and receiver
+keep separate SQLite state. Existing manifest-v1/v2 fixtures exercise exact-byte
+compatibility through the signed archive and explicitly approved legacy paths.
+
+The desktop rejection probe supplies a broken ZIP for the malformed input case.
+It separately supplies the exact signed archive to the wrong recipient, and
+uses exact locally approved legacy test archives for the stale-baseline and
+wrong-installation cases so these reach their domain checks. All four report
+cases verify zero new target writes. Signed-payload tampering is covered by the
+separate signature-admission assertion.
+
+A local Darwin/arm64 process measurement uploaded and verified signed stored ZIPs
+containing valid Git bundles with 8 MiB and 256 MiB synthetic blobs. Peak RSS was
+approximately 74 MiB and 76 MiB, respectively, including the Python process and
+software dependencies. This measures bounded streaming for these fixtures.
+The 30 GB capacity acceptance has its own gate. See the [package admission guide](package-admission.md)
+and [ADR 0031](decisions/0031-signed-transport-envelope.md).

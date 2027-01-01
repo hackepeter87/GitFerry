@@ -179,9 +179,15 @@ def parse_export_request(value: Mapping[str, Any]) -> dict[str, Any]:
 
 class SourceExports:
     def __init__(
-        self, state: StateStore, paths: RuntimePaths, references: LocalReferences | None = None
+        self,
+        state: StateStore,
+        paths: RuntimePaths,
+        references: LocalReferences | None = None,
+        *,
+        require_transport_trust: bool = False,
     ):
         self.state, self.paths = state, paths
+        self.require_transport_trust = require_transport_trust
         self.references = references or LocalReferences()
         self.profiles = ProfileService(state)
         try:
@@ -631,7 +637,9 @@ class SourceExports:
                 ).fetchone()
             if receipt is None:
                 raise ValueError("forward receipt is unavailable")
-            forward = PackageAdmissions(self.state, self.paths).verify_receipt(
+            forward = PackageAdmissions(
+                self.state, self.paths, require_trust=self.require_transport_trust
+            ).verify_receipt(
                 str(receipt["package_ref"]),
                 target_instance_key=request["source_instance_key"],
                 expected_digest=forward_digest,
