@@ -87,15 +87,27 @@ async function inspect(upload: PackageUpload): Promise<void> {
 async function resume(): Promise<void> {
   if (!selected.value || busy.value) return;
   const upload = selected.value;
-  const canStop = upload.status === "failed" && Boolean(upload.archive_sha256);
+  const canStop = (upload.status === "failed" || upload.status === "validating") && Boolean(upload.archive_sha256);
   const request = ++detailRequest;
   activeResumeId.value = canStop ? upload.upload_id : "";
   resumeStatusId.value = "";
   resumeCancelRequested.value = false;
   clearResumeStatusPoll();
-  if (canStop) startResumeStatusPolling(upload.upload_id, request);
   busy.value = true; error.value = "";
   try {
+    let baselineEventId = latestUploadEventId(upload);
+    if (canStop && baselineEventId === undefined) {
+      try {
+        const baseline = await getPackageUpload(upload.upload_id);
+        if (disposed || request !== detailRequest) return;
+        baselineEventId = latestUploadEventId(baseline);
+      } catch {
+        baselineEventId = undefined;
+      }
+    }
+    if (canStop && baselineEventId !== undefined) {
+      startResumeStatusPolling(upload.upload_id, request, baselineEventId);
+    }
     const value = await resumePackageUpload(upload.upload_id);
     if (disposed || request !== detailRequest) return;
     selected.value = value; replace(value); emit("selected-package", value);
@@ -137,7 +149,13 @@ function clearResumeStatusPoll(): void {
   resumeStatusPollTimer = undefined;
 }
 
-function startResumeStatusPolling(uploadId: string, request: number): void {
+function latestUploadEventId(upload: PackageUpload): number | undefined {
+  if (!Array.isArray(upload.events) || upload.events.some((event) => !Number.isSafeInteger(event.event_id) || event.event_id < 0))
+    return undefined;
+  return upload.events.reduce((latest, event) => Math.max(latest, event.event_id), 0);
+}
+
+function startResumeStatusPolling(uploadId: string, request: number, baselineEventId: number): void {
   let attempts = 0;
   const maximumAttempts = 60;
   const intervalMs = 500;
@@ -151,13 +169,16 @@ function startResumeStatusPolling(uploadId: string, request: number): void {
       selected.value = value;
       replace(value);
       emit("selected-package", value);
-      if (value.status === "validating") {
+      if (
+        value.status === "validating"
+        && value.events?.some((event) => event.action === "resume" && event.event_id > baselineEventId)
+      ) {
         resumeStatusId.value = uploadId;
         return;
       }
-      if (value.status !== "failed") return;
+      if (value.status !== "failed" && value.status !== "validating") return;
     } catch {
-      return;
+      // Retry transient detail failures within the bounded polling window.
     }
     if (!disposed && !cancelBusy.value && !resumeCancelRequested.value && activeResumeId.value === uploadId && request === detailRequest && attempts < maximumAttempts)
       resumeStatusPollTimer = setTimeout(() => { void poll(); }, intervalMs);
