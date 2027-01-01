@@ -903,7 +903,15 @@ class PackageUploads:
                                 )
                             remember(artifact, evidence)
 
-                        def verify_proof(proof_work: Path, staging_parent: Path | None) -> None:
+                        if proof_parent is None:
+                            raise UploadConflict("upload proof ownership is unproven")
+                        proof_work = Path(
+                            tempfile.mkdtemp(prefix=f".{upload_id}.proof.", dir=proof_parent)
+                        )
+                        try:
+                            staging_parent = proof_work / ".extract"
+                            staging_parent.mkdir(mode=0o700)
+                            _sync_directory(proof_work)
                             receive_package_archive(
                                 archive,
                                 proof_work / "verified",
@@ -915,24 +923,9 @@ class PackageUploads:
                                 ),
                                 staging_parent=staging_parent,
                             )
-
-                        if proof_parent is None:
-                            with tempfile.TemporaryDirectory(
-                                prefix="archive-proof-", dir=directory
-                            ) as proof_work:
-                                verify_proof(Path(proof_work), None)
-                        else:
-                            proof_work = Path(
-                                tempfile.mkdtemp(prefix=f".{upload_id}.proof.", dir=proof_parent)
-                            )
-                            try:
-                                staging_parent = proof_work / ".extract"
-                                staging_parent.mkdir(mode=0o700)
-                                _sync_directory(proof_work)
-                                verify_proof(proof_work, staging_parent)
-                            finally:
-                                refuse_mounted_subtree(proof_work)
-                                shutil.rmtree(proof_work)
+                        finally:
+                            refuse_mounted_subtree(proof_work)
+                            shutil.rmtree(proof_work)
             else:
                 extraction_parent = self._prepare_extraction_parent(upload_id)
                 artifact = receive_package_archive(
