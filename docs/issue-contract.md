@@ -54,3 +54,16 @@ that issue. Do not imply that a generic integration pass already proves an unimp
 The source/commit, CI run, review and artifact acceptance links belong in Issues/PRs and Actions;
 requirements, supported behavior and limitations belong in repository docs. The delivery index
 in [tasks/plan.md](../tasks/plan.md) links actual PRs without duplicating live Project status.
+
+## Public contributor queue
+
+Apply `help wanted` when a task is ready for an external contributor. Check that dependencies
+are resolved, the acceptance criteria and targeted tests are clear, and work requires no
+privileged repository access or real system data. Pair `help wanted` with `good first issue` for a
+small entry task with a concrete starting point. Remove `help wanted` when a task is no longer ready.
+
+The public Issues list uses `help wanted` plus an empty assignee field to show available work.
+The `/claim` and `/release` workflow updates the issue assignee and never writes to the private
+Project. Its Assignees field mirrors the issue. Maintainers reconcile Project Status when the
+work moves into review or an issue stops being available. Keep the public issue and its assignee
+current so contributors can work directly from the Issues queue.

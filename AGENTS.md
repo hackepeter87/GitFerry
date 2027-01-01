@@ -55,6 +55,9 @@ scope. Never claim a migration capability unless a real Gitea integration test s
 - On start or resume, inspect the working tree, current branch, open pull requests, active Project
   items, and required checks before selecting work. Reuse an existing issue/branch/PR; never create
   parallel work for the same acceptance criteria.
+- Check the public issue's assignees and linked PRs before taking work. Coordinate with an existing
+  contributor before editing their delivery. Keep `help wanted` for ready tasks that can be delivered
+  through the public contributor path in `CONTRIBUTING.md`.
 - Keep work resumable in GitHub: update issue/PR state, concrete blockers, current review findings,
   and next safe action before a natural execution boundary.
 - Maintain one current issue checkpoint: branch/commit, open acceptance criteria, latest relevant

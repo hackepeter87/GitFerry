@@ -1,0 +1,28 @@
+name: Bug report
+description: Report a reproducible GitFerry problem for triage.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first. Use synthetic data. Report suspected security vulnerabilities through the private reporting link.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the affected workflow and the smallest synthetic example. Remove credentials, private URLs, repository data, and personal details.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the GitFerry and Gitea versions, platform, and how you ran GitFerry if known.
+    validations:
+      required: true

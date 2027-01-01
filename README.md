@@ -7,6 +7,9 @@ metadata to the existing first-import and directory-mapping workflows. The capab
 the tested scope and outstanding acceptance. [Capability matrix](docs/capability-matrix.md) ·
 [Release roadmap](docs/roadmap.md)
 
+Find an [available contributor issue](https://github.com/hackepeter87/GitFerry/issues?q=is%3Aissue+is%3Aopen+is%3Aunlocked+label%3A%22help+wanted%22+no%3Aassignee)
+or read the [contribution guide](CONTRIBUTING.md).
+
 ## Current scope
 
 - FastAPI backend, CLI and authenticated Vue 3/TypeScript administration frontend

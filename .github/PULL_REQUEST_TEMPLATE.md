@@ -2,7 +2,7 @@
 
 <!-- Describe resulting behavior, not the development session. -->
 
-Closes #
+Refs #
 
 ## Scope and compatibility
 
@@ -23,6 +23,14 @@ Closes #
 - [ ] Current-diff AI review completed and findings resolved
 
 Environment, exact versions, and limitations:
+
+## Self-review and independent review
+
+- Reviewed commit SHA:
+- Acceptance criteria checked and remaining:
+- Independent review link, reviewed SHA, and disposition of findings:
+- AI assistance, if used, and author verification:
+- Before/after desktop screenshots and keyboard/error-state evidence, if applicable:
 
 ## Risk and recovery
 
