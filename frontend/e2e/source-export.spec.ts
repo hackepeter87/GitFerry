@@ -182,7 +182,9 @@ test("retries a lost create response after reload with the same immutable ID", a
 });
 
 test("only explicitly queues prepared and failed jobs", async ({ page }) => {
-  const prepared = job("export-prepared", "prepared"); const failed = job("export-failed", "failed"); const queued: string[] = [];
+  const prepared = job("export-prepared", "prepared");
+  const failed = { ...job("export-failed", "failed"), capture_status: "captured", error_code: "export-storage-insufficient" };
+  const queued: string[] = [];
   const exportHandler = (route: import("@playwright/test").Route) => route.fulfill({ json: [prepared, failed] });
   await page.route("**/api/v1/exports/*/queue", async (route) => {
     queued.push(route.request().url().split("/").at(-2) ?? ""); await route.fulfill({ json: job(queued.at(-1)!, "queued") });
@@ -190,8 +192,10 @@ test("only explicitly queues prepared and failed jobs", async ({ page }) => {
   await openWorkspace(page, [prepared, failed], exportHandler);
   await expect(page.getByText("prepared, not queued", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Start export" }).click();
-  await expect(page.getByRole("button", { name: "Retry this export" })).toBeEnabled();
-  await page.getByRole("button", { name: "Retry this export" }).click();
+  await expect(page.getByRole("alert").filter({ hasText: "The export archive needs more space." })).toContainText("The captured files are saved.");
+  const retry = page.getByRole("button", { name: "Retry this export" });
+  await expect(retry).toBeEnabled();
+  await retry.press("Enter");
   await expect.poll(() => queued).toEqual(["export-prepared", "export-failed"]);
 });
 
