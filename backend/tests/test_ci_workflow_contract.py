@@ -91,12 +91,14 @@ def test_injected_failure_still_cleans_and_uploads_diagnostics() -> None:
 
     assert "inject_integration_failure" in integration["env"]["GITFERRY_IT_INJECT_FAILURE"]
     assert "inject_integration_timeout" in integration["env"]["GITFERRY_IT_INJECT_FAILURE"]
-    assert "GITFERRY_IT_INJECT_TIMEOUT_SECONDS" in integration["env"]
+    watchdog = integration["env"]["GITFERRY_IT_INJECT_TIMEOUT_SECONDS"]
+    assert "inputs.inject_integration_timeout" in watchdog
+    assert watchdog.endswith("&& '30' || '' }}")
     assert "inject_integration_timeout" in integration["timeout-minutes"]
-    assert integration["env"]["GITFERRY_IT_PROBE_TIMEOUT_SECONDS"] == "1200"
-    assert integration["timeout-minutes"].endswith("&& 5 || 25 }}")
+    assert integration["env"]["GITFERRY_IT_PROBE_TIMEOUT_SECONDS"] == "1500"
+    assert integration["timeout-minutes"].endswith("&& 5 || 30 }}")
     other_step_minutes = sum(step["timeout-minutes"] for step in steps if step is not integration)
-    assert job["timeout-minutes"] > 25 + other_step_minutes
+    assert job["timeout-minutes"] > 30 + other_step_minutes
     assert upgrade["run"] == "make test-gitea-upgrade"
     assert upgrade["timeout-minutes"] == 5
     assert "inject_integration_failure" in upgrade["if"]

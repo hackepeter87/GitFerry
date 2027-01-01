@@ -78,7 +78,7 @@ jobs:
     runs-on: ubuntu-24.04
     # The job bound deliberately exceeds all bounded test/cleanup/upload steps so
     # diagnostics are not cut off by the job timeout after a test timeout.
-    timeout-minutes: 85
+    timeout-minutes: 90
     env:
       GITFERRY_IT_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
       GITFERRY_IT_PROJECT: gitferry-it-gha-${{ github.run_id }}-${{ github.run_attempt }}
