@@ -69,8 +69,11 @@ vulnerability database into an empty, run-local cache before scanning; no Docker
 scanner installation is required for anonymously accessible public registries. Registry
 authentication may still be necessary for private candidates or when anonymous rate limits apply.
 
-The generated `report.json` records tag, resolved digest, platform, Node/Python/Java/OpenSSL/glibc
-observations and relevant distribution packages. Separate Trivy JSON files retain the scanner
+The generated `report.json` records tag, resolved digest, platform, Node/Python/Java/OpenSSL/glibc,
+Git and Python-linked SQLite observations and relevant Debian or Alpine packages. The Alpine runtime
+installs patched distribution packages during the build and removes the Python installation tooling
+after checking the installed dependencies. Keep the upstream base and final OCI archive scans separate.
+Separate Trivy JSON files retain the scanner
 findings and their advisory data sources. These files contain no credentials and are run evidence,
 not repository product documentation.
 The command exits unsuccessfully when HIGH/CRITICAL findings remain; a generated report is not a
@@ -133,7 +136,7 @@ scan. A replacement image requires its own functional and upgrade evidence.
 
 ## 0.5 roundtrip candidate
 
-The application candidate uses Python `0.5.0rc1` and frontend SemVer `0.5.0-rc.1`.
+The application candidate uses Python `0.5.0rc2` and frontend SemVer `0.5.0-rc.2`.
 The application version is independent of the inner manifest v1/v2, the v6 Git and metadata
 return package and SQLite schema 21. Run the file-only desktop roundtrip, recovery and package
 rejection tests against the retained OCI image. Record the integrated source commit, platform,

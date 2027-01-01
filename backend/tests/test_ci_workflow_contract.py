@@ -78,7 +78,6 @@ def test_injected_failure_still_cleans_and_uploads_diagnostics() -> None:
     assert timeout_dispatch["default"] is False
 
     job = document["jobs"]["gitea-integration"]
-    assert job["timeout-minutes"] == 55
     assert "pull_request.head.sha" in job["env"]["GITFERRY_CI_SOURCE_SHA"]
     steps = job["steps"]
     by_name = {step["name"]: step for step in steps}
@@ -94,6 +93,10 @@ def test_injected_failure_still_cleans_and_uploads_diagnostics() -> None:
     assert "inject_integration_timeout" in integration["env"]["GITFERRY_IT_INJECT_FAILURE"]
     assert "GITFERRY_IT_INJECT_TIMEOUT_SECONDS" in integration["env"]
     assert "inject_integration_timeout" in integration["timeout-minutes"]
+    assert integration["env"]["GITFERRY_IT_PROBE_TIMEOUT_SECONDS"] == "1200"
+    assert integration["timeout-minutes"].endswith("&& 5 || 25 }}")
+    other_step_minutes = sum(step["timeout-minutes"] for step in steps if step is not integration)
+    assert job["timeout-minutes"] > 25 + other_step_minutes
     assert upgrade["run"] == "make test-gitea-upgrade"
     assert upgrade["timeout-minutes"] == 5
     assert "inject_integration_failure" in upgrade["if"]

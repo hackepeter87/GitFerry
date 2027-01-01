@@ -949,7 +949,10 @@ def run_source_export_probe() -> dict[str, Any]:
         == joint_source["new_child_origin_created_at"]
         and joint_apply["new_comment_matches"] == 1
         and joint_apply["new_comment_id_matches_mapping"]
+        and joint_apply["new_comment_origin_created_at"]
+        == joint_source["new_comment_origin_created_at"]
         and joint_apply["new_comment_origin_instance"] == "target"
+        and joint_apply["new_comment_origin_id"] == str(joint_source["new_comment_id"])
         and joint_apply["new_comment_parent_origin_instance"] == "source"
         and joint_apply["new_comment_author"] == "comment-author"
         and str(joint_apply["new_comment_issue_url"]).endswith(
@@ -975,12 +978,22 @@ def run_source_export_probe() -> dict[str, Any]:
     assertions["git_joint_return_release_origins"] = (
         joint_apply["release_identity_and_content_verified"]
         and joint_apply["release_b_origin"] == joint_source["new_release_id"]
+        and joint_apply["release_timestamps"]["sender_native"]
+        == joint_source["new_release_origin_created_at"]
     )
-    assertions["git_joint_return_asset_parents_and_bytes"] = joint_apply["asset_checks"] == {
-        "offline-issue.png": True,
-        "offline-comment.png": True,
-        "offline-release.bin": True,
-    }
+    assertions["git_joint_return_asset_parents_and_bytes"] = (
+        joint_apply["asset_checks"]
+        == {
+            "offline-issue.png": True,
+            "offline-comment.png": True,
+            "offline-release.bin": True,
+        }
+        and {
+            name: {"id": facts["origin_id"], "sender_native": facts["sender_native"]}
+            for name, facts in joint_apply["asset_timestamps"].items()
+        }
+        == joint_source["asset_origins"]
+    )
     assertions["git_joint_return_replay_no_duplicate"] = (
         joint_replay["status"] == "confirmed"
         and joint_replay["same_plan"]

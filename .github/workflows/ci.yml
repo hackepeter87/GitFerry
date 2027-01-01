@@ -78,7 +78,7 @@ jobs:
     runs-on: ubuntu-24.04
     # The job bound deliberately exceeds all bounded test/cleanup/upload steps so
     # diagnostics are not cut off by the job timeout after a test timeout.
-    timeout-minutes: 55
+    timeout-minutes: 85
     env:
       GITFERRY_IT_RUN_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
       GITFERRY_IT_PROJECT: gitferry-it-gha-${{ github.run_id }}-${{ github.run_attempt }}
@@ -86,27 +86,36 @@ jobs:
       GITFERRY_CI_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Check out repository
+        timeout-minutes: 3
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Python
+        timeout-minutes: 3
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13.9"
           cache: pip
       - name: Set up Node.js
+        timeout-minutes: 3
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Set up project
+        timeout-minutes: 5
         run: make setup
       - name: Install integration browser runtime
+        timeout-minutes: 7
         run: cd frontend && npx playwright install --with-deps chromium
       - name: Run integration doctor
+        timeout-minutes: 2
         run: make doctor
       - name: Run Gitea integration
-        timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.inject_integration_timeout) && 5 || 20 }}
+        timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.inject_integration_timeout) && 5 || 25 }}
         env:
+          # Keep the probe bounded while allowing time for browser and native payload scenarios.
+          # The outer step also has to cover image setup and report finalization.
+          GITFERRY_IT_PROBE_TIMEOUT_SECONDS: "1200"
           GITFERRY_IT_INJECT_FAILURE: ${{ (github.event_name == 'workflow_dispatch' && inputs.inject_integration_timeout) && 'timeout-after-environment-start' || (github.event_name == 'workflow_dispatch' && inputs.inject_integration_failure) && 'after-environment-start' || '' }}
           GITFERRY_IT_INJECT_TIMEOUT_SECONDS: ${{ (github.event_name == 'workflow_dispatch' && inputs.inject_integration_timeout) && '30' || '' }}
         run: make test-integration

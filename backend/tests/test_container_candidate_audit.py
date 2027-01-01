@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import runpy
 import shutil
 import stat
 import subprocess
@@ -13,6 +14,19 @@ ROOT = Path(__file__).parents[2]
 SCRIPT = ROOT / "scripts" / "check_container_candidates.py"
 DOCKERFILE = ROOT / "containers" / "gitferry.Dockerfile"
 DIGEST = "sha256:" + "a" * 64
+
+
+def test_runtime_probe_fails_when_installed_python_cannot_load_sqlite(tmp_path: Path) -> None:
+    python = tmp_path / "python"
+    python.write_text(
+        "#!/bin/sh\ncase \"$*\" in *sqlite3*) exit 42 ;; *) printf 'synthetic version\\n' ;; esac\n"
+    )
+    python.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    probe = runpy.run_path(str(SCRIPT))["PROBE_SCRIPT"]
+    result = subprocess.run(  # noqa: S603 - runs the checked-in probe with a synthetic command
+        ["/bin/sh", "-c", probe], env={"PATH": str(tmp_path)}, check=False, capture_output=True
+    )
+    assert result.returncode == 42
 
 
 def test_default_candidates_match_the_dockerfile_base_tags() -> None:
@@ -109,12 +123,34 @@ elif args[:1] == ["run"]:
         ref = args[args.index("/bin/sh") + 1]
         if "@" not in ref:
             sys.exit("runtime probe used a mutable tag")
-        print("""os_id=debian
+        if "/runtime:" in ref:
+            if "apk list --installed --manifest" not in args[-1]:
+                sys.exit("Alpine candidate did not query its package database")
+            print("""os_id=alpine
+os_version=3.25.1
+node=not-installed
+node_openssl=not-installed
+python=Python 3.13.18
+python_openssl=OpenSSL 3.5.10
+python_sqlite=3.54.1
+git=git version 2.56.1
+java=not-installed
+openssl_cli=not-installed
+glibc=not-installed
+__PACKAGES_BEGIN__
+git\\t2.56.1-r0
+musl\\t1.2.6-r9
+sqlite-libs\\t3.54.1-r2
+__PACKAGES_END__""")
+        else:
+            print("""os_id=debian
 os_version=12
 node=v24.14.0
 node_openssl=3.5.2
 python=Python 3.13.9
 python_openssl=OpenSSL 3.5.2
+python_sqlite=3.46.1
+git=not-installed
 java=not-installed
 openssl_cli=OpenSSL 3.5.2
 glibc=glibc 2.36
@@ -188,6 +224,14 @@ else:
     assert report["candidates"][0]["relevant_packages"] == [
         {"name": "libc6:amd64", "version": "2.36-9"},
         {"name": "libssl3:amd64", "version": "3.0.17"},
+    ]
+    runtime = report["candidates"][1]
+    assert runtime["runtime_versions"]["python_sqlite"] == "3.54.1"
+    assert runtime["runtime_versions"]["git"] == "git version 2.56.1"
+    assert runtime["relevant_packages"] == [
+        {"name": "git", "version": "2.56.1-r0"},
+        {"name": "musl", "version": "1.2.6-r9"},
+        {"name": "sqlite-libs", "version": "3.54.1-r2"},
     ]
 
     commands = [json.loads(line) for line in log.read_text().splitlines()]

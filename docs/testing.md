@@ -1080,6 +1080,12 @@ selected Git ref drift. It displays the original baseline, the package's desired
 and the saved live target observation as distinct values. Starting the plan is disabled, and
 inspection sends no Gitea write.
 
+The desktop Playwright suite tests session expiry separately with the real authentication API
+and plan worker, using a controlled remote adapter. A test gate holds a running operation while
+the server expires its session. Status and cancellation requests with that session return HTTP
+401. After the browser closes, the worker completes the operation. Signing in again shows
+the same plan, one confirmed operation, and its target ID.
+
 ## Native create recovery matrix
 
 The application-plan probe injects process exit after a successful Gitea write and drops

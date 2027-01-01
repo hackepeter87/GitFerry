@@ -6,9 +6,9 @@ RUN npm ci --ignore-scripts
 COPY frontend ./
 RUN npm run build
 
-FROM python:3.13.18-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+FROM python:3.13.18-alpine3.25@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e
 
-ARG GITFERRY_VERSION=0.5.0rc1
+ARG GITFERRY_VERSION=0.5.0rc2
 ARG GITFERRY_SOURCE_REVISION=unknown
 
 LABEL org.opencontainers.image.title="GitFerry" \
@@ -26,12 +26,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     GITFERRY_WORK_DIR=/var/lib/gitferry/work \
     GITFERRY_FRONTEND_DIR=/app/frontend-dist
 
-RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
-    && apt-get -o Acquire::Retries=0 update \
-    && apt-get -o Acquire::Retries=0 upgrade --yes \
-    && apt-get -o Acquire::Retries=0 install --yes --no-install-recommends ca-certificates git \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --uid 10001 gitferry \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates git \
+    && addgroup -g 10001 gitferry \
+    && adduser -D -u 10001 -G gitferry gitferry \
     && install -d -o gitferry -g gitferry -m 0700 \
         /var/lib/gitferry/state /var/lib/gitferry/packages /var/lib/gitferry/work
 
@@ -41,7 +39,10 @@ COPY backend ./backend
 COPY schemas ./schemas
 COPY --from=frontend-build /build/frontend/dist ./frontend-dist
 RUN python -m pip install --no-cache-dir --upgrade pip==26.3 setuptools==84.1.0 \
-    && python -m pip install --no-cache-dir .
+    && python -m pip install --no-cache-dir . \
+    && python -m pip check \
+    && python -m pip uninstall -y pip setuptools \
+    && rm -rf /usr/local/lib/python3.13/ensurepip/_bundled
 
 USER 10001:10001
 EXPOSE 8080

@@ -857,7 +857,7 @@ def prepare_joint_return() -> dict[str, Any]:
         username="ldap-writer",
         json={"body": created_comment["body"]},
     )
-    target_remote(
+    comment_asset = target_remote(
         "POST",
         f"/repos/{REPOSITORY}/issues/comments/{offline_child['id']}/assets",
         username="ldap-writer",
@@ -904,6 +904,7 @@ def prepare_joint_return() -> dict[str, Any]:
             "prerelease": False,
         },
     )
+    created_assets = {comment_asset["name"]: comment_asset}
     for endpoint, filename, data, media_type in (
         (f"issues/{issue_number}/assets", "offline-issue.png", ISSUE_ASSET, "image/png"),
         (
@@ -913,7 +914,7 @@ def prepare_joint_return() -> dict[str, Any]:
             "application/octet-stream",
         ),
     ):
-        target_remote(
+        created_assets[filename] = target_remote(
             "POST",
             f"/repos/{REPOSITORY}/{endpoint}",
             username="ldap-writer",
@@ -940,6 +941,7 @@ def prepare_joint_return() -> dict[str, Any]:
         "changed_comment_body": changed_comment_body,
         "new_comment_id": created_comment["id"],
         "new_comment_author": created_comment["user"]["login"],
+        "new_comment_origin_created_at": created_comment["created_at"],
         "new_issue_id": str(offline_issue["id"]),
         "new_issue_title": offline_issue["title"],
         "new_issue_body": offline_issue["body"],
@@ -949,6 +951,11 @@ def prepare_joint_return() -> dict[str, Any]:
         "branch_oid": after_refs["refs/heads/joint-metadata-return"],
         "new_label_id": str(new_label["id"]),
         "new_release_id": str(created_release["id"]),
+        "new_release_origin_created_at": created_release["created_at"],
+        "asset_origins": {
+            name: {"id": str(asset["id"]), "sender_native": asset.get("created_at")}
+            for name, asset in created_assets.items()
+        },
         "source_unreachable": _unreachable("source", 3000),
     }
 
@@ -1214,14 +1221,16 @@ def verify_joint_return() -> dict[str, Any]:
     releases_by_tag = {item["tag_name"]: item for item in returned_releases}
     updated_release = releases_by_tag["return-release"]
     new_release = releases_by_tag["return-release-b"]
-    new_release_origin = next(
-        item["origin"]
+    new_release_item = next(
+        item
         for item in artifact.document["return_releases"]
         if item["origin"]["instance_key"] == "target"
     )
+    new_release_origin = new_release_item["origin"]
     new_release_mapping = state.get_object_mapping(
         origin_id("target", REPOSITORY, "release", new_release_origin["global_id"]), "source"
     )
+    release_sender = state.get_object_mapping(new_release_mapping.origin_id, "target")
     created_issue_item = next(
         item
         for item in metadata["objects"]
@@ -1258,6 +1267,7 @@ def verify_joint_return() -> dict[str, Any]:
         "offline-release.bin": (f"releases/{new_release['id']}/assets", RELEASE_ASSET),
     }
     asset_checks = {}
+    asset_timestamps = {}
     for descriptor in artifact.document["return_assets"]:
         asset_name = descriptor["name"]
         asset_endpoint, expected_data = asset_expectations[asset_name]
@@ -1266,20 +1276,42 @@ def verify_joint_return() -> dict[str, Any]:
         )
         mapping = state.get_object_mapping(identifier, "source")
         native_assets = _remote(A_URL, "GET", f"/repos/{REPOSITORY}/{asset_endpoint}")
+        native_asset = next(
+            asset for asset in native_assets if str(asset["id"]) == mapping.target_global_id
+        )
+        sender = state.get_object_mapping(identifier, "target")
+        parent_origin = descriptor["parent_origin"]
+        parent_id = origin_id(
+            parent_origin["instance_key"],
+            parent_origin["repository"],
+            "comment"
+            if parent_origin["object_type"] == "issue_comment"
+            else parent_origin["object_type"],
+            parent_origin["global_id"],
+        )
         operation = next(step for step in applied["operations"] if step["origin_id"] == identifier)
         event = state.operation_evidence(operation["operation_id"])["events"][-1]
         asset_checks[asset_name] = (
-            mapping.target_global_id in {str(asset["id"]) for asset in native_assets}
+            state.get_origin(identifier).key.parent_origin_id == parent_id
             and event["evidence"]["observed_state"]["sha256"]
             == hashlib.sha256(expected_data).hexdigest()
+            and sender.target_native_created_at == descriptor["source_created_at"]
+            and mapping.target_native_created_at == native_asset.get("created_at")
         )
+        asset_timestamps[asset_name] = {
+            "origin_id": state.get_origin(identifier).key.origin_global_id,
+            "sender_native": sender.target_native_created_at,
+            "target_native": mapping.target_native_created_at,
+        }
     existing_issue_preserved = (
         str(issue["id"]) == str(before_issue["id"])
+        and issue["user"]["id"] == before_issue["user"]["id"]
         and issue["user"]["login"] == before_issue["user"]["login"]
         and issue["created_at"] == before_issue["created_at"]
     )
     existing_comment_preserved = (
         str(updated_comment["id"]) == str(before_comment["id"])
+        and updated_comment["user"]["id"] == before_comment["user"]["id"]
         and updated_comment["user"]["login"] == before_comment["user"]["login"]
         and updated_comment["created_at"] == before_comment["created_at"]
         and updated_comment.get("issue_url") == before_comment.get("issue_url")
@@ -1319,9 +1351,18 @@ def verify_joint_return() -> dict[str, Any]:
         "existing_comment_preserved": existing_comment_preserved,
         "new_comment_matches": len(matching),
         "new_comment_id_matches_mapping": (
-            len(matching) == 1 and str(matching[0]["id"]) == new_comment_mapping.target_global_id
+            len(matching) == 1
+            and str(matching[0]["id"]) == new_comment_mapping.target_global_id
+            and matching[0]["created_at"] == new_comment_mapping.target_native_created_at
         ),
+        "new_comment_origin_created_at": state.get_origin(
+            new_comment_mapping.origin_id
+        ).key.origin_created_at,
+        "new_comment_target_native_created_at": new_comment_mapping.target_native_created_at,
         "new_comment_origin_instance": new_comment_item["origin"]["instance_key"],
+        "new_comment_origin_id": state.get_origin(
+            new_comment_mapping.origin_id
+        ).key.origin_global_id,
         "new_comment_parent_origin_instance": new_comment_item["origin"]["parent_issue_origin"][
             "instance_key"
         ],
@@ -1338,6 +1379,9 @@ def verify_joint_return() -> dict[str, Any]:
         "new_label_mapped_verified": (
             new_label_mapping.target_global_id == str(label_map["return-label"]["id"])
             and label_map["return-label"]["description"] == "Created on B"
+            and state.get_origin(new_label_mapping.origin_id).key.origin_created_at is None
+            and new_label_mapping.target_native_created_at is None
+            and "created_at" not in label_map["return-label"]
         ),
         "label_count_increased_once": len(labels_after) == len(labels_before) + 1,
         "release_identity_and_content_verified": (
@@ -1346,12 +1390,19 @@ def verify_joint_return() -> dict[str, Any]:
             and updated_release["author"]["id"] == original_release["author"]["id"]
             and updated_release["body"] == "Updated on B • release"
             and new_release_mapping.target_global_id == str(new_release["id"])
+            and new_release_mapping.target_native_created_at == new_release["created_at"]
+            and release_sender.target_native_created_at == new_release_item["origin_created_at"]
             and new_release["body"] == "B-born release"
             and new_release["author"]["login"] == "comment-author"
             and len(returned_releases) == len(releases_before) + 1
         ),
         "release_b_origin": new_release_origin["global_id"],
+        "release_timestamps": {
+            "sender_native": release_sender.target_native_created_at,
+            "target_native": new_release_mapping.target_native_created_at,
+        },
         "asset_checks": asset_checks,
+        "asset_timestamps": asset_timestamps,
         "original_assignment_verified": [label["id"] for label in before_issue["labels"]]
         == [existing_label["id"]],
         "returned_assignment_verified": {str(label["id"]) for label in issue["labels"]}

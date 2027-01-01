@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
+from connection_profile_probe import certificate
 from gitea_compat import PRIMARY_GITEA_VERSION
 from support import WORK, ProbeFailure, docker_copy, docker_service_exec
 
@@ -69,6 +71,16 @@ def run_native_payload_probe() -> dict[str, Any]:
         )
         for name in names:
             docker_copy(Path(__file__).with_name(name), f"{side}:/probe/{name}")
+    # Generate synthetic TLS material on the harness, as in the other probes.
+    # Only each side's own certificate and key enter that side's state volume.
+    with tempfile.TemporaryDirectory(prefix="gitferry-native-tls-") as temporary:
+        for case in ("normal", "crash", "lost"):
+            for side, service in (("source", "gitferry-a"), ("target", "gitferry-b")):
+                cert, key = certificate(Path(temporary), f"{side}-{case}")
+                location = f"/state/native-payload-{side}-{case}"
+                docker_service_exec(service, ["mkdir", "-p", "-m", "0700", location])
+                docker_copy(cert, f"{service}:{location}/trusted.pem")
+                docker_copy(key, f"{service}:{location}/trusted.key")
     cases: dict[str, Any] = {}
     for case in ("normal", "crash", "lost"):
         source = _worker("source", "source", case)

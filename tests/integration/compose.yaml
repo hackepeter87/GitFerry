@@ -105,12 +105,14 @@ services:
       context: ../..
       dockerfile: containers/gitferry.Dockerfile
       args:
-        GITFERRY_VERSION: ${GITFERRY_VERSION:-0.5.0rc1}
+        GITFERRY_VERSION: ${GITFERRY_VERSION:-0.5.0rc2}
         GITFERRY_SOURCE_REVISION: ${GITFERRY_SOURCE_REVISION:-unknown}
     image: ${GITFERRY_IT_RUNTIME_IMAGE:-gitferry-it-runtime:dev}
     user: "0:0"
     entrypoint: ["/bin/sh", "-c"]
     command: ["sleep infinity"]
+    # Keep expected misses for the isolated peer bounded under musl's resolver.
+    dns_opt: ["timeout:1", "attempts:1"]
     healthcheck:
       disable: true
     environment:
@@ -170,12 +172,13 @@ services:
       context: ../..
       dockerfile: containers/gitferry.Dockerfile
       args:
-        GITFERRY_VERSION: ${GITFERRY_VERSION:-0.5.0rc1}
+        GITFERRY_VERSION: ${GITFERRY_VERSION:-0.5.0rc2}
         GITFERRY_SOURCE_REVISION: ${GITFERRY_SOURCE_REVISION:-unknown}
     image: ${GITFERRY_IT_RUNTIME_IMAGE:-gitferry-it-runtime:dev}
     user: "0:0"
     entrypoint: ["/bin/sh", "-c"]
     command: ["sleep infinity"]
+    dns_opt: ["timeout:1", "attempts:1"]
     healthcheck:
       disable: true
     environment:
