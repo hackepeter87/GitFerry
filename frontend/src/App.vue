@@ -10,6 +10,7 @@ import PackageUploadsPanel from "./PackageUploadsPanel.vue";
 import SourceSelectionPanel from "./SourceSelectionPanel.vue";
 import PackageAdmissionPanel from "./PackageAdmissionPanel.vue";
 import TransportTrustPanel from "./TransportTrustPanel.vue";
+import StorageRetentionPanel from "./StorageRetentionPanel.vue";
 import type { PackageUpload, TransferPlan } from "./api";
 
 type View = "loading" | "bootstrap" | "login" | "admin" | "unavailable";
@@ -25,6 +26,7 @@ const passwordInput = ref<HTMLInputElement>();
 const selectedPackage = ref<PackageUpload>();
 const preparedPlan = ref<TransferPlan>();
 const transportTrustOpen = ref(false);
+const retentionOpen = ref(false);
 
 onMounted(initialize);
 
@@ -205,6 +207,8 @@ function handlePreparedPlan(plan: TransferPlan): void { preparedPlan.value = pla
       <DirectoryPanel @session-expired="handlePanelSessionExpired" />
       <SourceSelectionPanel @session-expired="handlePanelSessionExpired" />
       <PackageUploadsPanel @session-expired="handlePanelSessionExpired" @selected-package="handleSelectedPackage" />
+      <button type="button" :aria-expanded="retentionOpen" aria-controls="storage-retention-panel" @click="retentionOpen = !retentionOpen">{{ retentionOpen ? "Close expired upload cleanup" : "Manage expired upload cleanup" }}</button>
+      <StorageRetentionPanel v-if="retentionOpen" id="storage-retention-panel" @session-expired="handlePanelSessionExpired" />
       <section class="transport-trust-entry" aria-label="Transport trust settings">
         <button type="button" :aria-expanded="transportTrustOpen" aria-controls="transport-trust-panel" @click="transportTrustOpen = !transportTrustOpen">{{ transportTrustOpen ? "Close transport trust settings" : "Manage transport trust" }}</button>
         <TransportTrustPanel v-if="transportTrustOpen" id="transport-trust-panel" @session-expired="handlePanelSessionExpired" />

@@ -219,3 +219,26 @@ def test_exports_run_sanitizes_capture_failures(
     output = capsys.readouterr().out
     assert json.loads(output) == {"status": "failed", "error": "Source export execution failed"}
     assert "secret-capture-detail" not in output
+
+
+def test_exports_cli_enforces_quota_without_separate_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    database = tmp_path / "state.sqlite3"
+    packages, work = tmp_path / "packages", tmp_path / "work"
+    packages.mkdir(mode=0o700)
+    work.mkdir(mode=0o700)
+    monkeypatch.setenv("GITFERRY_PACKAGE_DIR", str(packages))
+    monkeypatch.setenv("GITFERRY_WORK_DIR", str(work))
+    monkeypatch.delenv("GITFERRY_DATA_MOUNT", raising=False)
+    monkeypatch.setenv("GITFERRY_TRANSFER_STORAGE_MAX_BYTES", "0")
+
+    def run(service, _export_id):
+        service._check_capture_capacity(work, None)
+        pytest.fail("the source capture must be refused before invoking Git")
+
+    monkeypatch.setattr(source_export_cli.SourceExports, "run", run)
+    assert main(["exports", "run", "--database", str(database), "--export-id", "export-1"]) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "failed"
+    assert "transfer storage budget 0 bytes" in result["error"]

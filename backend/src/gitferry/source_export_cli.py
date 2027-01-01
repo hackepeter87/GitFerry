@@ -11,7 +11,7 @@ from typing import Any
 from gitferry.connection_probe import ConnectionUnavailable
 from gitferry.connection_profiles import ProfileConflict
 from gitferry.gitea_provisioning import ProvisioningTargetConflict
-from gitferry.runtime import RuntimePaths
+from gitferry.runtime import RuntimePaths, RuntimeStorageError, validate_data_mount
 from gitferry.source_exports import (
     GiteaBundleError,
     SourceExportConflict,
@@ -19,6 +19,12 @@ from gitferry.source_exports import (
     SourceSnapshotError,
 )
 from gitferry.state_store import StateStore, StateStoreError
+from gitferry.storage_capacity import (
+    CapacityPreflightError,
+    CapacityShortfallError,
+    get_transfer_storage_limit,
+    preflight_capacity,
+)
 
 
 def configure(parser: argparse.ArgumentParser, database_default: str | None) -> None:
@@ -77,6 +83,7 @@ def configure(parser: argparse.ArgumentParser, database_default: str | None) -> 
 
 def _paths(database: Path) -> RuntimePaths:
     paths = replace(RuntimePaths.from_environment(), state_database=database)
+    validate_data_mount(paths)
     if not paths.package_directory.is_dir() or not paths.work_directory.is_dir():
         raise ValueError("local package and work directories must already exist")
     return paths
@@ -93,7 +100,13 @@ def _selection(value: str) -> dict[str, str]:
 def execute(args: argparse.Namespace) -> int:
     try:
         paths = _paths(args.database)
-        service = SourceExports(StateStore(args.database), paths, require_transport_trust=True)
+        enforce_capacity = paths.data_mount is not None or get_transfer_storage_limit() is not None
+        service = SourceExports(
+            StateStore(args.database),
+            paths,
+            require_transport_trust=True,
+            capacity_check=preflight_capacity if enforce_capacity else None,
+        )
         action = args.export_action
         result: dict[str, Any] | list[dict[str, Any]]
         if action == "prepare":
@@ -162,7 +175,16 @@ def execute(args: argparse.Namespace) -> int:
             )
         )
         return 2
-    except (OSError, StateStoreError, ConnectionUnavailable):
+    except CapacityShortfallError as error:
+        print(json.dumps({"status": "failed", "error": str(error)}, sort_keys=True))
+        return 2
+    except (
+        OSError,
+        StateStoreError,
+        ConnectionUnavailable,
+        RuntimeStorageError,
+        CapacityPreflightError,
+    ):
         print(
             json.dumps(
                 {"status": "failed", "error": "Local source export state unavailable"},

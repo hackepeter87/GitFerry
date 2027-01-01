@@ -174,8 +174,10 @@ def _api_login(client: TestClient) -> dict[str, str]:
     }
 
 
-def _managed_upload(state: StateStore, paths: RuntimePaths) -> dict[str, Any]:
-    archive = Path("/package/source-export-real.zip")
+def _managed_upload(
+    state: StateStore, paths: RuntimePaths, archive: Path | None = None
+) -> dict[str, Any]:
+    archive = archive if archive is not None else Path("/package/source-export-real.zip")
     archive_size = archive.stat().st_size
     archive_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     auth = AuthService(state)
@@ -1139,6 +1141,25 @@ def browser_result() -> dict[str, Any]:
 
 
 def replay() -> dict[str, Any]:
+    if not (ROOT / "browser-upload.json").exists():
+        return _replay()
+    # Replay within the same service identity that created the managed receipt.
+    # The fixture driver's Docker exec runs as root for setup, not for app I/O.
+    with tempfile.TemporaryDirectory(prefix="replay-upload-", dir=ROOT) as temporary:
+        directory = Path(temporary)
+        archive = directory / "source-export.zip"
+        shutil.copyfile("/package/source-export-real.zip", archive)
+        archive.chmod(0o600)
+        os.chown(archive, 10001, 10001)
+        os.chown(directory, 10001, 10001)
+        os.setgroups([])
+        os.setgid(10001)
+        os.setuid(10001)
+        os.environ["HOME"] = str(ROOT)
+        return _replay(archive)
+
+
+def _replay(archive: Path | None = None) -> dict[str, Any]:
     global PACKAGE_REF
     state = StateStore(DATABASE)
     browser_upload = ROOT / "browser-upload.json"
@@ -1149,7 +1170,7 @@ def replay() -> dict[str, Any]:
     before_events = (ROOT / "remote-events.jsonl").read_text(encoding="utf-8").splitlines()
     before_objects = _counts(service)
     before_upload = _counts(service)
-    upload = _managed_upload(state, paths)
+    upload = _managed_upload(state, paths, archive)
     after_upload = _counts(service)
     receipt = service.admit(
         PACKAGE_REF,
@@ -1216,6 +1237,7 @@ def replay() -> dict[str, Any]:
     authority_snapshot = _directory_authority_snapshot()
     return {
         "replay": receipt["replay"] and result["status"] == "confirmed",
+        "runtime_uid": os.geteuid(),
         "plan_id": plan["plan_id"],
         "plan_reviewed": bool(review["selection"]),
         "plan_prepared": bool(plan["plan_id"]),
@@ -1366,6 +1388,8 @@ def main() -> None:
                 for frame in traceback.extract_tb(error.__traceback__)
             ],
         }
+        if isinstance(error, httpx.HTTPStatusError):
+            evidence["http_status"] = error.response.status_code
         print("GITFERRY_PROBE_ERROR " + json.dumps(evidence), file=sys.stderr)
         raise SystemExit(1) from None
 

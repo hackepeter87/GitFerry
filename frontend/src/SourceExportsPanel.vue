@@ -267,6 +267,14 @@ function formatSize(size: number | null): string {
           <div><strong>{{ job.export_id }}</strong><span class="export-status" :data-status="job.status">{{ job.status === "prepared" ? "prepared, not queued" : job.status }}</span></div>
           <p class="supporting">{{ job.request.repositories.length }} repositories · {{ job.request.source_instance_key }} → {{ job.request.recipient_instance_key }}</p>
           <p v-if="job.error_code === 'export-signing-unavailable'" class="alert">Signing is unavailable. Configure the local signing key or create a new export to replace a legacy download.</p>
+          <p v-else-if="job.error_code === 'export-storage-insufficient'" class="alert" role="alert">
+            {{ job.capture_status === "captured"
+              ? "The export archive needs more space. The captured files are saved."
+              : "The source capture needs more space." }}
+            Free space in the work storage, then retry this export.
+          </p>
+          <p v-else-if="job.error_code === 'export-storage-unavailable'" class="alert" role="alert">GitFerry could not check the export storage. Check that the work storage is mounted and writable, then retry this export.</p>
+          <p v-else-if="job.error_code === 'export-git-storage-failed'" class="alert" role="alert">Git reported a storage capacity failure. Check the work storage and source Gitea before retrying.</p>
           <p v-else-if="job.error_code" class="alert">Export failed: {{ job.error_code }}</p>
           <button v-if="job.status === 'prepared' || job.status === 'failed'" type="button" :disabled="saving" @click="start(job)">{{ job.status === "failed" ? "Retry this export" : "Start export" }}</button>
           <template v-if="job.status === 'ready'">

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
+import sys
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -29,16 +31,19 @@ class RuntimePaths:
     state_database: Path
     package_directory: Path
     work_directory: Path
+    data_mount: Path | None = None
 
     @classmethod
     def from_environment(cls, environment: Mapping[str, str] | None = None) -> RuntimePaths:
         values = os.environ if environment is None else environment
+        data_mount = values.get("GITFERRY_DATA_MOUNT")
         return cls(
             state_database=Path(values.get("GITFERRY_STATE_DB", str(DEFAULT_STATE_DATABASE))),
             package_directory=Path(
                 values.get("GITFERRY_PACKAGE_DIR", str(DEFAULT_PACKAGE_DIRECTORY))
             ),
             work_directory=Path(values.get("GITFERRY_WORK_DIR", str(DEFAULT_WORK_DIRECTORY))),
+            data_mount=Path(data_mount) if data_mount else None,
         )
 
 
@@ -105,6 +110,7 @@ def initialize_runtime(paths: RuntimePaths | None = None) -> RuntimeContext:
 
     selected = paths or RuntimePaths.from_environment()
     _validate_path_contract(selected)
+    validate_data_mount(selected)
     for directory in (
         selected.state_database.parent,
         selected.package_directory,
@@ -118,6 +124,72 @@ def initialize_runtime(paths: RuntimePaths | None = None) -> RuntimeContext:
     store = StateStore(selected.state_database)
     store.validate_integrity()
     return RuntimeContext(paths=selected, store=store)
+
+
+def validate_data_mount(paths: RuntimePaths, *locations: Path) -> None:
+    """Verify opt-in isolation from state before creating or reopening transfer files."""
+    data = paths.data_mount
+    if data is None:
+        return
+    state = paths.state_database.parent
+    if not data.is_absolute() or ".." in data.parts or data in (Path(data.anchor), state):
+        raise RuntimeStorageError("data mount must be an explicit absolute mount path")
+    if data in state.parents or state in data.parents:
+        raise RuntimeStorageError("state and transfer mount paths must not overlap")
+    try:
+        _reject_symlink_components(data)
+        _reject_symlink_components(state)
+        if not data.is_mount() or not state.is_mount():
+            raise RuntimeStorageError("required state and transfer mounts are unavailable")
+        data_device = data.stat().st_dev
+        state_device = state.stat().st_dev
+        if state_device == data_device:
+            raise RuntimeStorageError("state and transfer mounts must use different filesystems")
+        for suffix in ("", "-wal", "-shm"):
+            state_file = paths.state_database.with_name(paths.state_database.name + suffix)
+            if state_file.is_symlink() or (
+                state_file.exists() and state_file.stat().st_dev != state_device
+            ):
+                raise RuntimeStorageError("database files must stay on the state mount")
+        for directory in (paths.package_directory, paths.work_directory, *locations):
+            if (
+                not directory.is_absolute()
+                or ".." in directory.parts
+                or data not in directory.parents
+            ):
+                raise RuntimeStorageError("transfer storage must be under the data mount")
+            _reject_symlink_components(directory)
+            if not directory.is_dir() or directory.stat().st_dev != data_device:
+                raise RuntimeStorageError("transfer storage is missing or on another filesystem")
+    except OSError as exc:
+        raise RuntimeStorageError("required storage mount cannot be inspected") from exc
+
+
+_MOUNT_ESCAPE = re.compile(rb"\\(040|011|012|134)")
+
+
+def refuse_mounted_subtree(directory: Path) -> None:
+    """Keep recursive cleanup on the owned filesystem, including Linux bind mounts."""
+    try:
+        directory = directory.resolve(strict=True)
+        if sys.platform == "linux":
+            with Path("/proc/self/mountinfo").open("rb") as mounts:
+                for entry in mounts:
+                    name = entry.split(b" ", 5)[4]
+                    name = _MOUNT_ESCAPE.sub(lambda match: bytes((int(match[1], 8),)), name)
+                    point = Path(os.fsdecode(name))
+                    if point == directory or directory in point.parents:
+                        raise RuntimeStorageError("refusing to clean transfer work with a mount")
+        else:
+
+            def inaccessible(error: OSError) -> None:
+                raise error
+
+            for path, _folders, _files in os.walk(directory, onerror=inaccessible):
+                if Path(path).is_mount():
+                    raise RuntimeStorageError("refusing to clean transfer work with a mount")
+    except (OSError, IndexError) as exc:
+        raise RuntimeStorageError("transfer work mount boundary cannot be inspected") from exc
 
 
 def _validate_path_contract(paths: RuntimePaths) -> None:

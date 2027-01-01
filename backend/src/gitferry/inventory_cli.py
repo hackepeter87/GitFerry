@@ -5,13 +5,16 @@ from __future__ import annotations
 import argparse
 import json
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from gitferry.content_inventory import CONTENT_CLASSES
 from gitferry.inventory_jobs import InventoryJobs
+from gitferry.runtime import RuntimePaths, validate_data_mount
 from gitferry.source_export_cli import _selection
 from gitferry.state_store import StateStore
+from gitferry.storage_capacity import get_transfer_storage_limit
 
 
 def configure(parser: argparse.ArgumentParser, database_default: str | None) -> None:
@@ -41,7 +44,10 @@ def configure(parser: argparse.ArgumentParser, database_default: str | None) -> 
 
 def execute(args: argparse.Namespace) -> int:
     try:
-        jobs = InventoryJobs(StateStore(args.database))
+        paths = replace(RuntimePaths.from_environment(), state_database=args.database)
+        validate_data_mount(paths)
+        enforce_capacity = paths.data_mount is not None or get_transfer_storage_limit() is not None
+        jobs = InventoryJobs(StateStore(args.database), paths=paths if enforce_capacity else None)
         result: Any
         if args.inventory_action == "create":
             result = jobs.create(

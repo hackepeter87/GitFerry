@@ -1137,3 +1137,24 @@ approximately 74 MiB and 76 MiB, respectively, including the Python process and
 software dependencies. This measures bounded streaming for these fixtures.
 The 30 GB capacity acceptance has its own gate. See the [package admission guide](package-admission.md)
 and [ADR 0031](decisions/0031-signed-transport-envelope.md).
+
+## Bounded transfer mounts and upload staging recovery
+
+A network-isolated, non-root Linux/arm64 container runs the GitFerry Git adapter
+against a 16 MiB transfer filesystem. A real Git mirror fails on capacity. At
+zero available transfer blocks, GitFerry writes and validates SQLite on the
+separate state mount. Releasing the fixture allocation allows a retry with
+the same Git refs. A missing required mount is refused before replacing
+runtime directories. The small filesystem deliberately exercises the kernel
+failure boundary. See [the operating profile and probe](storage.md).
+
+Local storage tests cover expired receiving receipts, durable restart,
+marker publication interruption, handle-relative cleanup, and a copied database
+or substituted directory attempting to use another receipt's staging. A
+schema-22 incomplete upload can retry using an independently owned candidate.
+A legacy part needs the previously saved hash before resume can use it.
+
+The complete file-transfer regression ran against two isolated Gitea 28.4.0
+containers. Replay runs under the same application UID as the desktop upload.
+The restored package reference and bytes stay the same, and the target records
+no additional replay writes.

@@ -9,13 +9,15 @@ import threading
 from pathlib import Path
 
 import pytest
+from gitferry.application_package import inspect_package
 from gitferry.operations import ExecutorBusy, OperationExecutor
-from gitferry.package_archive import receive_package_archive
+from gitferry.package_archive import estimate_package_archive_bytes, receive_package_archive
 from gitferry.plan_runner import BackgroundPlanWorker, PlanRunner
 from gitferry.source_export_jobs import SourceExportJobs
 from gitferry.source_exports import SourceExportConflict
 from gitferry.state_migrations import MIGRATIONS, SCHEMA_VERSION
 from gitferry.state_store import StateStore
+from gitferry.storage_capacity import CapacityReport, CapacityShortfall
 from gitferry.transfer_plans import PlanService
 from test_source_exports import configure, mock_reads, requested
 
@@ -129,6 +131,92 @@ def test_failure_is_visible_and_needs_explicit_retry(tmp_path, monkeypatch) -> N
     assert service.run_next() is None
     assert service.queue("failure")["status"] == "queued"
     assert service.run_next()["status"] == "ready"
+
+
+def test_outbound_archive_shortfall_retries_confirmed_capture_without_source_access(
+    tmp_path, monkeypatch
+) -> None:
+    service = jobs(tmp_path, monkeypatch)
+    service.create("capacity", requested())
+    capture_calls = 0
+    original_capture = service.exports._capture
+
+    def capture(*args, **kwargs):
+        nonlocal capture_calls
+        capture_calls += 1
+        return original_capture(*args, **kwargs)
+
+    monkeypatch.setattr(service.exports, "_capture", capture)
+    demands = []
+
+    def reject(items, _roots):
+        demands.extend(items)
+        item = items[0]
+        requested_bytes = item.bytes
+        return CapacityReport(
+            (),
+            (
+                CapacityShortfall(
+                    "volume-1",
+                    (f"{item.stage}:{item.label}",),
+                    requested_bytes,
+                    0,
+                    requested_bytes,
+                ),
+            ),
+        )
+
+    service.capacity_check = reject
+    failed = service.run_next()
+    assert failed is not None
+    assert failed["status"] == "failed"
+    assert failed["capture_status"] == "captured"
+    assert failed["error_code"] == "export-storage-insufficient"
+    assert str(tmp_path) not in json.dumps(failed)
+    delivery = service.paths.work_directory / ".downloads/capacity"
+    assert not (delivery / "candidate.zip").exists()
+    assert not (delivery / "package.zip").exists()
+    assert not list(delivery.glob(".candidate.zip.*.part"))
+    assert capture_calls == 1
+    artifact = inspect_package(service.paths.package_directory / "capacity")
+    assert len(demands) == 1
+    assert demands[0].label == "outbound-package-archive"
+    assert demands[0].bytes == estimate_package_archive_bytes(artifact)
+
+    service.capacity_check = lambda _items, _roots: CapacityReport((), ())
+    assert service.queue("capacity")["status"] == "queued"
+    retried = service.run_next()
+    assert retried is not None and retried["status"] == "ready"
+    assert retried["capture_status"] == "captured"
+    assert capture_calls == 1
+
+
+def test_archive_estimate_covers_signed_and_unsigned_stored_zip(tmp_path, monkeypatch) -> None:
+    import gitferry.package_archive as archive_module
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    service = jobs(tmp_path, monkeypatch)
+    service.create("estimate", requested())
+    service.exports.run("estimate")
+    artifact = inspect_package(service.paths.package_directory / "estimate")
+    expected_unsigned = estimate_package_archive_bytes(artifact)
+    expected_signed = estimate_package_archive_bytes(artifact, signing=True)
+
+    def unexpected_inspection(_directory):
+        raise AssertionError("writer should reuse the supplied inspected inventory")
+
+    monkeypatch.setattr(archive_module, "inspect_package", unexpected_inspection)
+    unsigned = tmp_path / "unsigned.zip"
+    archive_module.write_package_archive(artifact.directory, unsigned, artifact=artifact)
+    key = Ed25519PrivateKey.generate()
+    signed = tmp_path / "signed.zip"
+    archive_module.write_package_archive(
+        artifact.directory, signed, signing_key=key, artifact=artifact
+    )
+
+    assert unsigned.stat().st_size <= expected_unsigned
+    assert signed.stat().st_size <= expected_signed
+    assert expected_signed > expected_unsigned
 
 
 def test_changed_archive_cannot_be_downloaded(tmp_path, monkeypatch) -> None:

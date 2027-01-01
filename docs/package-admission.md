@@ -177,3 +177,6 @@ manifest files unchanged. Standalone legacy admission requires an explicit
 `approve-legacy` entry for the exact manifest byte digest and purpose. Signed
 application packages use `gitferry packages receive` or the desktop upload.
 See [ADR 0031](decisions/0031-signed-transport-envelope.md).
+
+See [package storage and capacity checks](storage.md) for sizing and retry after
+a local capacity shortfall.

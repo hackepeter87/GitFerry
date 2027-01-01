@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 24
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -872,6 +872,22 @@ CREATE TABLE transport_archive_evidence (
     signature BLOB,
     CHECK ((envelope IS NULL AND signature IS NULL)
         OR (envelope IS NOT NULL AND signature IS NOT NULL))
+);
+""",
+    23: """
+ALTER TABLE package_uploads ADD COLUMN staging_token TEXT
+    CHECK (staging_token IS NULL OR length(staging_token) = 64);
+ALTER TABLE package_uploads ADD COLUMN staging_db_device INTEGER
+    CHECK (staging_db_device IS NULL OR staging_db_device >= 0);
+ALTER TABLE package_uploads ADD COLUMN staging_db_inode INTEGER
+    CHECK (staging_db_inode IS NULL OR staging_db_inode >= 0);
+""",
+    24: """
+CREATE TABLE upload_archive_releases (
+    upload_id TEXT PRIMARY KEY REFERENCES package_uploads(upload_id) ON DELETE RESTRICT,
+    archive_sha256 TEXT NOT NULL CHECK (length(archive_sha256) = 64),
+    requested_at TEXT NOT NULL,
+    released_at TEXT
 );
 """,
 }

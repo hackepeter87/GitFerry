@@ -187,6 +187,10 @@ else: print(json.dumps(PlanRunner(s, lambda _: nullcontext(Adapter())).preview_n
 def test_schema_11_upgrade_preserves_existing_plan_and_operation(tmp_path):
     store, service, plan, _ = setup(tmp_path)
     with store.transaction() as c:
+        c.execute("DROP TABLE upload_archive_releases")
+        c.execute("ALTER TABLE package_uploads DROP COLUMN staging_db_inode")
+        c.execute("ALTER TABLE package_uploads DROP COLUMN staging_db_device")
+        c.execute("ALTER TABLE package_uploads DROP COLUMN staging_token")
         c.execute("ALTER TABLE source_export_deliveries DROP COLUMN signer_key_id")
         c.execute("DROP TABLE transport_archive_evidence")
         c.execute("DROP TABLE transport_legacy_events")

@@ -105,6 +105,24 @@ def _export_pusher(tmp_path: Path) -> GiteaBundlePusher:
     )
 
 
+def test_credential_helper_uses_environment_without_writing_an_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pusher = _export_pusher(tmp_path)
+    original = subprocess.run
+
+    def run(command, **kwargs):
+        assert all(pusher.token not in value for value in command)
+        assert kwargs["env"]["GITFERRY_GIT_TOKEN"] == pusher.token
+        return original(command, input="protocol=https\nhost=target.invalid\n\n", **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    credential = pusher._run_git(["credential", "fill"], cwd=None)
+    assert f"username={pusher.username}" in credential.stdout.splitlines()
+    assert f"password={pusher.token}" in credential.stdout.splitlines()
+    assert list(pusher.work_root.iterdir()) == []
+
+
 def test_preflight_imports_once_and_preserves_refs(tmp_path: Path) -> None:
     _, intent = _source(tmp_path)
     pusher = GiteaBundlePusher(

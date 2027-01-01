@@ -64,10 +64,11 @@ def test_signed_receive_preserves_exact_manifest_bytes_and_current_trust(tmp_pat
     trust = TransportTrust(service.state)
     with pytest.raises(ArchiveTrustError):
         _upload(service, archive)
-    assert not (service.paths.package_directory / "received").exists()
+    assert list(service.paths.package_directory.iterdir()) == []
     trust.trust_signer(key.public_key(), "return")
     with pytest.raises(ArchiveTrustError):
         service.resume("received")
+    assert list(service.paths.package_directory.iterdir()) == []
     trust.trust_signer(key.public_key(), "provision")
     job = service.resume("received")
     assert job["summary"]["transport_trust"]["key_id"] == key_id(key.public_key())
@@ -111,7 +112,7 @@ def test_failed_signature_never_falls_back_to_legacy(tmp_path, change):
     trust.approve_legacy(hashlib.file_digest(changed.open("rb"), "sha256").hexdigest(), "provision")
     with pytest.raises(ArchiveTrustError):
         _upload(service, changed)
-    assert not (service.paths.package_directory / "received").exists()
+    assert list(service.paths.package_directory.iterdir()) == []
     with service.state.read_connection() as connection:
         for table in (
             "transport_archive_evidence",
