@@ -18,7 +18,7 @@ from gitferry.package_inventory import inventory_report
 from gitferry.runtime import RuntimePaths
 from gitferry.state_codec import canonical_json, now
 from gitferry.state_store import StateStore
-from gitferry.transfer_plans import PlanService
+from gitferry.transfer_plans import PlanConflict, PlanService
 from gitferry.transport import TransportArtifact
 from gitferry.transport_state import (
     _check_endpoint,
@@ -32,6 +32,10 @@ from gitferry.transport_state import (
 
 class PackageAdmissionConflict(PackageError):
     """Received facts disagree with immutable bytes or local authority."""
+
+
+class PackagePlanReviewStale(PackageAdmissionConflict):
+    """The package plan review no longer matches the current local selection."""
 
 
 class ReturnBaselineMismatch(PackageAdmissionConflict):
@@ -119,7 +123,12 @@ def _authority(connection: sqlite3.Connection, target: str, revision: int) -> st
     if row is None or not row[0]:
         raise PackageAdmissionConflict("target connection needs local approval")
     digest = hashlib.sha256(row[0].encode()).hexdigest()
-    PlanService._profile(connection, target, revision, digest)
+    try:
+        PlanService._profile(connection, target, revision, digest)
+    except PlanConflict as exc:
+        raise PackagePlanReviewStale(
+            "target authority changed; refresh the package review"
+        ) from exc
     return digest
 
 
@@ -673,7 +682,7 @@ class PackageAdmissions:
             author_credential_refs=author_credential_refs,
         )
         if review["review_digest"] != expected_review_digest:
-            raise PackageAdmissionConflict("local package selection changed; review it again")
+            raise PackagePlanReviewStale("local package selection changed; review it again")
         selection = review["selection"]
         artifact = self.artifact(package_ref)
         if artifact.document["schema_version"] == 6 and selection.get("no_changes"):

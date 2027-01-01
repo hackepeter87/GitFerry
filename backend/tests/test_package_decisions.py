@@ -84,6 +84,8 @@ def test_prerequisites_are_read_only_and_names_do_not_bind(tmp_path, monkeypatch
     assert again == initial
     assert all(item["binding"] is None for item in initial["identities"])
     assert initial["sender"]["registered"]
+    assert initial["recipient"]["instance_key"] == "b"
+    assert initial["forward_reference"] is None
     assert not initial["realms"][0]["registered"]
     assert counts(service.admissions) == before
 

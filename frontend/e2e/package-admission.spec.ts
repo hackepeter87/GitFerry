@@ -45,6 +45,53 @@ test("admits a ready package and prepares a draft through plan review", async ({
   expect(planReviewCalls).toBe(1);
 });
 
+test("shows return provenance and requires fresh review after a stale draft", async ({ page }) => {
+  const forward = { package_id: "original-forward-package", digest_sha256: "f".repeat(64) };
+  await page.route("**/api/v1/packages/pkg.synthetic/prerequisites", (route) => route.fulfill({ json: {
+    ...prerequisites, recipient: ready.summary.recipient, forward_reference: forward,
+  } }));
+  await page.route("**/api/v1/packages/pkg.synthetic/review", (route) => route.fulfill({ json: {} }));
+  await page.route("**/api/v1/packages/pkg.synthetic/admit", (route) => route.fulfill({ json: {} }));
+  let reviews = 0;
+  let prepareCalls = 0;
+  await page.route("**/api/v1/packages/pkg.synthetic/plan-review", (route) => route.fulfill({ json: {
+    review_digest: `review-${++reviews}`,
+    selection: {
+      request: { repositories: [{ repository: "synthetic-org/repo" }] },
+      missing_bindings: [], missing_credentials: [], waiting_parents: [], blocked_operations: [],
+    },
+  } }));
+  await page.route("**/api/v1/packages/pkg.synthetic/prepare-plan", (route) => {
+    prepareCalls++;
+    expect(route.request().postDataJSON().expected_review_digest).toBe("review-1");
+    return route.fulfill({ status: 409, json: { error: {
+      code: "package_plan_review_stale",
+      message: "The package selection changed. Review the package again before preparing a plan.",
+    } } });
+  });
+  await open(page);
+  await page.getByLabel("Locally approved target").selectOption("target.synthetic");
+  await page.getByRole("button", { name: "Load prerequisites" }).press("Enter");
+  const evidence = page.locator(".admission-box").filter({ has: page.getByRole("heading", { name: "Package evidence" }) });
+  await expect(evidence.getByText(forward.package_id, { exact: true })).toBeVisible();
+  await expect(evidence.getByText(forward.digest_sha256, { exact: true })).toBeVisible();
+  await expect(evidence.getByText("target.synthetic · install-target", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Admit package locally" }).press("Enter");
+  const review = page.getByRole("button", { name: "Review plan selection" });
+  await expect(review).toBeEnabled();
+  await review.press("Enter");
+  const prepare = page.getByRole("button", { name: "Prepare draft for Transfer plans" });
+  await expect(prepare).toBeEnabled();
+  await prepare.press("Enter");
+  await expect(page.getByRole("alert")).toContainText("Review the package again");
+  await expect(prepare).toHaveCount(0);
+  await expect(review).toBeFocused();
+  expect(prepareCalls).toBe(1);
+  await review.press("Enter");
+  await expect(page.getByText("Review digest: review-2")).toBeVisible();
+  await expect(prepare).toBeEnabled();
+});
+
 test("shows return baseline conflicts and blocks draft preparation", async ({ page }) => {
   await page.route("**/api/v1/packages/pkg.synthetic/prerequisites", (route) => route.fulfill({ json: prerequisites }));
   await page.route("**/api/v1/packages/pkg.synthetic/review", (route) => route.fulfill({ json: { digest_sha256: prerequisites.digest_sha256 } }));

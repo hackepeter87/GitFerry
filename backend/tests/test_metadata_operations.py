@@ -523,6 +523,10 @@ def test_label_update_reuses_mapping_and_stale_baseline_blocks_patch(tmp_path: P
         baseline_id="label-base",
         values={"name": "priority", "color": "112233", "description": "Changed"},
     )
+    app.preflight(update.operation_id)
+    observation = state.operation_evidence(update.operation_id)["events"][-1]
+    assert observation["evidence"]["observed_state"] == baseline_values
+    assert client.labels[0]["description"] == "Synthetic"
     with OperationExecutor(state, "update") as executor:
         result = app.apply(update.operation_id, executor)
     assert result.status == "confirmed"

@@ -138,6 +138,11 @@ A confirmed plan is a no-op on replay. A new plan ID cannot bypass unknown or co
 journal work for the same origin and target. If Gitea may have accepted a write before local
 confirmation, recovery leaves it `outcome_unknown`; it does not repeat the POST. A dependent
 comment that was never sent remains `blocked_parent`. These statuses are not successful imports.
+The local prerequisites display the recipient and referenced forward package and digest.
+The read-only Git preview records the observed target object for comparison before starting the plan.
+If the selection changes before draft preparation, review the package again. The selected plan
+announces status changes throughout execution.
+
 After explicit reconciliation, the operation comparison shows the recorded confirmation time
 from the local audit event. It remains visible after a reload or process restart.
 

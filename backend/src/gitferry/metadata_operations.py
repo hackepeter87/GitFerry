@@ -648,6 +648,10 @@ class MetadataApplication:
                         key: matches[0].get(key) for key in ("name", "color", "description")
                     },
                 ) from exc
+            self.state.record_operation_observation(
+                operation.operation_id,
+                {key: matches[0].get(key) for key in ("name", "color", "description")},
+            )
             return
         if operation.operation_type in ("create_release", "update_release"):
             binding = self.state.get_identity_binding(operation.intent["author_binding_id"])
@@ -705,7 +709,7 @@ class MetadataApplication:
                     raise MetadataTargetConflict(
                         "live release ID differs from the expected replica"
                     )
-                verify_release_target(
+                live_tag = verify_release_target(
                     self.client,
                     operation.target_repository_scope,
                     expected,
@@ -720,6 +724,12 @@ class MetadataApplication:
                 raise MetadataTargetDrift(
                     "mapped target release differs from the baseline"
                 ) from exc
+            self.state.record_operation_observation(
+                operation.operation_id,
+                bounded_observation(
+                    {**{key: value.get(key) for key in expected}, "tag_oid": live_tag}
+                ),
+            )
             return
         if operation.operation_type == "assign_issue_labels":
             try:
@@ -762,6 +772,10 @@ class MetadataApplication:
             wanted = sorted(desired_ids if operation.status == "confirmed" else expected_ids)
             if current_ids != wanted:
                 raise MetadataTargetDrift("mapped target issue labels differ from the baseline")
+            self.state.record_operation_observation(
+                operation.operation_id,
+                bounded_observation(_label_assignment_observation(current_ids, current)),
+            )
             return
         intent = operation.intent
         path = _file(self.package_root, intent["member"])

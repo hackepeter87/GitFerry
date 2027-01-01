@@ -170,6 +170,10 @@ class PackageDecisions:
             "target_instance_key": request.target_instance_key,
             "profile_revision": request.profile_revision,
             "sender": sender,
+            "recipient": document["recipient"],
+            "forward_reference": (
+                document.get("forward_reference") if document.get("mode") == "return" else None
+            ),
             "realms": realms,
             "identities": identities,
             "repositories": [item["repository"] for item in document["repositories"]],

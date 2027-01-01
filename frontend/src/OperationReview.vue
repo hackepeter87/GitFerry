@@ -1,12 +1,20 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { ApiError, getOperationEvidence, type OperationReview, type PlanOperation } from "./api";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { ApiError, getOperationEvidence, type OperationReview, type PlanOperation, type PlanPreview } from "./api";
 
-const props = defineProps<{ planId: string; operation: PlanOperation }>();
+const props = defineProps<{ planId: string; operation: PlanOperation; preview?: PlanPreview | null }>();
 const emit = defineEmits<{ (event: "session-expired"): void }>();
 const details = ref<OperationReview>();
 const loading = ref(false);
 const error = ref("");
+const open = ref(false);
+let requestGeneration = 0;
+onBeforeUnmount(() => { requestGeneration++; });
+watch(
+  () => props.preview && ["passed", "blocked"].includes(props.preview.status)
+    ? props.preview.generation : null,
+  (generation) => { if (generation !== null && open.value) void refresh(); },
+);
 
 const baseline = computed(() => {
   const intent = props.operation.intent ?? {};
@@ -34,24 +42,27 @@ function format(value: unknown): string {
 }
 
 async function refresh(): Promise<void> {
-  if (loading.value) return;
+  const generation = ++requestGeneration;
   loading.value = true;
   error.value = "";
   try {
-    details.value = await getOperationEvidence(props.planId, props.operation.operation_id);
+    const recorded = await getOperationEvidence(props.planId, props.operation.operation_id);
+    if (generation === requestGeneration) details.value = recorded;
   } catch (cause) {
+    if (generation !== requestGeneration) return;
     details.value = undefined;
     if (cause instanceof ApiError && cause.status === 401) emit("session-expired");
     else error.value = "Recorded details could not be loaded.";
   } finally {
-    loading.value = false;
+    if (generation === requestGeneration) loading.value = false;
   }
 }
 </script>
 
 <template>
   <details class="operation-review" @toggle="(event) => {
-    if ((event.currentTarget as HTMLDetailsElement).open) refresh();
+    open = (event.currentTarget as HTMLDetailsElement).open;
+    if (open) refresh();
   }">
     <summary>Origin and comparison</summary>
     <p v-if="loading" role="status">Reading locally recorded evidence…</p>

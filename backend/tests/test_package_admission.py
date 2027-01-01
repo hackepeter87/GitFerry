@@ -425,7 +425,8 @@ def test_changed_selection_requires_new_review(
     service, ref = received(tmp_path, monkeypatch)
     admit(service, ref)
     review = service.plan_review(ref, target_instance_key="b", profile_revision=1)
-    with pytest.raises(PackageAdmissionConflict, match="review it again"):
+    before = counts(service)
+    with pytest.raises(PackageAdmissionConflict, match="review it again") as stale:
         service.prepare_plan(
             ref,
             target_instance_key="b",
@@ -433,7 +434,21 @@ def test_changed_selection_requires_new_review(
             include_metadata=False,
             expected_review_digest=review["review_digest"],
         )
-    assert counts(service)["operations"] == 0
+    from gitferry.package_admission import PackagePlanReviewStale
+
+    assert isinstance(stale.value, PackagePlanReviewStale)
+    assert counts(service) == before
+
+    with service.state.transaction() as connection:
+        connection.execute("UPDATE connection_profiles SET revision = 2 WHERE instance_key = 'b'")
+    with pytest.raises(PackagePlanReviewStale, match="target authority changed"):
+        service.prepare_plan(
+            ref,
+            target_instance_key="b",
+            profile_revision=1,
+            expected_review_digest=review["review_digest"],
+        )
+    assert counts(service) == before
 
 
 def repack(service: PackageAdmissions, ref: str, *, new_id: bool) -> str:

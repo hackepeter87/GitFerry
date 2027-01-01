@@ -306,6 +306,8 @@ export interface PackageAdmissionPrerequisite {
   target_instance_key: string;
   profile_revision: number;
   sender: { instance_key: string; installation_marker: string; registered: boolean };
+  recipient: { instance_key: string; installation_marker: string };
+  forward_reference: { package_id: string; digest_sha256: string } | null;
   realms: Array<{ realm_key: string; display_name: string; external_marker: string; registered: boolean }>;
   identities: Array<{
     selector: { realm_key: string; login: string; external_id: string; ou_path: string | null };

@@ -255,8 +255,12 @@ test("desktop reconciliation previews live evidence before explicit confirmation
   await id.fill("72");
   await id.press("Enter");
   await expect(page.getByRole("heading", { name: "Verified live target" })).toBeFocused();
-  await expect(page.getByText("synthetic-author", { exact: true })).toBeVisible();
-  await expect(page.getByText(/Offline comment/)).toBeVisible();
+  const proof = page.locator(".reconciliation dl");
+  await expect(proof.getByText("target.synthetic", { exact: true })).toBeVisible();
+  await expect(proof.getByText("synthetic-org/synthetic-repo", { exact: true })).toBeVisible();
+  await expect(proof.locator('dt:has-text("Parent global ID") + dd')).toHaveText("15");
+  await expect(proof.getByText("synthetic-author", { exact: true })).toBeVisible();
+  await expect(proof.getByText(/Offline comment/)).toBeVisible();
   expect(confirmations).toBe(0);
   await id.fill("73");
   await expect(page.getByRole("button", { name: "Confirm verified outcome" })).toHaveCount(0);

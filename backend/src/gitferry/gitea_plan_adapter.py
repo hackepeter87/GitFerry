@@ -588,16 +588,8 @@ class GiteaPlanAdapter:
                         ):
                             protected_refs.add(ref)
                         try:
-                            self.bundles.preflight_return_ref(
-                                repository.repository,
-                                bundle_member=operation.intent["bundle"]["member"],
-                                bundle_sha256=operation.intent["bundle"]["sha256"],
-                                bundle_size=operation.intent["bundle"]["size"],
-                                expected_repository_id=str(operation.intent["repository_id"]),
-                                ref=ref,
-                                expected_old_oid=operation.intent["old_oid"],
-                                desired_oid=str(operation.intent["new_oid"]),
-                                protected_refs=protected_refs,
+                            self._preflight_return_ref(
+                                operation, repository.repository, protected_refs
                             )
                         except GitReturnRefDrift as exc:
                             self.state.mark_operation_conflict(
@@ -640,6 +632,30 @@ class GiteaPlanAdapter:
                         expected_empty=not confirmed,
                         allowed_extra_refs=allowed_release_tags,
                     )
+
+    def _preflight_return_ref(
+        self,
+        operation: OperationRecord,
+        repository: str,
+        protected_refs: set[str],
+    ) -> None:
+        if self.bundles is None:
+            raise OperationBlocked("Git return verification requires bundle preflight")
+        ref = str(operation.intent["ref"])
+        observed_refs = self.bundles.preflight_return_ref(
+            repository,
+            bundle_member=operation.intent["bundle"]["member"],
+            bundle_sha256=operation.intent["bundle"]["sha256"],
+            bundle_size=operation.intent["bundle"]["size"],
+            expected_repository_id=str(operation.intent["repository_id"]),
+            ref=ref,
+            expected_old_oid=operation.intent["old_oid"],
+            desired_oid=str(operation.intent["new_oid"]),
+            protected_refs=protected_refs,
+        )
+        self.state.record_operation_observation(
+            operation.operation_id, {"ref": ref, "object_id": observed_refs.get(ref)}
+        )
 
     def apply(self, plan: dict[str, Any], executor: OperationExecutor) -> None:
         if self.preflight_digest != plan["digest"] or self.request is None or self.admin is None:
