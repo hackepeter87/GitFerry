@@ -144,10 +144,21 @@ def _rename_noreplace(staging: Path, destination: Path) -> None:
 
 
 def write_package_archive(
-    directory: Path, destination: Path, *, signing_key: Ed25519PrivateKey | None = None
+    directory: Path,
+    destination: Path,
+    *,
+    signing_key: Ed25519PrivateKey | None = None,
+    artifact: PackageArtifact | None = None,
 ) -> None:
     """Stream a validated package directory into an uncompressed ZIP archive."""
-    artifact = inspect_package(directory)
+    if artifact is None:
+        artifact = inspect_package(directory)
+    elif (
+        directory.is_symlink()
+        or artifact.directory.is_symlink()
+        or artifact.directory.resolve(strict=True) != directory.resolve(strict=True)
+    ):
+        raise PackageError("archive inventory does not match its package directory")
     controls: tuple[str, ...] = (ENVELOPE_NAME, SIGNATURE_NAME) if signing_key is not None else ()
     validate_inventory_names(
         (*artifact.files, *controls),
@@ -217,6 +228,29 @@ def write_package_archive(
     except BaseException:
         staging.unlink(missing_ok=True)
         raise
+
+
+def estimate_package_archive_bytes(artifact: PackageArtifact, *, signing: bool = False) -> int:
+    """Upper-bound stored ZIP bytes from an already-verified package inventory.
+
+    Payload lengths are exact because the writer uses ZIP_STORED. The per-member
+    allowance covers local/central headers, UTF-8 names, ZIP64 extras and end records.
+    Signed exports reserve the maximum bounded envelope and signature lengths.
+    """
+    files = artifact.files
+    names = list(files)
+    control_bytes = 0
+    if signing:
+        names.extend((ENVELOPE_NAME, SIGNATURE_NAME))
+        control_bytes = MAX_ENVELOPE_BYTES + SIGNATURE_BYTES
+    payload_bytes = sum(item[0] for item in files.values()) + control_bytes
+    encoded_name_bytes = sum(len(name.encode("utf-8")) for name in names)
+    member_overhead = len(names) * (30 + 20 + 46 + 32)
+    end_overhead = 128
+    estimate = payload_bytes + (2 * encoded_name_bytes) + member_overhead + end_overhead
+    if estimate > (1 << 63) - 1:
+        raise PackageError("estimated package archive size exceeds supported bounds")
+    return estimate
 
 
 def _validate_zip_member(info: zipfile.ZipInfo) -> str:

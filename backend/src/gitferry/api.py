@@ -80,6 +80,7 @@ def create_app(
                     application.state.runtime.store,
                     application.state.runtime.paths,
                     require_signing=True,
+                    capacity_check=preflight_capacity,
                 )
                 application.state.package_uploads = PackageUploads(
                     application.state.runtime.store,

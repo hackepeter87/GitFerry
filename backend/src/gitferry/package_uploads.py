@@ -90,7 +90,7 @@ class PackageUploads:
             ]
         return [self.get(identifier, summary=False) for identifier in ids]
 
-    def _directory(self, upload_id: str) -> Path:
+    def _directory(self, upload_id: str, *, create: bool = True) -> Path:
         _identifier(upload_id)
         root = self.paths.work_directory
         if root.is_symlink() or not root.is_dir():
@@ -100,6 +100,8 @@ class PackageUploads:
             if child.is_symlink() or (child.exists() and not child.is_dir()):
                 raise UploadConflict("upload storage is not an owned directory")
             if not child.exists():
+                if not create:
+                    return root
                 child.mkdir(mode=0o700)
                 _sync_directory(root)
             root = child
@@ -128,9 +130,8 @@ class PackageUploads:
     def _receiving_capacity_demands(
         self, upload_id: str, archive_size: int
     ) -> Sequence[CapacityDemand]:
-        demands = [
-            CapacityDemand("work", "incoming-archive", self.paths.work_directory, archive_size)
-        ]
+        staging_volume = self._directory(upload_id, create=False)
+        demands = [CapacityDemand("work", "incoming-archive", staging_volume, archive_size)]
         destination = self.paths.package_directory / upload_id
         with self.state.read_connection() as connection:
             row = connection.execute(
@@ -151,9 +152,7 @@ class PackageUploads:
             )
         elif retained and self.require_trust and not has_evidence:
             demands.append(
-                CapacityDemand(
-                    "work", "archive-proof-expansion", self.paths.work_directory, archive_size
-                )
+                CapacityDemand("work", "archive-proof-expansion", staging_volume, archive_size)
             )
         return demands
 

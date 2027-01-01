@@ -288,6 +288,8 @@ def test_api_capacity_shortfall_is_507_before_request_body_is_read(tmp_path) -> 
 
     client, service, data, headers = api(tmp_path)
     observed_demands = []
+    upload_directory = service.paths.work_directory / ".uploads" / "capacity-blocked"
+    upload_directory.mkdir(mode=0o700, parents=True)
 
     def reject(demands, _roots):
         observed_demands.extend(demands)
@@ -327,6 +329,8 @@ def test_api_capacity_shortfall_is_507_before_request_body_is_read(tmp_path) -> 
         "incoming-archive",
         "package-expansion",
     ]
+    assert observed_demands[0].path == upload_directory
+    assert list(upload_directory.iterdir()) == []
     assert service.list() == []
     with OperationExecutor(service.state, "after-capacity-reject"):
         pass

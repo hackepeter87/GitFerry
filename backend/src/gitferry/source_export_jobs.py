@@ -6,20 +6,33 @@ import hashlib
 import os
 import stat
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from gitferry.application_package import _digest
+from gitferry.application_package import PackageArtifact, _digest, inspect_package
 from gitferry.connection_probe import LocalReferences
 from gitferry.operations import OperationExecutor
-from gitferry.package_archive import ArchiveTrustError, _publish_file, write_package_archive
+from gitferry.package_archive import (
+    ArchiveTrustError,
+    _publish_file,
+    estimate_package_archive_bytes,
+    write_package_archive,
+)
 from gitferry.package_trust import configured_signing_key
 from gitferry.runtime import RuntimePaths
 from gitferry.source_exports import SourceExportConflict, SourceExports
 from gitferry.state_codec import now
 from gitferry.state_store import StateStore
+from gitferry.storage_capacity import (
+    CapacityDemand,
+    CapacityPreflightError,
+    CapacityReport,
+    CapacityShortfallError,
+)
 from gitferry.transport_envelope import key_id
+
+CapacityCheck = Callable[[Sequence[CapacityDemand], Mapping[str, Path]], CapacityReport]
 
 
 class SourceExportJobs:
@@ -30,12 +43,25 @@ class SourceExportJobs:
         references: LocalReferences | None = None,
         *,
         require_signing: bool = False,
+        capacity_check: CapacityCheck | None = None,
     ):
         self.state, self.paths = state, paths
         self.require_signing = require_signing
+        self.capacity_check = capacity_check
         self.exports = SourceExports(
             state, paths, references, require_transport_trust=require_signing
         )
+
+    def _check_archive_capacity(
+        self, directory: Path, artifact: PackageArtifact, *, signing: bool
+    ) -> None:
+        if self.capacity_check is None:
+            return
+        expected_bytes = estimate_package_archive_bytes(artifact, signing=signing)
+        demand = CapacityDemand("work", "outbound-package-archive", directory, expected_bytes)
+        report = self.capacity_check((demand,), {"work": self.paths.work_directory})
+        if not report.fits:
+            raise CapacityShortfallError(report)
 
     def get(self, export_id: str) -> dict[str, Any]:
         capture = self.exports.get(export_id)
@@ -170,8 +196,15 @@ class SourceExportJobs:
                         leftover.unlink(missing_ok=True)
                     if self.require_signing and signing_key is None:
                         raise ArchiveTrustError("published archive disappeared during signing")
+                    artifact = inspect_package(self.paths.package_directory / export_id)
+                    self._check_archive_capacity(
+                        directory, artifact, signing=signing_key is not None
+                    )
                     write_package_archive(
-                        self.paths.package_directory / export_id, staging, signing_key=signing_key
+                        self.paths.package_directory / export_id,
+                        staging,
+                        signing_key=signing_key,
+                        artifact=artifact,
                     )
                     size, digest = _digest(staging)
                     signer = key_id(signing_key.public_key()) if signing_key is not None else None
@@ -194,7 +227,15 @@ class SourceExportJobs:
                 code = (
                     "export-signing-unavailable"
                     if isinstance(exc, ArchiveTrustError)
-                    else "export-delivery-not-confirmed"
+                    else (
+                        "export-storage-insufficient"
+                        if isinstance(exc, CapacityShortfallError)
+                        else (
+                            "export-storage-unavailable"
+                            if isinstance(exc, CapacityPreflightError)
+                            else "export-delivery-not-confirmed"
+                        )
+                    )
                 )
                 with self.state.transaction() as connection:
                     connection.execute(
