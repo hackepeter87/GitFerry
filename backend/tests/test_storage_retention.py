@@ -466,3 +466,33 @@ def test_cleanup_api_requires_admin_csrf(tmp_path: Path) -> None:
         "protected": 0,
         "failures": [],
     }
+
+
+@pytest.mark.parametrize("valid_prefix", [True, False])
+def test_retry_distinguishes_partial_pending_marker_from_unproven_bytes(
+    tmp_path: Path, valid_prefix: bool
+) -> None:
+    service, data = setup(tmp_path)
+    with service.receiving("incomplete-marker", len(data)):
+        pass
+    directory = service.paths.work_directory / ".uploads" / "incomplete-marker"
+    marker = directory / ".incoming.owner"
+    complete = marker.read_bytes()
+    marker.unlink()
+    token = complete.decode().splitlines()[-1]
+    pending = directory / f".incoming.owner.{token}.pending"
+    partial = complete[:12] if valid_prefix else b"unrelated"
+    pending.write_bytes(partial)
+    pending.chmod(0o600)
+    if not valid_prefix:
+        with pytest.raises(UploadConflict, match="ownership is unproven"):
+            with service.receiving("incomplete-marker", len(data)):
+                pytest.fail("unproven marker cannot authorize an upload")
+        assert pending.read_bytes() == partial
+        assert not marker.exists()
+        return
+    with service.receiving("incomplete-marker", len(data)) as sink:
+        sink.write(data)
+        assert sink.finish()["status"] == "ready"
+    assert marker.read_bytes() == complete
+    assert not pending.exists()

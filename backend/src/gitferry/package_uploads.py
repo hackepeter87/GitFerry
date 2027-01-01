@@ -214,11 +214,22 @@ class PackageUploads:
     def _ensure_staging_token_at(
         cls, directory_fd: int, token: str, device: int, inode: int
     ) -> None:
+        if len(token) != 64 or any(character not in "0123456789abcdef" for character in token):
+            raise UploadConflict("upload staging ownership is unproven")
         marker_name = ".incoming.owner"
         pending_name = f".incoming.owner.{token}.pending"
         expected = (token, device, inode)
+        document = f"gitferry-upload-v1\n{device}\n{inode}\n{token}\n".encode("ascii")
         marker = cls._read_staging_marker_at(directory_fd, name=marker_name, allowed_links=(1, 2))
-        pending = cls._read_staging_marker_at(directory_fd, name=pending_name, allowed_links=(1, 2))
+        try:
+            pending = cls._read_staging_marker_at(
+                directory_fd, name=pending_name, allowed_links=(1, 2)
+            )
+        except UploadConflict:
+            if marker is not None:
+                raise
+            cls._discard_incomplete_pending_marker(directory_fd, pending_name, document)
+            pending = None
         if marker is not None:
             marker_token, marker_identity = marker
             if marker_token != expected:
@@ -254,7 +265,7 @@ class PackageUploads:
                 dir_fd=directory_fd,
             )
             with os.fdopen(descriptor, "wb") as stream:
-                stream.write(f"gitferry-upload-v1\n{device}\n{inode}\n{token}\n".encode("ascii"))
+                stream.write(document)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.fsync(directory_fd)
@@ -271,6 +282,34 @@ class PackageUploads:
             return
         os.unlink(pending_name, dir_fd=directory_fd)
         os.fsync(directory_fd)
+
+    @staticmethod
+    def _discard_incomplete_pending_marker(directory_fd: int, name: str, expected: bytes) -> None:
+        # The token-bound pending name is reserved before any upload body opens.
+        # Only a singly linked, private prefix of this DB's marker may be restarted.
+        try:
+            os.stat(INCOMING_PART_NAME, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise UploadConflict("upload staging ownership is unproven")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            with os.fdopen(os.open(name, flags, dir_fd=directory_fd), "rb") as stream:
+                current = os.fstat(stream.fileno())
+                if (
+                    not stat.S_ISREG(current.st_mode)
+                    or current.st_uid != os.geteuid()
+                    or current.st_mode & 0o077
+                    or current.st_nlink != 1
+                    or current.st_size >= len(expected)
+                    or not expected.startswith(stream.read(len(expected)))
+                ):
+                    raise UploadConflict("upload staging ownership is unproven")
+            os.unlink(name, dir_fd=directory_fd)
+            os.fsync(directory_fd)
+        except OSError as error:
+            raise UploadConflict("upload staging ownership is unproven") from error
 
     def _database_identity(self) -> tuple[int, int]:
         metadata = self.state.path.resolve(strict=True).stat()
