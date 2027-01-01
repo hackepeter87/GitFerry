@@ -88,7 +88,8 @@ def _application_bootstrap() -> dict[str, Any]:
         support.docker_copy(binary, "directory-bootstrap:/usr/local/bin/gitea")
     finally:
         binary.unlink()
-    support.run([*prefix, "useradd", "--uid", "1000", "--create-home", "git"])
+    support.run([*prefix, "addgroup", "-g", "1000", "git"])
+    support.run([*prefix, "adduser", "-D", "-u", "1000", "-G", "git", "git"])
     support.run([*prefix, "chown", "1000:1000", "/state"])
 
     def worker(mode: str, expected_exit: int = 0) -> dict[str, Any]:
