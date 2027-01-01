@@ -56,7 +56,8 @@ Use the source selection, export, package intake and transfer-plan sections in o
    page-supplied URL or credential.
 2. Create or download the source export. Select the local recipient registration and whether
    supported metadata or membership proposals are included. Export jobs are durable and show
-   prepared, queued, running, ready, or failed state.
+   prepared, queued, running, ready, failed, or cancelled state. See
+   [how to stop and resume a saved export](source-export.md#stop-and-resume-a-saved-export).
 3. Upload the archive through package intake. The receiver validates bytes, digests, paths and
    manifest relationships before admitting package facts. Admission is not target authorization.
 4. Review and confirm the local sender/installation and each source realm. For each author, choose

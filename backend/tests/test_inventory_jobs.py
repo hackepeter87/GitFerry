@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ from gitferry.content_inventory import (
 )
 from gitferry.inventory_jobs import InventoryJobs, parse_request
 from gitferry.operations import ExecutorBusy
+from gitferry.state_migrations import MIGRATIONS, SCHEMA_VERSION
 from gitferry.state_store import StateStore
 
 
@@ -179,6 +181,60 @@ def test_create_is_idempotent_but_changed_intent_is_denied(tmp_path: Path) -> No
     changed["repositories"][0]["global_id"] = "8"
     with pytest.raises(InventoryError, match="reused"):
         jobs.create("inventory-1", changed)
+
+
+def test_inventory_events_record_effective_lifecycle_changes_once(tmp_path: Path) -> None:
+    _, jobs = _configured(tmp_path)
+    jobs.create("inventory-1", _request())
+    jobs.create("inventory-1", _request())
+    jobs.cancel("inventory-1")
+    jobs.cancel("inventory-1")
+    jobs.resume("inventory-1")
+    result = jobs.run_next(observe=lambda job: _document(job))
+
+    assert result is not None
+    actual = [
+        (event["action"], event["from_status"], event["to_status"]) for event in result["events"]
+    ]
+    assert actual == [
+        ("created", None, "queued"),
+        ("cancelled", "queued", "cancelled"),
+        ("resumed", "cancelled", "queued"),
+        ("started", "queued", "running"),
+        ("ready", "running", "ready"),
+    ]
+    assert [event["event_id"] for event in result["events"]] == sorted(
+        event["event_id"] for event in result["events"]
+    )
+
+
+def test_running_cancel_and_restart_recovery_have_distinct_events(tmp_path: Path) -> None:
+    _, jobs = _configured(tmp_path)
+    jobs.create("inventory-1", _request())
+    with jobs.state.transaction() as connection:
+        connection.execute(
+            "UPDATE source_inventory_jobs SET status='running' WHERE inventory_id=?",
+            ("inventory-1",),
+        )
+    pending = jobs.cancel("inventory-1")
+    assert pending["events"][-1]["action"] == "cancel_requested"
+    assert jobs.cancel("inventory-1")["events"] == pending["events"]
+    with jobs.state.transaction() as connection:
+        connection.execute(
+            "UPDATE source_inventory_jobs SET cancel_requested=0 WHERE inventory_id=?",
+            ("inventory-1",),
+        )
+    result = jobs.run_next(observe=lambda job: _document(job))
+    assert result is not None and result["status"] == "ready"
+    actual = [
+        (event["action"], event["from_status"], event["to_status"]) for event in result["events"]
+    ]
+    assert actual == [
+        ("created", None, "queued"),
+        ("cancel_requested", "running", "running"),
+        ("recovered", "running", "running"),
+        ("ready", "running", "ready"),
+    ]
 
 
 def test_confirmed_document_survives_get_and_process_restart(tmp_path: Path) -> None:
@@ -340,6 +396,69 @@ def test_collector_exception_does_not_reflect_secret_or_path(tmp_path: Path) -> 
     assert result is not None and result["status"] == "failed"
     assert result["error_code"] == "inventory_failed"
     assert sensitive_value not in repr(result) and path not in repr(result)
+    assert [event["action"] for event in result["events"]] == ["created", "started", "failed"]
+
+
+def test_queued_inventory_can_be_cancelled_and_resumed_with_the_same_id(tmp_path: Path) -> None:
+    _, jobs = _configured(tmp_path)
+    created = jobs.create("inventory-1", _request())
+    cancelled = jobs.cancel("inventory-1")
+    assert cancelled["status"] == "cancelled" and cancelled["cancel_requested"]
+    assert jobs.run_next() is None
+    resumed = jobs.resume("inventory-1")
+    assert resumed["status"] == "queued" and not resumed["cancel_requested"]
+    assert resumed["request"] == created["request"]
+    result = jobs.run_next(observe=lambda job: _document(job))
+    assert result is not None and result["status"] == "ready"
+    assert result["inventory_id"] == created["inventory_id"]
+
+
+def test_running_inventory_cancellation_prevents_document_publication(tmp_path: Path) -> None:
+    _, jobs = _configured(tmp_path)
+    jobs.create("inventory-1", _request())
+
+    def cancel_during_observe(job: dict[str, Any]):
+        pending = jobs.cancel(job["inventory_id"])
+        assert pending["status"] == "running" and pending["cancel_requested"]
+        return _document(job)
+
+    result = jobs.run_next(observe=cancel_during_observe)
+    assert result is not None and result["status"] == "cancelled"
+    assert result["document"] is None and result["document_digest"] is None
+    assert result["cancel_requested"]
+    assert [event["action"] for event in result["events"]] == [
+        "created",
+        "started",
+        "cancel_requested",
+        "cancelled",
+    ]
+
+
+def test_schema_25_inventory_upgrade_preserves_queued_intent(tmp_path: Path) -> None:
+    database = tmp_path / "schema-25.sqlite3"
+    with sqlite3.connect(database) as connection:
+        for version in range(1, 26):
+            connection.executescript(MIGRATIONS[version])
+            connection.execute("INSERT INTO schema_migrations VALUES (?,?)", (version, "synthetic"))
+        connection.execute(
+            "INSERT INTO instances VALUES (?,?,?,?,?)",
+            ("a", "Synthetic", "https://forge.invalid", "install-a", "synthetic"),
+        )
+        connection.execute(
+            "INSERT INTO source_inventory_jobs VALUES (?,?,?,?,?,'queued',NULL,NULL,NULL,?,?)",
+            ("inventory-1", "a", "d" * 64, "{}", "{}", "synthetic", "synthetic"),
+        )
+        connection.execute("PRAGMA user_version=25")
+
+    state = StateStore(database)
+    with state.read_connection() as connection:
+        row = connection.execute(
+            "SELECT status,cancel_requested,request_json FROM source_inventory_jobs "
+            "WHERE inventory_id='inventory-1'"
+        ).fetchone()
+        assert tuple(row) == ("queued", 0, "{}")
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 def test_concurrent_calls_have_one_executor_and_one_observation(tmp_path: Path) -> None:

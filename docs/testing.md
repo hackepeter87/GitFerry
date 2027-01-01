@@ -1158,3 +1158,38 @@ The complete file-transfer regression ran against two isolated Gitea 28.4.0
 containers. Replay runs under the same application UID as the desktop upload.
 The restored package reference and bytes stay the same, and the target records
 no additional replay writes.
+
+## Transfer cancellation and restart
+
+A local test starts a new Python process after interruption with a pending
+cancellation. It verifies the durable stop and the absence of a new source
+capture. Separate subprocess cases stop immediately before and after archive
+publication. Restart reuses the recorded candidate and verifies the same
+archive digest. Boundary tests cover requests accepted before publication,
+and requests received once the worker has begun final publication. A replayed
+create never resumes a cancelled or failed export. The keyboard browser test
+covers queue, cancel and explicit resume under the same export ID.
+
+The real Gitea integration adds test-only checkpoints for the following cases. The
+checkpoints wait for durable state or an accepted remote response with a bounded timeout.
+The ordinary application is installed in the probe image and uses separate A and B databases.
+
+| Report section | Required evidence |
+| --- | --- |
+| `source_exports.local_transfer_cancellation` | Cancel a running inventory and resume the same ID after restart. Cancel delivery after local capture and before ZIP publication. Resume the capture without new source requests, download the verified archive and use those bytes on B. Cancel a managed upload after its bytes are saved and resume validation after restart without a fresh PUT, admission or Gitea write. |
+| `source_exports.local_transfer_cancellation.hard_stops` | Kill the worker after real inventory reads, after publication of the signed ZIP and after recording the target upload receipt. Recover under the original IDs in fresh processes. Compare the published, downloaded and received archive digests. The saved histories distinguish a recovered inventory, cancelled intake, both explicit validation attempts and one ready receipt. |
+| `application_plans.interruptions.provisioning_restart` | Cancel after Gitea accepts a new organization and the result is durably recorded. Resume the same plan, reuse the organization and push the verified bundle once. |
+| `application_plans.interruptions.target_stage_stops` | Kill and start the application container before repository creation, bundle push and issue creation, and after confirmed Git and comment writes. Keep Gitea running. Match the plan digest and operation IDs, and check one total write at each endpoint and matching target IDs for confirmed operations. |
+| `application_plans.interruptions.cancel_restart` | Cancel after Gitea accepts a new issue. Resume with its original native target ID and send the dependent comment exactly once. |
+| `application_plans.interruptions.interrupted_parent` | Kill the application container after the accepted issue response and before local confirmation while target Gitea stays up. The recovered plan must stay blocked with `outcome_unknown` and `blocked_parent`, with no new POST and no supplied target ID. |
+
+The local run passed all 30 mandatory integration checks on Docker Linux/arm64 with two
+Gitea 28.4.0 instances and separate state databases. The application container exited 137
+in the hard-stop case. The target Gitea start time stayed unchanged, its accepted issue
+remained present, and restart sent zero new target writes.
+
+Focused tests cover cancellation races, incomplete upload bodies, archive publication,
+read-only replay, authorization, admission guards and migration of in-progress receipts
+to the lifecycle history schema. Each real checkpoint proves the
+specific stage and interruption described above. See the [operator guide](transfer-plans.md)
+for safe points and timeout boundaries.

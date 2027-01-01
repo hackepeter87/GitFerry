@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import {
-  ApiError, createInventory, getInventory, getInventoryCapabilities, inventoryDocumentUrl,
+  ApiError, cancelInventory, createInventory, getInventory, getInventoryCapabilities, inventoryDocumentUrl,
   listInventories, type BrowseEntry, type ConnectionProfile, type InventoryCapabilities,
-  type InventoryJob, type InventoryJobSummary,
+  resumeInventory, type InventoryJob, type InventoryJobSummary,
   type InventoryRequest,
 } from "./api";
 
@@ -48,6 +48,7 @@ const selectedJob = ref<InventoryJob | null>(null);
 const loading = ref(true);
 const detailLoading = ref(false);
 const saving = ref(false);
+const changingJob = ref(false);
 const error = ref("");
 const notice = ref("");
 let disposed = false;
@@ -147,6 +148,23 @@ async function queue(): Promise<void> {
   finally { if (!disposed) saving.value = false; }
 }
 
+async function changeJob(action: "cancel" | "resume"): Promise<void> {
+  const id = selectedId.value;
+  if (!id || changingJob.value) return;
+  changingJob.value = true; error.value = ""; notice.value = "";
+  try {
+    const job = action === "cancel" ? await cancelInventory(id) : await resumeInventory(id);
+    if (disposed || selectedId.value !== id) return;
+    selectedJob.value = job; upsert(job); schedulePoll(job);
+    notice.value = action === "cancel"
+      ? job.status === "cancelled"
+        ? "Inventory cancelled. Resume to rerun this same selection."
+        : "Cancellation requested. The worker will stop at its next safe boundary."
+      : "Inventory resumed with the same saved selection.";
+  } catch (cause) { if (!disposed) handleError(cause, "The inventory status could not be changed."); }
+  finally { if (!disposed) changingJob.value = false; }
+}
+
 function upsert(job: InventoryJobSummary): void { const index = jobs.value.findIndex((item) => item.inventory_id === job.inventory_id); if (index < 0) jobs.value = [job, ...jobs.value]; else jobs.value[index] = job; }
 function schedulePoll(job: InventoryJobSummary): void {
   if (!(["queued", "running"] as string[]).includes(job.status) || disposed) return;
@@ -165,7 +183,7 @@ function schedulePoll(job: InventoryJobSummary): void {
 }
 function handleError(cause: unknown, fallback: string): void { if (cause instanceof ApiError && cause.status === 401) { emit("session-expired"); return; } error.value = cause instanceof ApiError ? cause.message : fallback; }
 function label(name: string): string { return LABELS[name] ?? name.replaceAll("_", " "); }
-function statusLabel(status: string): string { return ({ queued: "Queued", running: "Collecting", ready: "Ready", blocked: "Blocked", failed: "Failed" } as Record<string, string>)[status] ?? "Unknown"; }
+function statusLabel(status: string): string { return ({ queued: "Queued", running: "Collecting", ready: "Ready", blocked: "Blocked", failed: "Failed", cancelled: "Cancelled" } as Record<string, string>)[status] ?? "Unknown"; }
 function formatBytes(size: number | null | undefined): string { if (size === null || size === undefined) return "Unknown size"; if (size < 1024) return `${size} bytes`; if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KiB`; return `${(size / 1024 / 1024).toFixed(1)} MiB`; }
 function useInventory(): void { if (!canUse.value || !selectedJob.value?.document_digest) return; emit("reviewed", { inventory_id: selectedJob.value.inventory_id, digest: selectedJob.value.document_digest }); notice.value = "Inventory approved for the current selection."; }
 </script>
@@ -181,8 +199,9 @@ function useInventory(): void { if (!canUse.value || !selectedJob.value?.documen
 
     <div class="saved-inventories" aria-labelledby="saved-inventories-title"><h3 id="saved-inventories-title">Saved inventories</h3><p v-if="loading" class="status-line" role="status">Loading saved inventories…</p><p v-else-if="!jobs.length" class="empty">No content inventories have been captured.</p><ul v-else class="inventory-list"><li v-for="job in jobs" :key="job.inventory_id"><button type="button" class="inventory-row" :class="{ selected: job.inventory_id === selectedId }" :aria-current="job.inventory_id === selectedId ? 'true' : undefined" @click="select(job.inventory_id)"><span><strong>{{ job.inventory_id }}</strong><small>{{ job.created_at }}</small></span><span class="inventory-status" :data-status="job.status">{{ statusLabel(job.status) }}</span></button><p v-if="job.error_code" class="alert">Collection failed: {{ job.error_code }}</p></li></ul></div>
 
-    <article v-if="selectedJob" class="inventory-detail" aria-labelledby="inventory-detail-title"><div class="inventory-detail-heading"><div><p class="kicker">Selected inventory</p><h3 id="inventory-detail-title">{{ selectedJob.inventory_id }}</h3><p class="supporting">Status: <strong>{{ statusLabel(selectedJob.status) }}</strong><span v-if="selectedJob.error_code"> · {{ selectedJob.error_code }}</span></p></div><button class="primary" type="button" :disabled="!canUse" @click="useInventory">Use this inventory</button></div><p v-if="detailLoading" class="status-line" role="status">Refreshing inventory details…</p><p v-if="selectedJob.status === 'blocked'" class="alert" role="status">This inventory is blocked by observed limitations. Review the blockers below; it is not a complete transfer.</p><p v-if="selectedJob.status === 'failed'" class="alert" role="status">The source observation failed. No inventory facts are available for review.</p><p v-if="selectedJob.status === 'ready' && !currentMatches" class="alert" role="status">This ready inventory belongs to a different source selection or class set. Capture a new inventory before using it.</p>
+    <article v-if="selectedJob" class="inventory-detail" aria-labelledby="inventory-detail-title"><div class="inventory-detail-heading"><div><p class="kicker">Selected inventory</p><h3 id="inventory-detail-title">{{ selectedJob.inventory_id }}</h3><p class="supporting">Status: <strong>{{ statusLabel(selectedJob.status) }}</strong><span v-if="selectedJob.cancel_requested"> · Cancellation requested</span><span v-if="selectedJob.error_code"> · {{ selectedJob.error_code }}</span></p></div><div class="inventory-actions"><button class="primary" type="button" :disabled="!canUse" @click="useInventory">Use this inventory</button><button v-if="selectedJob.status === 'queued' || selectedJob.status === 'running'" type="button" :disabled="changingJob" @click="changeJob('cancel')">{{ changingJob ? "Updating…" : "Cancel inventory" }}</button><button v-if="selectedJob.status === 'cancelled' || selectedJob.status === 'failed'" type="button" :disabled="changingJob" @click="changeJob('resume')">{{ changingJob ? "Updating…" : "Resume inventory" }}</button></div></div><p v-if="detailLoading" class="status-line" role="status">Refreshing inventory details…</p><p v-if="selectedJob.status === 'blocked'" class="alert" role="status">This inventory is blocked by observed limitations. Review the blockers below; it is not a complete transfer.</p><p v-if="selectedJob.status === 'failed'" class="alert" role="status">The source observation failed. No inventory facts are available for review.</p><p v-if="selectedJob.status === 'cancelled'" class="status-line" role="status">Collection was cancelled. Resume to rerun this same inventory selection.</p><p v-if="selectedJob.status === 'ready' && !currentMatches" class="alert" role="status">This ready inventory belongs to a different source selection or class set. Capture a new inventory before using it.</p>
       <section v-if="selectedJob.summary" class="inventory-summary" aria-labelledby="inventory-summary-title"><h4 id="inventory-summary-title">Coverage summary</h4><dl><div><dt>Inventory complete</dt><dd>{{ selectedJob.summary.inventory_complete ? "Yes" : "No — some selected content was not observed" }}</dd></div><div><dt>Transfer ready</dt><dd>{{ selectedJob.summary.transfer_ready ? "Yes" : "No — review blockers" }}</dd></div><div><dt>Full transfer</dt><dd>{{ selectedJob.summary.full_transfer ? "Yes" : "No — selected scope has exclusions or limitations" }}</dd></div><div><dt>Known payload</dt><dd>{{ formatBytes(selectedJob.summary.known_payload_bytes) }} · {{ selectedJob.summary.objects_without_size }} objects without size</dd></div></dl><p class="supporting">Temporary space assumption: {{ selectedJob.summary.temporary_space_assumption }}</p><ul v-if="selectedJob.summary.blockers.length" class="limitation-list"><li v-for="blocker in selectedJob.summary.blockers" :key="`${blocker.repository}:${blocker.content_class}:${blocker.reason}`">{{ blocker.repository }} · {{ label(blocker.content_class) }}: {{ blocker.reason }}</li></ul><p v-if="selectedJob.summary.excluded_classes.length" class="supporting">Excluded classes remain visible below: {{ selectedJob.summary.excluded_classes.length }}.</p></section>
+      <section class="inventory-history" aria-labelledby="inventory-history-title"><h4 id="inventory-history-title">History</h4><ol><li v-for="event in selectedJob.events" :key="event.event_id"><time :datetime="event.occurred_at">{{ event.occurred_at }}</time> · {{ event.action.replaceAll("_", " ") }}<span v-if="event.from_status !== null"> ({{ statusLabel(event.from_status) }} → {{ statusLabel(event.to_status) }})</span><span v-else> ({{ statusLabel(event.to_status) }})</span></li></ol></section>
       <p v-if="selectedJob.document && selectedJob.document_digest"><a :href="inventoryDocumentUrl(selectedJob.inventory_id)">Download inventory document (JSON)</a> · Digest <code>{{ selectedJob.document_digest }}</code></p>
       <section v-if="selectedJob.document" aria-labelledby="observations-title"><h4 id="observations-title">Observed content by repository</h4><details v-for="repo in selectedJob.document.repositories" :key="repo.repository" class="inventory-repository"><summary>{{ repo.repository }} · {{ repo.classes.filter((item) => item.status === 'observed').length }}/{{ repo.classes.length }} classes observed</summary><p class="supporting">Native repository ID {{ repo.native_id }}. Git estimate {{ formatBytes(repo.git_size_estimate_bytes) }}.</p><ul class="class-observations"><li v-for="observation in repo.classes" :key="observation.content_class"><div><strong>{{ label(observation.content_class) }}</strong><span class="inventory-status" :data-status="observation.status">{{ observation.status }}</span><span v-if="observation.count !== null"> · {{ observation.count }} objects</span><span v-else> · count unknown</span></div><p v-if="observation.reason" class="supporting">{{ observation.reason }}</p><p v-if="observation.limitations.length" class="supporting">Limits: {{ observation.limitations.join("; ") }}</p><details v-if="observation.objects.length"><summary>Show up to 50 objects</summary><ul><li v-for="object in observation.objects.slice(0, 50)" :key="`${object.namespace}:${object.key}`"><code>{{ object.namespace }}/{{ object.key }}</code><span v-if="object.size_bytes !== null && object.size_bytes !== undefined"> · {{ formatBytes(object.size_bytes) }}</span><span v-if="object.parent"> · parent {{ object.parent.content_class }}/{{ object.parent.key }}</span></li></ul><p v-if="observation.objects.length > 50" class="supporting">Showing the first 50 objects; the document contains {{ observation.objects.length }}.</p></details></li></ul></details></section>
     </article>
@@ -206,7 +225,13 @@ function useInventory(): void { if (!canUse.value || !selectedJob.value?.documen
 .inventory-status[data-status="blocked"], .inventory-status[data-status="failed"] { color: #8d3b27; }
 .inventory-detail { margin-top: 1.5rem; padding-top: 1rem; border-top: .0625rem solid #ccd4cd; }
 .inventory-detail-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.inventory-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
 .inventory-summary, .inventory-repository { margin-top: 1rem; padding: .85rem 1rem; border: .0625rem solid #d0d7cf; background: #fff; }
+.inventory-history { margin-top: 1rem; padding: .85rem 1rem; border: .0625rem solid #d0d7cf; background: #fff; }
+.inventory-history h4 { margin: 0 0 .5rem; }
+.inventory-history ol { margin: 0; padding-left: 1.25rem; }
+.inventory-history li { margin: .35rem 0; }
+.inventory-history time { color: #526057; }
 .inventory-summary dl { display: grid; gap: .6rem; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); }
 .inventory-summary dt { color: #526057; font-size: .8rem; font-weight: 750; }
 .inventory-summary dd { margin: 0; }

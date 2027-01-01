@@ -249,6 +249,7 @@ class StorageRetention:
                             os.unlink(INCOMING_PART_NAME, dir_fd=directory_fd)
                         os.fsync(directory_fd)
                         with service.state.transaction() as connection:
+                            expired_at = now()
                             changed = connection.execute(
                                 "UPDATE package_uploads SET status='failed',"
                                 "error_code='upload-staging-expired',updated_at=? "
@@ -256,8 +257,17 @@ class StorageRetention:
                                 "AND staging_db_device=? AND staging_db_inode=? "
                                 "AND archive_sha256 IS NULL AND package_digest IS NULL "
                                 "AND summary_json IS NULL",
-                                (now(), upload_id, token, *stored_identity),
+                                (expired_at, upload_id, token, *stored_identity),
                             ).rowcount
+                            if changed == 1:
+                                service._record_event(
+                                    connection,
+                                    upload_id,
+                                    "staging_expired",
+                                    "receiving",
+                                    "failed",
+                                    expired_at,
+                                )
                         if changed != 1:
                             failures.append({"upload_id": upload_id, "reason": "state-changed"})
                             continue

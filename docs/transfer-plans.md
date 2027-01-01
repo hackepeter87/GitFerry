@@ -77,6 +77,31 @@ default. `run` without an ID selects the next queued or interrupted plan. Packag
 use `GITFERRY_PACKAGE_DIR` and `GITFERRY_WORK_DIR`; credentials and CAs use the existing local
 reference directories. Execution requires these directories to exist.
 
+## Stop and resume a transfer
+
+A cancelled phase remains attached to its original ID and reviewed input. Refresh or reopen
+the application to observe its saved state. Request an explicit resume to continue.
+
+| Phase | Safe stop | Resume |
+| --- | --- | --- |
+| Source inventory | A queued job stops immediately. A running job stops between bounded observations and publishes no incomplete inventory. | **Resume inventory** re-observes the same source selection and classes. The local CLI provides `gitferry inventories cancel` and `resume` with `--inventory-id ID`. |
+| Source export | Stops before the next capture step or before claiming verified ZIP publication. After the publication claim completes, the archive remains available. | **Resume this export** retains the export ID and verifies and reuses a saved capture or publication candidate. |
+| Package upload | Stops receiving chunks or at a validation checkpoint. A published directory cannot enter admission until the upload receipt is ready. | **Restart validation** reuses confirmed archive bytes. Resend an incomplete body with the same upload ID. |
+| Target plan | Stops before the next external operation. An active Gitea request can finish and be confirmed. A missing trustworthy result leaves the operation `outcome_unknown` and can leave dependents `blocked_parent`. | Recheck prerequisites and start the same reviewed plan to reuse confirmed steps. Resolve unknown results and conflicts through the existing controls first. A changed intent requires a fresh review. |
+
+Inventory and export progress distinguish queued, running, cancellation requested, stopped and
+terminal success or failure. Target plans also expose per-operation status, the plan's event
+history and any blocked dependencies. Safe points are cooperative. An ongoing Git or HTTP call
+can run until its configured timeout, and an external effect already accepted by Gitea remains
+visible. Cancellation grants no permission to replay or roll back that effect.
+
+Open **History** on a saved inventory to see its ordered lifecycle, including a running stop
+request, the worker acknowledgement, and an explicit resume or recovery after interruption.
+`GET /api/v1/inventories/{id}` and `gitferry inventories show --inventory-id ID` expose
+the same events. Each status transition and its event commit together. Upgrading a database
+with existing jobs records a starting snapshot of their current status. Earlier transitions
+are unavailable in the new history.
+
 ## Return selected changes
 
 On B, select the repositories to return, choose **Return selected Git changes from an admitted

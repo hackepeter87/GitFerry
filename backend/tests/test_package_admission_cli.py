@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import json
+from argparse import ArgumentParser
 from pathlib import Path
 
 from gitferry.package_admission_cli import configure, execute
+from gitferry.package_uploads import PackageUploads
+from gitferry.runtime import RuntimePaths
+from gitferry.state_store import StateStore
 
 
 class _Admissions:
@@ -101,3 +105,22 @@ def test_cli_rejects_invalid_credential_binding_without_secrets(
     output = capsys.readouterr().out
     assert "not-a-binding" not in output
     assert "invalid or unavailable" in output
+
+
+def test_cli_reads_the_persisted_upload_history(tmp_path: Path, capsys) -> None:
+    paths = RuntimePaths(tmp_path / "state.sqlite3", tmp_path / "packages", tmp_path / "work")
+    paths.package_directory.mkdir()
+    paths.work_directory.mkdir()
+    service = PackageUploads(StateStore(paths.state_database), paths, require_trust=True)
+    with service.receiving("synthetic-history", 10) as sink:
+        sink.write(b"short")
+        service.cancel("synthetic-history")
+
+    parser = ArgumentParser()
+    configure(parser, str(paths.state_database))
+    args = parser.parse_args(["upload-history", "--upload-id", "synthetic-history"])
+    assert execute(args) == 0
+    history = json.loads(capsys.readouterr().out)
+    assert history["upload_id"] == "synthetic-history"
+    assert history["events"] == service.get("synthetic-history")["events"]
+    assert history["events"][-1]["to_status"] == "cancelled"

@@ -99,6 +99,46 @@ def test_valid_post_persists_intent_and_wakes_worker(tmp_path: Path) -> None:
     assert jobs.get("inventory-1")["request"] == response.json()["request"]
 
 
+def test_cancel_and_resume_are_admin_csrf_protected_and_wake_worker(tmp_path: Path) -> None:
+    client, jobs, csrf = _client(tmp_path)
+    headers = {"x-gitferry-csrf": csrf}
+    created = client.post(
+        "/api/v1/inventories",
+        json={"inventory_id": "inventory-1", "request": _request()},
+        headers=headers,
+    )
+    assert created.status_code == 202
+    client.app.state.plan_worker.wake.clear()
+    assert client.post("/api/v1/inventories/inventory-1/cancel", json={}).status_code == 403
+    cancelled = client.post("/api/v1/inventories/inventory-1/cancel", json={}, headers=headers)
+    assert cancelled.status_code == 202
+    assert cancelled.json()["status"] == "cancelled"
+    assert cancelled.json()["cancel_requested"] is True
+    assert client.app.state.plan_worker.wake.is_set()
+    client.app.state.plan_worker.wake.clear()
+    resumed = client.post("/api/v1/inventories/inventory-1/resume", json={}, headers=headers)
+    assert resumed.status_code == 202
+    assert resumed.json()["status"] == "queued"
+    assert resumed.json()["request"] == created.json()["request"]
+    assert client.app.state.plan_worker.wake.is_set()
+    assert jobs.get("inventory-1")["status"] == "queued"
+
+
+def test_cancel_rejects_nonempty_body_and_unknown_inventory(tmp_path: Path) -> None:
+    client, _, csrf = _client(tmp_path)
+    headers = {"x-gitferry-csrf": csrf}
+    assert (
+        client.post(
+            "/api/v1/inventories/inventory-1/cancel", json={"extra": True}, headers=headers
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post("/api/v1/inventories/missing/cancel", json={}, headers=headers).status_code
+        == 404
+    )
+
+
 def test_post_rejects_unknown_fields_and_changed_intent_without_service_mutation(
     tmp_path: Path,
 ) -> None:
@@ -144,6 +184,11 @@ def test_get_and_document_persist_facts_and_are_no_store(tmp_path: Path, status:
     assert shown.status_code == 200
     assert shown.headers["cache-control"] == "no-store"
     assert shown.json()["document"] == result["document"]
+    assert [event["action"] for event in shown.json()["events"]] == [
+        "created",
+        "started",
+        status,
+    ]
     downloaded = client.get("/api/v1/inventories/inventory-1/document")
     if status == "blocked":
         assert downloaded.status_code == 200
@@ -187,6 +232,34 @@ def test_cli_create_list_show_document_and_run_next_share_durable_facts(
     created = json.loads(capsys.readouterr().out)
     assert created["status"] == "queued"
     assert jobs.get("inventory-1")["status"] == "queued"
+    assert (
+        main(
+            [
+                "inventories",
+                "cancel",
+                "--database",
+                str(database),
+                "--inventory-id",
+                "inventory-1",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["status"] == "cancelled"
+    assert (
+        main(
+            [
+                "inventories",
+                "resume",
+                "--database",
+                str(database),
+                "--inventory-id",
+                "inventory-1",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["status"] == "queued"
     assert main(["inventories", "list", "--database", str(database)]) == 0
     listed = json.loads(capsys.readouterr().out)
     assert listed == client.get("/api/v1/inventories").json()
@@ -196,6 +269,11 @@ def test_cli_create_list_show_document_and_run_next_share_durable_facts(
     )
     shown = json.loads(capsys.readouterr().out)
     assert shown["request"] == created["request"]
+    assert [event["action"] for event in shown["events"]] == [
+        "created",
+        "cancelled",
+        "resumed",
+    ]
     result = jobs.run_next(observe=lambda job: _document(job))
     assert result is not None and result["status"] == "ready"
     assert main(["inventories", "run-next", "--database", str(database)]) == 0

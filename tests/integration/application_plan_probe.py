@@ -17,6 +17,7 @@ from gitferry.package_archive import write_package_archive
 from gitferry.package_inventory import attach_inventory
 from support import (
     ADMIN,
+    COMPOSE,
     PACKAGE,
     ROOT,
     TARGET_URL,
@@ -26,6 +27,7 @@ from support import (
     api,
     docker_copy,
     docker_service_exec,
+    run,
 )
 
 REPOSITORY = "application-plan-lab/selected"
@@ -48,6 +50,10 @@ ASSERTIONS = frozenset(
         "metadata_omission_no_deletion",
         "metadata_drift_blocks_overwrite",
         "confirmed_restart_no_duplicates",
+        "cancel_structure_resume_same_plan_and_push_bundle_once",
+        "target_stage_hard_stops_reuse_confirmed_operations",
+        "cancel_after_confirmed_write_restart_resume_no_repeat",
+        "interrupted_write_unknown_parent_blocks_child_without_duplicate",
         "confirmed_repackage_no_duplicates",
         "crash_remote_post_accepted",
         "crash_restart_outcome_unknown",
@@ -277,12 +283,15 @@ def worker(
     *,
     target_object_id: str | None = None,
     target_issue_index: int | None = None,
+    cancel_after: str | None = None,
 ) -> dict[str, Any]:
     command = ["python", "/probe/plan_worker.py", mode, "--case", case]
     if target_object_id is not None:
         command.extend(["--target-object-id", target_object_id])
     if target_issue_index is not None:
         command.extend(["--target-issue-index", str(target_issue_index)])
+    if cancel_after is not None:
+        command.extend(["--cancel-after", cancel_after])
     result = docker_service_exec(
         "gitferry-b",
         command,
@@ -309,6 +318,75 @@ def write_events() -> list[dict[str, Any]]:
         for event in events()
         if event["method"] not in ("GET", "HEAD") and not event["path"].endswith("/git-upload-pack")
     ]
+
+
+def interrupt_application_container(
+    case: str, *, boundary: str = "interrupt-parent"
+) -> dict[str, Any]:
+    """Kill only the owned application container at an exact journal boundary."""
+    app_id = run([*COMPOSE, "ps", "-q", "gitferry-b"]).stdout.strip()
+    target_id = run([*COMPOSE, "ps", "-q", "target"]).stdout.strip()
+    if not app_id or not target_id:
+        raise ProbeFailure("isolated application or target container is missing")
+
+    def started(container: str) -> str:
+        return run(["docker", "inspect", "--format", "{{.State.StartedAt}}", container]).stdout
+
+    app_before, target_before = started(app_id), started(target_id)
+    command = [
+        *COMPOSE,
+        "exec",
+        "-T",
+        "gitferry-b",
+        "python",
+        "/probe/plan_worker.py",
+        "interrupt-parent" if boundary == "interrupt-parent" else "resume",
+        "--case",
+        case,
+    ]
+    if boundary != "interrupt-parent":
+        command.extend(["--pause-at", boundary])
+    marker = f"{REMOTE_ROOT}/{boundary.replace(':', '-')}.boundary"
+    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+        try:
+            checkpoint = docker_service_exec(
+                "gitferry-b",
+                ["sh", "-c", f"until test -s {marker}; do sleep .2; done"],
+                timeout=35,
+            )
+            if checkpoint.returncode or child.poll() is not None:
+                raise ProbeFailure("application did not stay alive at the accepted-write boundary")
+            run([*COMPOSE, "kill", "-s", "SIGKILL", "gitferry-b"], timeout=20)
+            exit_code = child.wait(timeout=15)
+        finally:
+            if child.poll() is None:
+                child.kill()
+    run([*COMPOSE, "start", "gitferry-b"], timeout=30)
+    return {
+        "checkpoint": json.loads(docker_service_exec("gitferry-b", ["cat", marker]).stdout),
+        "application_restarted": app_before != started(app_id),
+        "gitea_kept_running": target_before == started(target_id),
+        "process_exit_code": exit_code,
+    }
+
+
+def target_stage_stops() -> dict[str, Any]:
+    boundaries = {
+        "before:create_repository": f"/api/v1/orgs/{REPOSITORY.split('/')[0]}/repos",
+        "before:push_git_bundle": f"/{REPOSITORY}.git/git-receive-pack",
+        "confirmed:push_git_bundle": f"/{REPOSITORY}.git/git-receive-pack",
+        "before:create_issue": f"/api/v1/repos/{REPOSITORY}/issues",
+        "confirmed:create_comment": f"/api/v1/repos/{REPOSITORY}/issues/1/comments",
+    }
+    results = {}
+    for boundary, path in boundaries.items():
+        result = interrupt_application_container("initial", boundary=boundary)
+        results[boundary] = {
+            **result,
+            "path": path,
+            "requests_at_stop": sum(event["path"] == path for event in write_events()),
+        }
+    return results
 
 
 def qualify_metadata_create_recovery() -> dict[str, Any]:
@@ -551,13 +629,25 @@ def run_application_plan_probe() -> dict[str, Any]:
     docker_copy(cert, "gitferry-b:" + REMOTE_ROOT + "/trusted.pem")
     docker_copy(key, "gitferry-b:" + REMOTE_ROOT + "/trusted.key")
     control = api(TARGET_URL, "GET", "/repos/access-lab/control-private")
-    first = worker("initial")
+    stopped_plan = worker("initial", cancel_after="create_organization")["plan"]
+    stopped_writes = write_events()
+    stage_stops = target_stage_stops()
+    first = worker("resume")
     plan = first["plan"]
     if plan["status"] != "confirmed":
         # The plan stores only non-secret intents; retain useful bounded diagnostics.
         (WORK / "application-plan-failure.json").write_text(json.dumps(plan, indent=2))
         raise ProbeFailure(
             "Application plan did not confirm; inspect application-plan-failure.json"
+        )
+    confirmed_steps = {step["operation_id"]: step for step in plan["operations"]}
+    resumed_writes = write_events()
+    for stop in stage_stops.values():
+        operation = confirmed_steps[stop["checkpoint"]["operation_id"]]
+        stop["status_after_resume"] = operation["status"]
+        stop["target_global_id_after_resume"] = operation["target_global_id"]
+        stop["requests_after_resume"] = sum(
+            event["path"] == stop["path"] for event in resumed_writes
         )
     issue = api(TARGET_URL, "GET", f"/repos/{REPOSITORY}/issues/1")
     initial_comments = comments()
@@ -567,6 +657,43 @@ def run_application_plan_probe() -> dict[str, Any]:
     issue_assets = api(TARGET_URL, "GET", f"/repos/{REPOSITORY}/issues/1/assets")
     release_assets = api(TARGET_URL, "GET", f"/repos/{REPOSITORY}/releases/{release['id']}/assets")
     assertions = {
+        "target_stage_hard_stops_reuse_confirmed_operations": all(
+            proof["application_restarted"]
+            and proof["gitea_kept_running"]
+            and proof["process_exit_code"] == 137
+            and proof["requests_at_stop"] == int(boundary.startswith("confirmed:"))
+            and proof["checkpoint"]["status"]
+            in (
+                {"confirmed"}
+                if boundary.startswith("confirmed:")
+                else {"prepared", "blocked_parent"}
+            )
+            and proof["status_after_resume"] == "confirmed"
+            and proof["checkpoint"]["plan_id"] == plan["plan_id"]
+            and proof["checkpoint"]["plan_digest"] == plan["digest"]
+            and (
+                not boundary.startswith("confirmed:")
+                or proof["checkpoint"]["target_global_id"] == proof["target_global_id_after_resume"]
+            )
+            and proof["requests_after_resume"] == 1
+            for boundary, proof in stage_stops.items()
+        )
+        and len(stage_stops) == 5,
+        "cancel_structure_resume_same_plan_and_push_bundle_once": (
+            stopped_plan["status"] == "cancelled"
+            and stopped_plan["plan_id"] == plan["plan_id"]
+            and stopped_plan["digest"] == plan["digest"]
+            and sum(
+                step["operation_type"] == "create_organization" and step["status"] == "confirmed"
+                for step in stopped_plan["operations"]
+            )
+            == 1
+            and [(event["method"], event["path"]) for event in stopped_writes]
+            == [("POST", "/api/v1/orgs")]
+            and [event["path"] for event in write_events() if event["path"] == "/api/v1/orgs"]
+            == ["/api/v1/orgs"]
+            and sum(event["path"].endswith("/git-receive-pack") for event in write_events()) == 1
+        ),
         "structure_bundle_and_metadata_confirmed": all(
             step["status"] == "confirmed" for step in plan["operations"]
         )
@@ -614,7 +741,16 @@ def run_application_plan_probe() -> dict[str, Any]:
         ).content
         == RELEASE_ASSET,
     }
-    details: dict[str, Any] = {}
+    details: dict[str, Any] = {
+        "target_stage_stops": stage_stops,
+        "target_stage_resumed_plan": {"plan_id": plan["plan_id"], "digest": plan["digest"]},
+        "provisioning_restart": {
+            "plan_id": stopped_plan["plan_id"],
+            "stopped_status": stopped_plan["status"],
+            "resumed_status": plan["status"],
+            "writes_at_stop": stopped_writes,
+        },
+    }
     before = events()
     catalog = worker("browse")
     assertions["source_catalog_lists_real_organization_and_repository_without_writes"] = (
@@ -633,6 +769,132 @@ def run_application_plan_probe() -> dict[str, Any]:
         and len(api(TARGET_URL, "GET", f"/repos/{REPOSITORY}/issues/1/assets")) == 1
         and len(api(TARGET_URL, "GET", f"/repos/{REPOSITORY}/releases/{release['id']}/assets")) == 1
     )
+    cancel_case = "cancel-safe"
+    cancel_before = events()
+    cancel_writes_before = write_events()
+    cancel_issue_ids = {
+        item["id"] for item in api(TARGET_URL, "GET", f"/repos/{REPOSITORY}/issues")
+    }
+    cancelled = worker("cancel-after-write", cancel_case)["plan"]
+    cancel_after_first_write = events()
+    cancel_writes_after_first = write_events()
+    cancelled_issue = next(
+        item
+        for item in api(TARGET_URL, "GET", f"/repos/{REPOSITORY}/issues")
+        if item["id"] not in cancel_issue_ids
+    )
+    confirmed_at_cancel = next(
+        step for step in cancelled["operations"] if step["operation_type"] == "create_issue"
+    )
+    no_comment_during_cancel = not any(
+        event["method"] == "POST"
+        and event["path"].endswith(f"/issues/{cancelled_issue['number']}/comments")
+        for event in cancel_after_first_write[len(cancel_before) :]
+    )
+    resumed_cancel = worker("resume", cancel_case)["plan"]
+    cancel_writes_after_resume = write_events()
+    cancel_comments = [
+        item
+        for item in api(
+            TARGET_URL,
+            "GET",
+            f"/repos/{REPOSITORY}/issues/{cancelled_issue['number']}/comments",
+        )
+        if item["body"] == "boundary-proof-cancel"
+    ]
+    assertions["cancel_after_confirmed_write_restart_resume_no_repeat"] = (
+        cancelled["status"] == "cancelled"
+        and confirmed_at_cancel["status"] == "confirmed"
+        and confirmed_at_cancel["target_global_id"] == str(cancelled_issue["id"])
+        and no_comment_during_cancel
+        and resumed_cancel["status"] == "confirmed"
+        and next(
+            step
+            for step in resumed_cancel["operations"]
+            if step["operation_type"] == "create_issue"
+        )["target_global_id"]
+        == str(cancelled_issue["id"])
+        and len(cancel_comments) == 1
+        and len(cancel_writes_after_first) == len(cancel_writes_before) + 1
+        and len(cancel_writes_after_resume) == len(cancel_writes_after_first) + 1
+        and sum(
+            event["method"] == "POST" and event["path"] == f"/api/v1/repos/{REPOSITORY}/issues"
+            for event in cancel_writes_after_resume[len(cancel_writes_before) :]
+        )
+        == 1
+        and sum(
+            event["method"] == "POST"
+            and event["path"].endswith(f"/issues/{cancelled_issue['number']}/comments")
+            for event in cancel_writes_after_resume[len(cancel_writes_before) :]
+        )
+        == 1
+    )
+    details["cancel_restart"] = {
+        "cancelled_plan_status": cancelled["status"],
+        "resumed_plan_status": resumed_cancel["status"],
+        "confirmed_issue_id": str(cancelled_issue["id"]),
+        "issue_create_write_count": sum(
+            event["method"] == "POST" and event["path"] == f"/api/v1/repos/{REPOSITORY}/issues"
+            for event in cancel_writes_after_resume[len(cancel_writes_before) :]
+        ),
+        "comment_create_write_count": sum(
+            event["method"] == "POST"
+            and event["path"].endswith(f"/issues/{cancelled_issue['number']}/comments")
+            for event in cancel_writes_after_resume[len(cancel_writes_before) :]
+        ),
+        "final_comment_ids": [str(item["id"]) for item in cancel_comments],
+    }
+    interrupted_parent_case = "interrupted-parent"
+    issue_ids_before_interrupt = {
+        item["id"] for item in api(TARGET_URL, "GET", f"/repos/{REPOSITORY}/issues")
+    }
+    writes_before_interrupt = write_events()
+    interruption = interrupt_application_container(interrupted_parent_case)
+    writes_after_interrupt = write_events()
+    interrupted_issue = next(
+        item
+        for item in api(TARGET_URL, "GET", f"/repos/{REPOSITORY}/issues")
+        if item["id"] not in issue_ids_before_interrupt
+    )
+    interrupted_restart = worker("resume", interrupted_parent_case)["plan"]
+    unknown_parent = next(
+        step for step in interrupted_restart["operations"] if step["status"] == "outcome_unknown"
+    )
+    blocked_child = next(
+        step for step in interrupted_restart["operations"] if step["status"] == "blocked_parent"
+    )
+    writes_after_interrupted_restart = write_events()
+    assertions["interrupted_write_unknown_parent_blocks_child_without_duplicate"] = (
+        interrupted_restart["status"] == "blocked"
+        and interruption["application_restarted"]
+        and interruption["gitea_kept_running"]
+        and interruption["process_exit_code"] != 0
+        and unknown_parent["operation_type"] == "create_issue"
+        and unknown_parent["target_global_id"] is None
+        and blocked_child["operation_type"] == "create_comment"
+        and unknown_parent["operation_id"]
+        in interrupted_restart["document"]["dependencies"][blocked_child["operation_id"]]
+        and len(writes_after_interrupt) == len(writes_before_interrupt) + 1
+        and writes_after_interrupt[-1]["method"] == "POST"
+        and writes_after_interrupt[-1]["path"] == f"/api/v1/repos/{REPOSITORY}/issues"
+        and interrupted_issue["title"] == "Boundary proof interrupted"
+        and writes_after_interrupted_restart == writes_after_interrupt
+        and api(
+            TARGET_URL,
+            "GET",
+            f"/repos/{REPOSITORY}/issues/{interrupted_issue['number']}/comments",
+        )
+        == []
+    )
+    details["interrupted_parent"] = {
+        **interruption,
+        "remote_issue_id": str(interrupted_issue["id"]),
+        "parent_status": unknown_parent["status"],
+        "child_status": blocked_child["status"],
+        "remote_writes_before_restart": len(writes_after_interrupt) - len(writes_before_interrupt),
+        "remote_writes_during_restart": len(writes_after_interrupted_restart)
+        - len(writes_after_interrupt),
+    }
     before_repackage_writes = write_events()
     repackaged = worker("confirmed-repackage")
     repackage_writes = write_events()[len(before_repackage_writes) :]

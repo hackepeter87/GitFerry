@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import stat
 import uuid
 from collections.abc import Callable, Mapping
@@ -22,7 +23,7 @@ from gitferry.package_archive import (
 )
 from gitferry.package_trust import configured_signing_key
 from gitferry.runtime import RuntimePaths, RuntimeStorageError, validate_data_mount
-from gitferry.source_exports import SourceExportConflict, SourceExports
+from gitferry.source_exports import SourceExportCancelled, SourceExportConflict, SourceExports
 from gitferry.state_codec import now
 from gitferry.state_store import StateStore
 from gitferry.storage_capacity import (
@@ -53,6 +54,38 @@ class SourceExportJobs:
             references,
             require_transport_trust=require_signing,
             capacity_check=capacity_check,
+            check_cancellation=self._check_cancellation,
+        )
+
+    def _check_cancellation(self, export_id: str) -> None:
+        with self.state.read_connection() as connection:
+            row = connection.execute(
+                "SELECT cancel_requested FROM source_export_deliveries WHERE export_id=?",
+                (export_id,),
+            ).fetchone()
+        if row is not None and row["cancel_requested"]:
+            raise SourceExportCancelled()
+
+    @staticmethod
+    def _finish_cancelled(
+        connection: sqlite3.Connection, export_id: str, error_code: str | None = None
+    ) -> None:
+        timestamp = now()
+        # Preserve a crash-left candidate digest for publication recovery.
+        connection.execute(
+            "UPDATE source_exports SET status='prepared',updated_at=? "
+            "WHERE export_id=? AND status='capturing'",
+            (timestamp, export_id),
+        )
+        connection.execute(
+            "UPDATE source_export_deliveries SET status='cancelled',error_code=?,updated_at=? "
+            "WHERE export_id=?",
+            (error_code, timestamp, export_id),
+        )
+        connection.execute(
+            "INSERT INTO source_export_events(export_id,action,created_at) "
+            "VALUES (?,'cancelled',?)",
+            (export_id, timestamp),
         )
 
     def _check_archive_capacity(
@@ -66,6 +99,14 @@ class SourceExportJobs:
         if not report.fits:
             raise CapacityShortfallError(report)
 
+    def _verify_archive_candidate(self, path: Path, candidate: sqlite3.Row) -> tuple[int, str]:
+        if self.require_signing and candidate["signer_key_id"] is None:
+            raise ArchiveTrustError("legacy download requires a new signed export")
+        digest, size = candidate["candidate_digest"], candidate["archive_size"]
+        if digest is None or size is None or _digest(path, limit=size) != (size, digest):
+            raise SourceExportConflict("saved archive lacks matching local evidence")
+        return size, digest
+
     def get(self, export_id: str) -> dict[str, Any]:
         capture = self.exports.get(export_id)
         with self.state.read_connection() as connection:
@@ -76,6 +117,8 @@ class SourceExportJobs:
             **capture,
             "capture_status": capture["status"],
             "status": delivery["status"] if delivery else "prepared",
+            "cancel_requested": bool(delivery and delivery["cancel_requested"]),
+            "publish_started": bool(delivery and delivery["publish_started"]),
             "archive_sha256": delivery["archive_sha256"] if delivery else None,
             "archive_size": delivery["archive_size"] if delivery else None,
             "signer_key_id": delivery["signer_key_id"] if delivery else None,
@@ -100,9 +143,9 @@ class SourceExportJobs:
         # A crash between prepare and queue leaves visible unqueued intent, never
         # an implicitly authorized background task. Repeating this ID is safe.
         self.exports.prepare(request, export_id=export_id)
-        return self.queue(export_id)
+        return self.queue(export_id, resume=False)
 
-    def queue(self, export_id: str) -> dict[str, Any]:
+    def queue(self, export_id: str, *, resume: bool = True) -> dict[str, Any]:
         capture = self.exports.get(export_id)
         if capture["status"] != "captured":
             self.exports._check_local(export_id)
@@ -117,11 +160,58 @@ class SourceExportJobs:
                     "VALUES (?,'queued',?,?)",
                     (export_id, timestamp, timestamp),
                 )
-            elif row["status"] == "failed":
+            elif resume and row["status"] in ("failed", "cancelled"):
+                timestamp = now()
                 connection.execute(
                     "UPDATE source_export_deliveries SET status='queued',error_code=NULL,"
+                    "cancel_requested=0,publish_started=0,updated_at=? WHERE export_id=?",
+                    (timestamp, export_id),
+                )
+                if row["status"] == "cancelled":
+                    connection.execute(
+                        "INSERT INTO source_export_events(export_id,action,created_at) "
+                        "VALUES (?,'resumed',?)",
+                        (export_id, timestamp),
+                    )
+        return self.get(export_id)
+
+    def cancel(self, export_id: str) -> dict[str, Any]:
+        capture = self.exports.get(export_id)
+        with self.state.transaction() as connection:
+            row = connection.execute(
+                "SELECT status,cancel_requested,publish_started FROM source_export_deliveries "
+                "WHERE export_id=?",
+                (export_id,),
+            ).fetchone()
+            timestamp = now()
+            if row is None:
+                if capture["status"] == "capturing":
+                    raise SourceExportConflict("the standalone source process owns this capture")
+                status = "cancelled"
+                connection.execute(
+                    "INSERT INTO source_export_deliveries "
+                    "(export_id,status,cancel_requested,created_at,updated_at) "
+                    "VALUES (?,'cancelled',1,?,?)",
+                    (export_id, timestamp, timestamp),
+                )
+            elif (
+                row["status"] in ("queued", "running")
+                and not row["cancel_requested"]
+                and not row["publish_started"]
+            ):
+                status = "cancelled" if row["status"] == "queued" else "running"
+                connection.execute(
+                    "UPDATE source_export_deliveries SET status=?,cancel_requested=1,"
                     "updated_at=? WHERE export_id=?",
-                    (now(), export_id),
+                    (status, timestamp, export_id),
+                )
+            else:
+                status = None
+            if status is not None:
+                action = "cancelled" if status == "cancelled" else "cancel_requested"
+                connection.execute(
+                    "INSERT INTO source_export_events(export_id,action,created_at) VALUES (?,?,?)",
+                    (export_id, action, timestamp),
                 )
         return self.get(export_id)
 
@@ -168,33 +258,33 @@ class SourceExportJobs:
                     "updated_at=? WHERE export_id=?",
                     (now(), export_id),
                 )
+            unpublished: Path | None = None
             try:
+                self._check_cancellation(export_id)
                 directory = self._directory(export_id, create=True)
                 archive = directory / "package.zip"
-                signing_key = (
-                    configured_signing_key()
-                    if self.require_signing and not archive.exists()
-                    else None
-                )
-                self.exports._run_owned(export_id)
                 with self.state.read_connection() as connection:
                     candidate = connection.execute(
-                        "SELECT candidate_digest,archive_size,signer_key_id "
+                        "SELECT candidate_digest,archive_size,signer_key_id,publish_started "
                         "FROM source_export_deliveries WHERE export_id=?",
                         (export_id,),
                     ).fetchone()
+                staging = directory / "candidate.zip"
+                signing_key = (
+                    configured_signing_key()
+                    if self.require_signing
+                    and not archive.exists()
+                    and not candidate["publish_started"]
+                    else None
+                )
+                self.exports._run_owned(export_id)
+                self._check_cancellation(export_id)
                 if archive.exists() or archive.is_symlink():
-                    if self.require_signing and candidate[2] is None:
-                        raise ArchiveTrustError("legacy download requires a new signed export")
-                    if candidate[0] is None or candidate[1] is None:
-                        raise SourceExportConflict("published archive lacks local evidence")
-                    size, digest = _digest(archive, limit=candidate[1])
-                    if (digest, size) != (candidate[0], candidate[1]):
-                        raise SourceExportConflict(
-                            "published archive lacks matching local evidence"
-                        )
+                    size, digest = self._verify_archive_candidate(archive, candidate)
+                elif candidate["publish_started"]:
+                    size, digest = self._verify_archive_candidate(staging, candidate)
+                    _publish_file(staging, archive)
                 else:
-                    staging = directory / "candidate.zip"
                     # Only fixed, application-owned staging paths are disposable.
                     for leftover in [staging, *directory.glob(".candidate.zip.*.part")]:
                         if leftover.is_symlink() or (leftover.exists() and not leftover.is_file()):
@@ -212,23 +302,39 @@ class SourceExportJobs:
                         signing_key=signing_key,
                         artifact=artifact,
                     )
+                    unpublished = staging
                     size, digest = _digest(staging)
                     signer = key_id(signing_key.public_key()) if signing_key is not None else None
                     with self.state.transaction() as connection:
-                        connection.execute(
+                        changed = connection.execute(
                             "UPDATE source_export_deliveries SET candidate_digest=?,archive_size=?,"
-                            "signer_key_id=?,updated_at=? WHERE export_id=?",
+                            "signer_key_id=?,publish_started=1,updated_at=? "
+                            "WHERE export_id=? AND cancel_requested=0",
                             (digest, size, signer, now(), export_id),
-                        )
+                        ).rowcount
+                        if not changed:
+                            raise SourceExportCancelled()
                     _publish_file(staging, archive)
                 if after_publish_hook is not None:
                     after_publish_hook()
                 with self.state.transaction() as connection:
-                    connection.execute(
+                    changed = connection.execute(
                         "UPDATE source_export_deliveries SET status='ready',archive_sha256=?,"
-                        "archive_size=?,updated_at=? WHERE export_id=?",
+                        "archive_size=?,cancel_requested=0,publish_started=0,updated_at=? "
+                        "WHERE export_id=? AND cancel_requested=0",
                         (digest, size, now(), export_id),
-                    )
+                    ).rowcount
+                    if not changed:
+                        self._finish_cancelled(connection, export_id)
+            except SourceExportCancelled:
+                cleanup_error = None
+                if unpublished is not None:
+                    try:
+                        unpublished.unlink(missing_ok=True)
+                    except OSError:
+                        cleanup_error = "export-storage-unavailable"
+                with self.state.transaction() as connection:
+                    self._finish_cancelled(connection, export_id, cleanup_error)
             except Exception as exc:
                 code = "export-delivery-not-confirmed"
                 if isinstance(exc, ArchiveTrustError):
@@ -240,11 +346,14 @@ class SourceExportJobs:
                 elif isinstance(exc, GitStorageUnavailable):
                     code = "export-git-storage-failed"
                 with self.state.transaction() as connection:
-                    connection.execute(
+                    changed = connection.execute(
                         "UPDATE source_export_deliveries SET status='failed',"
-                        "error_code=?,updated_at=? WHERE export_id=?",
+                        "error_code=?,publish_started=0,updated_at=? "
+                        "WHERE export_id=? AND cancel_requested=0",
                         (code, now(), export_id),
-                    )
+                    ).rowcount
+                    if not changed:
+                        self._finish_cancelled(connection, export_id, code)
         return self.get(export_id)
 
     def open_download(self, export_id: str) -> tuple[BinaryIO, dict[str, Any]]:

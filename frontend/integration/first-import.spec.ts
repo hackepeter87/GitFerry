@@ -1,6 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page, type Locator } from "@playwright/test";
 import { readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 
 import { inventoryPollAttempt } from "./inventory-poll";
 
@@ -65,9 +66,9 @@ async function checkReturnDesktop(page: Page): Promise<void> {
   if (original) await page.setViewportSize(original);
 }
 
-function record(value: Record<string, unknown>): void {
+function record(value: Record<string, unknown> & { status?: never }): void {
   if (!evidencePath) throw new Error("browser evidence path is required");
-  writeFileSync(evidencePath, JSON.stringify({ status: "passed", secure_session: secureSessionChecked, keyboard_interactions: keyboardInteractions, ...value }));
+  writeFileSync(evidencePath, JSON.stringify({ ...value, status: "passed", secure_session: secureSessionChecked, keyboard_interactions: keyboardInteractions }));
 }
 
 async function login(page: Page): Promise<void> {
@@ -94,9 +95,7 @@ async function intake(page: Page): Promise<import("@playwright/test").Locator> {
   return panel;
 }
 
-test("phase1 receives the actual source archive without admitting identities", async ({ page }) => {
-  if (!archive) throw new Error("actual archive is required");
-  await login(page);
+async function approvePackageTarget(page: Page): Promise<void> {
   // A portable, non-secret target configuration is imported via the normal UI.
   // Its locally known installation key matches the source's explicitly selected recipient.
   const configuration = { format: "gitferry-connections", version: 1, profiles: [{
@@ -111,6 +110,12 @@ test("phase1 receives the actual source archive without admitting identities", a
   page.once("dialog", (dialog) => dialog.accept());
   await activate(page, card.getByRole("button", { name: "Test connection" }));
   await expect(card.locator(".state")).toHaveText("Approved");
+}
+
+test("phase1 receives the actual source archive without admitting identities", async ({ page }) => {
+  if (!archive) throw new Error("actual archive is required");
+  await login(page);
+  await approvePackageTarget(page);
   await page.getByLabel("Package archive (.zip)").setInputFiles(archive);
   await activate(page, page.getByRole("button", { name: "Send package" }));
   await expect(page.locator(".package-row .package-status")).toHaveText("Ready for review", { timeout: 30_000 });
@@ -120,9 +125,104 @@ test("phase1 receives the actual source archive without admitting identities", a
   record({ uploaded: true, upload_id: uploadId });
 });
 
-test("phase0 selects an approved repository and downloads its export", async ({ page }) => {
-  if (!sourceDownload) throw new Error("source download path is required");
+test("cancel-upload requests a durable stop after receipt of the actual archive", async ({ page }) => {
+  if (!archive) throw new Error("actual archive is required");
   await login(page);
+  await approvePackageTarget(page);
+  await page.getByLabel("Package archive (.zip)").setInputFiles(archive);
+  const completed = page.waitForResponse((response) =>
+    response.request().method() === "PUT" && /\/api\/v1\/package-uploads\/[^/]+$/.test(new URL(response.url()).pathname));
+  await activate(page, page.getByRole("button", { name: "Send package" }));
+  let receipt: { upload_id: string; archive_sha256: string | null } | undefined;
+  await expect.poll(async () => {
+    const response = await page.request.get("/api/v1/package-uploads");
+    expect(response.ok()).toBeTruthy();
+    const uploads = await response.json();
+    expect(uploads.length).toBeLessThanOrEqual(1);
+    receipt = uploads[0];
+    return receipt?.archive_sha256;
+  }).toMatch(/^[a-f0-9]{64}$/);
+  if (!receipt) throw new Error("durable upload receipt not found");
+  const cancelResponse = page.waitForResponse((response) =>
+    response.request().method() === "POST" && new URL(response.url()).pathname.endsWith(`/package-uploads/${receipt?.upload_id}/cancel`));
+  await activate(page, page.getByRole("button", { name: "Cancel upload", exact: true }));
+  const stop = await cancelResponse;
+  expect(stop.ok()).toBeTruthy();
+  expect(await stop.json()).toMatchObject({
+    upload_id: receipt.upload_id, archive_sha256: receipt.archive_sha256, error_code: "upload-cancelled",
+  });
+  const put = await completed;
+  expect([200, 409]).toContain(put.status());
+  record({ upload_id: receipt.upload_id, archive_sha256: receipt.archive_sha256 });
+});
+
+test("resume-upload resumes the same archive after restart without another PUT", async ({ page }) => {
+  await login(page);
+  const row = page.locator(".package-row");
+  await expect(row).toHaveCount(1);
+  await expect(row.locator(".package-status")).toHaveText("Cancelled");
+  const uploadId = (await row.locator("strong").innerText()).trim();
+  await activate(page, row);
+  const additionalPuts: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "PUT" && new URL(request.url()).pathname.startsWith("/api/v1/package-uploads/")) {
+      additionalPuts.push(request.method());
+    }
+  });
+  const resumed = page.waitForResponse((response) =>
+    response.request().method() === "POST" && new URL(response.url()).pathname.endsWith(`/package-uploads/${uploadId}/resume`));
+  await activate(page, page.getByRole("button", { name: /^(Restart|Resume) validation$/ }));
+  const response = await resumed;
+  expect(response.ok()).toBeTruthy();
+  const receipt = await response.json();
+  expect(receipt.upload_id).toBe(uploadId);
+  await expect(row.locator(".package-status")).toHaveText("Ready for review", { timeout: 30_000 });
+  await expect(row).toHaveCount(1);
+  expect(additionalPuts).toEqual([]);
+  record({ uploaded: true, upload_id: uploadId, archive_sha256: receipt.archive_sha256, additional_puts: 0 });
+});
+
+test("crash-upload-start resumes the same receipt and records no new archive PUT", async ({ page }) => {
+  await login(page);
+  const row = page.locator(".package-row");
+  await expect(row).toHaveCount(1);
+  const uploadId = (await row.locator("strong").innerText()).trim();
+  await activate(page, row);
+  const puts: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "PUT" && new URL(request.url()).pathname.startsWith("/api/v1/package-uploads/")) puts.push(request.method());
+  });
+  const receipt = await (await page.request.get(`/api/v1/package-uploads/${uploadId}`)).json();
+  const resumed = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname.endsWith(`/package-uploads/${uploadId}/resume`));
+  await activate(page, page.getByRole("button", { name: /^(Restart|Resume) validation$/ }));
+  await resumed;
+  expect(receipt.upload_id).toBe(uploadId);
+  expect(puts).toEqual([]);
+  record({ upload_id: uploadId, archive_sha256: receipt.archive_sha256, additional_puts: puts.length });
+});
+
+test("crash-upload-recover completes the same archive receipt after restart", async ({ page }) => {
+  await login(page);
+  const uploadId = process.env.GITFERRY_INTEGRATION_UPLOAD_ID;
+  if (!uploadId) throw new Error("interrupted upload ID is required");
+  const row = page.locator(".package-row").filter({ hasText: uploadId });
+  await expect(row).toHaveCount(1);
+  await activate(page, row);
+  const puts: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "PUT" && new URL(request.url()).pathname.startsWith("/api/v1/package-uploads/")) puts.push(request.method());
+  });
+  const resumed = page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith(`/package-uploads/${uploadId}/resume`));
+  await activate(page, page.getByRole("button", { name: /^(Restart|Resume) validation$/ }));
+  const response = await resumed;
+  expect(response.ok()).toBeTruthy();
+  await expect(row.locator(".package-status")).toHaveText("Ready for review", { timeout: 60_000 });
+  const receipt = await (await page.request.get(`/api/v1/package-uploads/${uploadId}`)).json();
+  expect(puts).toEqual([]);
+  record({ uploaded: true, upload_id: uploadId, archive_sha256: receipt.archive_sha256, status_after: receipt.status, additional_puts: puts.length });
+});
+
+async function selectExportScope(page: Page): Promise<void> {
   await choose(page, page.getByLabel("Source connection"), "source");
   await expect(page.getByLabel("Organization", { exact: true })).toBeVisible();
   await choose(page, page.getByLabel("Organization", { exact: true }), "source-export-lab");
@@ -138,11 +238,67 @@ test("phase0 selects an approved repository and downloads its export", async ({ 
   await check(page, page.getByLabel("Include labels and issue label assignments"));
   await check(page, page.getByLabel("Include releases and release assets"));
   await check(page, page.getByLabel("Include issue and comment attachments"));
+}
+
+test("cancel-inventory-start queues the selected inventory", async ({ page }) => {
+  await login(page);
+  await selectExportScope(page);
   const inventoryQueuedResponse = page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/v1/inventories");
   await activate(page, page.getByRole("button", { name: "Inspect selected content" }));
   const inventoryQueued = await inventoryQueuedResponse;
   expect(inventoryQueued.ok()).toBeTruthy();
   const inventoryId = (await inventoryQueued.json()).inventory_id;
+  record({ inventory_id: inventoryId });
+});
+
+test("crash-inventory-start leaves one durable selected inventory", async ({ page }) => {
+  await login(page);
+  await selectExportScope(page);
+  const queued = page.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname === "/api/v1/inventories");
+  await activate(page, page.getByRole("button", { name: "Inspect selected content" }));
+  const response = await queued;
+  expect(response.ok()).toBeTruthy();
+  const inventoryId = (await response.json()).inventory_id as string;
+  record({ inventory_id: inventoryId });
+});
+
+test("crash-inventory-recover observes the same inventory after restart", async ({ page }) => {
+  await login(page);
+  const id = process.env.GITFERRY_INTEGRATION_INVENTORY_ID;
+  if (!id) throw new Error("interrupted inventory ID is required");
+  let state: Record<string, unknown> = {};
+  await expect.poll(async () => {
+    state = await (await page.request.get(`/api/v1/inventories/${id}`)).json();
+    return state.status;
+  }, { timeout: 120_000, intervals: [1000, 2000, 5000] }).toBe("ready");
+  const events = state.events as Array<{ action: string }>;
+  expect(events.map((event) => event.action)).toContain("recovered");
+  record({ inventory_id: id, events: events.map((event) => event.action) });
+});
+
+test("cancel-inventory-apply stops a running inventory", async ({ page }) => {
+  await login(page);
+  await choose(page, page.getByLabel("Source connection"), "source");
+  const row = page.locator(".inventory-row");
+  await expect(row).toHaveCount(1);
+  const id = (await row.locator("strong").innerText()).trim();
+  await activate(page, row);
+  await activate(page, page.getByRole("button", { name: "Cancel inventory" }));
+  await expect(row.locator(".inventory-status")).toHaveText("Cancelled");
+  const current = await (await page.request.get(`/api/v1/inventories/${id}`)).json();
+  expect(current).toMatchObject({ status: "cancelled", cancel_requested: true, document: null });
+  record({ inventory_id: id, status_after_cancel: current.status });
+});
+
+test("cancel-export-start resumes inventory and queues its export", async ({ page }) => {
+  await login(page);
+  await selectExportScope(page);
+  const inventory = page.locator(".inventory-row");
+  await expect(inventory).toHaveCount(1);
+  await expect(inventory.locator(".inventory-status")).toHaveText("Cancelled");
+  const inventoryId = (await inventory.locator("strong").innerText()).trim();
+  await activate(page, inventory);
+  await activate(page, page.getByRole("button", { name: "Resume inventory" }));
   let inventoryState: Record<string, unknown> = {};
   await expect.poll(async () => {
     const attempt = await inventoryPollAttempt<Record<string, unknown>>(
@@ -169,20 +325,79 @@ test("phase0 selects an approved repository and downloads its export", async ({ 
   expect(queuedJob.request.include_lfs).toBe(true);
   expect(queuedJob.request.include_wiki).toBe(true);
   expect(queuedJob.request.inventory_digest).toMatch(/^[0-9a-f]{64}$/);
-  const row = page.locator(".export-list li").last();
+  record({ inventory_reviewed: true, inventory_request_version: queuedJob.request.version,
+    inventory_id: queuedJob.request.inventory_id, inventory_digest: queuedJob.request.inventory_digest,
+    queue_status: queuedJob.status, export_id: queuedJob.export_id });
+});
+
+test("cancel-export-apply stops after durable capture and before ZIP publication", async ({ page }) => {
+  await login(page);
+  const row = page.locator(".export-list li");
+  await expect(row).toHaveCount(1);
+  await activate(page, row.getByRole("button", { name: "Cancel export" }));
+  await expect(row.locator(".export-status")).toHaveText("cancelled");
+  await expect(row.getByRole("link", { name: "Download archive" })).toHaveCount(0);
+  record({ status_after_cancel: "cancelled" });
+});
+
+test("crash-export-start resumes the existing captured export", async ({ page }) => {
+  await login(page);
+  const row = page.locator(".export-list li");
+  await expect(row).toHaveCount(1);
+  const id = (await row.locator("strong").innerText()).trim();
+  await activate(page, row.getByRole("button", { name: "Resume this export" }));
+  record({ export_id: id });
+});
+
+test("crash-export-recover delivers the same export after restart", async ({ page }) => {
+  await login(page);
+  const id = process.env.GITFERRY_INTEGRATION_EXPORT_ID;
+  if (!id) throw new Error("interrupted export ID is required");
+  const row = page.locator(".export-list li").filter({ hasText: id });
+  await expect(row).toHaveCount(1);
+  await expect(row.locator(".export-status")).toHaveText("ready", { timeout: 60_000 });
+  const downloadPromise = page.waitForEvent("download");
+  const downloadResponsePromise = page.waitForResponse((response) => response.url().includes(`/api/v1/exports/${id}/download`));
+  await activate(page, row.getByRole("link", { name: "Download archive" }));
+  const download = await downloadPromise;
+  const downloadResponse = await downloadResponsePromise;
+  if (!sourceDownload) throw new Error("source download path is required");
+  await download.saveAs(sourceDownload);
+  const delivery = await (await page.request.get(`/api/v1/exports/${id}`)).json();
+  const downloadedSha256 = createHash("sha256").update(readFileSync(sourceDownload)).digest("hex");
+  record({ export_id: id, downloaded: true, capture_status: delivery.capture_status,
+    status_after: delivery.status, package_digest: delivery.package_digest,
+    archive_sha256: downloadResponse.headers()["x-archive-sha256"],
+    downloaded_sha256: downloadedSha256 });
+});
+
+test("phase0 resumes the same export after restart and downloads the archive", async ({ page }) => {
+  if (!sourceDownload) throw new Error("source download path is required");
+  await login(page);
+  const row = page.locator(".export-list li");
+  await expect(row).toHaveCount(1);
+  if (await row.locator(".export-status").innerText() === "cancelled") {
+    const queued = page.waitForResponse((response) =>
+      response.request().method() === "POST" && /^\/api\/v1\/exports\/[^/]+\/queue$/.test(new URL(response.url()).pathname));
+    await activate(page, row.getByRole("button", { name: "Resume this export" }));
+    const response = await queued;
+    expect(response.ok()).toBeTruthy();
+    expect((await response.json()).export_id).toBe((await row.locator("strong").innerText()).trim());
+  }
   await expect(row.locator(".export-status")).toHaveText("ready", { timeout: 60_000 });
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
   const downloadPromise = page.waitForEvent("download");
   const responsePromise = page.waitForResponse((response) => response.url().includes("/api/v1/exports/") && response.url().endsWith("/download"));
   await activate(page, row.getByRole("link", { name: "Download archive" }));
   const download = await downloadPromise;
-  const response = await responsePromise;
+  const downloadResponse = await responsePromise;
   await download.saveAs(sourceDownload);
-  record({ inventory_reviewed: true, inventory_request_version: queuedJob.request.version,
-    inventory_id: queuedJob.request.inventory_id, inventory_digest: queuedJob.request.inventory_digest,
+  const delivery = await (await page.request.get(`/api/v1/exports/${(await row.locator("strong").innerText()).trim()}`)).json();
+  record({ inventory_reviewed: true, inventory_request_version: delivery.request.version,
+    inventory_id: delivery.request.inventory_id, inventory_digest: delivery.request.inventory_digest,
     source_capture: true, selected_repository: "source-export-lab/selected", downloaded: true,
-    queue_status: queuedJob.status, export_id: queuedJob.export_id, download_header_sha256: response.headers()["x-archive-sha256"],
-    download_header_bytes: Number(response.headers()["content-length"]) });
+    queue_status: delivery.status, export_id: delivery.export_id, download_header_sha256: downloadResponse.headers()["x-archive-sha256"],
+    download_header_bytes: Number(downloadResponse.headers()["content-length"]) });
 });
 
 type PlanPreparationOptions = { structureOnly?: boolean; identityAdmin?: boolean };
@@ -477,7 +692,7 @@ test("phase6 reopens and approves restored directory conflicts", async ({ page }
     await expect(card).toContainText("Target directory evidence");
   }
   expect(keyboardInteractions).toBeGreaterThan(0);
-  record({ status: "passed", explicit_review: bindings.length, persisted_approved: bindings.length });
+  record({ explicit_review: bindings.length, persisted_approved: bindings.length });
 });
 
 test("return-export downloads the joint archive from the isolated B browser", async ({ page }) => {

@@ -22,6 +22,7 @@ from gitferry.operations import OperationExecutor
 from gitferry.package_admission import PackageAdmissionConflict, PackageAdmissions
 from gitferry.package_archive import receive_package_archive, write_package_archive
 from gitferry.package_selection import build_package_selection
+from gitferry.package_uploads import PackageUploads, UploadCancelled
 from gitferry.runtime import RuntimePaths
 from gitferry.source_package import build_return_package
 from gitferry.state_migrations import MIGRATIONS, SCHEMA_VERSION
@@ -169,6 +170,34 @@ def test_review_rolls_back_and_receipt_preserves_facts_without_local_authority(
         ).fetchone()
     assert admit(service, ref)["replay"]
     assert counts(service) == after
+
+
+def test_cancel_after_publication_blocks_admission_until_upload_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = received(tmp_path, monkeypatch)
+    upload_id = "managed-upload"
+    archive = (tmp_path / "transfer.tar").read_bytes()
+    uploads = PackageUploads(service.state, service.paths)
+    with uploads.receiving(upload_id, len(archive)) as sink:
+        sink.write(archive)
+        with pytest.raises(UploadCancelled):
+            sink.finish(after_publish_hook=lambda: uploads.cancel(upload_id))
+
+    published = inspect_package(service.paths.package_directory / upload_id)
+    before = counts(service)
+    with pytest.raises(PackageAdmissionConflict, match="resume upload validation"):
+        service.review(upload_id, target_instance_key="b", profile_revision=1)
+    with pytest.raises(PackageAdmissionConflict, match="resume upload validation"):
+        service.admit(
+            upload_id,
+            target_instance_key="b",
+            profile_revision=1,
+            expected_digest=published.digest_sha256,
+        )
+    assert counts(service) == before
+    assert uploads.resume(upload_id)["package_digest"] == published.digest_sha256
+    assert admit(service, upload_id)["status"] == "admitted-facts-only"
 
 
 def test_return_package_admission_requires_forward_receipt_and_existing_replica(

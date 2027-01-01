@@ -50,6 +50,10 @@ class UploadLimit(PackageError):
     """The declared or received upload exceeds its configured bound."""
 
 
+class UploadCancelled(PackageError):
+    """The durable receipt records an explicit cancellation request."""
+
+
 class PackageUploads:
     def __init__(
         self,
@@ -71,21 +75,31 @@ class PackageUploads:
         if type(self.max_bytes) is not int or not 0 < self.max_bytes <= 64 * 1024**3:
             raise UploadLimit("upload limit must be positive and at most 64 GiB")
 
-    def get(self, upload_id: str, *, summary: bool = True) -> dict[str, Any]:
+    def get(self, upload_id: str, *, summary: bool = True, events: bool = True) -> dict[str, Any]:
         _identifier(upload_id)
         with self.state.read_connection() as connection:
+            connection.execute("BEGIN")
             row = connection.execute(
                 "SELECT * FROM package_uploads WHERE upload_id=?", (upload_id,)
             ).fetchone()
-        if row is None:
-            raise KeyError("upload not found")
-        result = dict(row)
-        raw = result.pop("summary_json")
-        result.pop("staging_token", None)
-        result.pop("staging_db_device", None)
-        result.pop("staging_db_inode", None)
-        result["summary"] = json.loads(raw) if raw and summary else None
-        result["package_ref"] = upload_id if result["status"] == "ready" else None
+            if row is None:
+                raise KeyError("upload not found")
+            result = dict(row)
+            raw = result.pop("summary_json")
+            result.pop("staging_token", None)
+            result.pop("staging_db_device", None)
+            result.pop("staging_db_inode", None)
+            result["summary"] = json.loads(raw) if raw and summary else None
+            result["package_ref"] = upload_id if result["status"] == "ready" else None
+            if events:
+                result["events"] = [
+                    dict(event)
+                    for event in connection.execute(
+                        "SELECT event_id,action,from_status,to_status,occurred_at "
+                        "FROM package_upload_events WHERE upload_id=? ORDER BY event_id",
+                        (upload_id,),
+                    )
+                ]
         return result
 
     def list(self) -> list[dict[str, Any]]:
@@ -97,7 +111,22 @@ class PackageUploads:
                     "ORDER BY created_at DESC,upload_id LIMIT 100"
                 )
             ]
-        return [self.get(identifier, summary=False) for identifier in ids]
+        return [self.get(identifier, summary=False, events=False) for identifier in ids]
+
+    @staticmethod
+    def _record_event(
+        connection: Any,
+        upload_id: str,
+        action: str,
+        from_status: str | None,
+        to_status: str,
+        occurred_at: str | None = None,
+    ) -> None:
+        connection.execute(
+            "INSERT INTO package_upload_events "
+            "(upload_id,action,from_status,to_status,occurred_at) VALUES (?,?,?,?,?)",
+            (upload_id, action, from_status, to_status, occurred_at or now()),
+        )
 
     def _directory(self, upload_id: str, *, create: bool = True) -> Path:
         _identifier(upload_id)
@@ -118,11 +147,50 @@ class PackageUploads:
 
     def _failed(self, upload_id: str, code: str) -> None:
         with self.state.transaction() as connection:
-            connection.execute(
+            row = connection.execute(
+                "SELECT status,error_code FROM package_uploads WHERE upload_id=?", (upload_id,)
+            ).fetchone()
+            changed = connection.execute(
                 "UPDATE package_uploads SET status='failed',error_code=?,updated_at=? "
-                "WHERE upload_id=? AND status!='ready'",
+                "WHERE upload_id=? AND status!='ready' "
+                "AND NOT (status='failed' AND error_code='upload-cancelled')",
                 (code, now(), upload_id),
-            )
+            ).rowcount
+            if changed == 1 and row is not None and row["status"] != "failed":
+                self._record_event(connection, upload_id, "failure", row["status"], "failed")
+
+    def _check_not_cancelled(self, upload_id: str) -> None:
+        with self.state.read_connection() as connection:
+            row = connection.execute(
+                "SELECT status,error_code FROM package_uploads WHERE upload_id=?",
+                (upload_id,),
+            ).fetchone()
+        if (
+            row is not None
+            and row["status"] == "failed"
+            and row["error_code"] == "upload-cancelled"
+        ):
+            raise UploadCancelled("upload was cancelled")
+
+    def cancel(self, upload_id: str) -> dict[str, Any]:
+        _identifier(upload_id)
+        with self.state.transaction() as connection:
+            row = connection.execute(
+                "SELECT status,error_code FROM package_uploads WHERE upload_id=?", (upload_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError("upload not found")
+            if row["status"] == "ready":
+                raise UploadConflict("a ready upload cannot be cancelled")
+            if not (row["status"] == "failed" and row["error_code"] == "upload-cancelled"):
+                from_status = row["status"]
+                connection.execute(
+                    "UPDATE package_uploads SET status='failed',error_code='upload-cancelled',"
+                    "updated_at=? WHERE upload_id=? AND status!='ready'",
+                    (now(), upload_id),
+                )
+                self._record_event(connection, upload_id, "cancel", from_status, "cancelled")
+        return self.get(upload_id)
 
     @staticmethod
     def _decode_staging_marker(
@@ -611,6 +679,7 @@ class PackageUploads:
             with self.state.read_connection() as connection:
                 row = connection.execute(
                     "SELECT archive_size,status,archive_sha256,package_digest,summary_json,"
+                    "error_code,"
                     "staging_token,staging_db_device,staging_db_inode "
                     "FROM package_uploads WHERE upload_id=?",
                     (upload_id,),
@@ -627,6 +696,12 @@ class PackageUploads:
                     "ready",
                     "failed",
                 }
+                if (
+                    row["status"] == "failed"
+                    and row["error_code"] == "upload-cancelled"
+                    and row["archive_sha256"] is not None
+                ):
+                    raise UploadConflict("confirmed archive is retained; resume validation")
                 if not replay_confirmed and (
                     row["status"] not in {"receiving", "failed"}
                     or row["archive_sha256"] is not None
@@ -686,9 +761,17 @@ class PackageUploads:
                     raise UploadConflict("upload staging ownership is unproven")
                 if staging_metadata.st_uid != os.geteuid():
                     raise UploadConflict("upload staging ownership is unproven")
+            staged_status = row["status"] if row is not None else "failed"
+            staged_error = row["error_code"] if row is not None else "upload-not-confirmed"
+            retrying_cancel = not replay_confirmed and staged_error == "upload-cancelled"
+            if retrying_cancel:
+                # Acknowledge this explicit retry before staging. A subsequent cancel becomes
+                # distinguishable without reporting a new receive before marker publication.
+                staged_error = "upload-not-confirmed"
             with self.state.transaction() as connection:
                 current = connection.execute(
                     "SELECT archive_size,status,archive_sha256,package_digest,summary_json,"
+                    "error_code,"
                     "staging_token,staging_db_device,staging_db_inode "
                     "FROM package_uploads WHERE upload_id=?",
                     (upload_id,),
@@ -711,6 +794,7 @@ class PackageUploads:
                             staging_db_inode,
                         ),
                     )
+                    self._record_event(connection, upload_id, "created", None, "failed", timestamp)
                 elif (
                     row is None
                     or current is None
@@ -720,6 +804,7 @@ class PackageUploads:
                         or current["archive_sha256"] != row["archive_sha256"]
                         or current["package_digest"] != row["package_digest"]
                         or current["summary_json"] != row["summary_json"]
+                        or current["error_code"] != row["error_code"]
                         or current["staging_token"] not in (None, staging_token)
                         or current["staging_db_device"] not in (None, staging_db_device)
                         or current["staging_db_inode"] not in (None, staging_db_inode)
@@ -727,14 +812,54 @@ class PackageUploads:
                 ):
                     raise UploadConflict("upload changed while receiving was prepared")
                 else:
-                    connection.execute(
-                        "UPDATE package_uploads SET staging_token=?,staging_db_device=?,"
-                        "staging_db_inode=? WHERE upload_id=?",
-                        (staging_token, staging_db_device, staging_db_inode, upload_id),
-                    )
-            self._ensure_staging_token(
-                directory, staging_token, staging_db_device, staging_db_inode
-            )
+                    changed = connection.execute(
+                        "UPDATE package_uploads SET error_code=?,staging_token=?,"
+                        "staging_db_device=?,staging_db_inode=? WHERE upload_id=?",
+                        (
+                            staged_error,
+                            staging_token,
+                            staging_db_device,
+                            staging_db_inode,
+                            upload_id,
+                        ),
+                    ).rowcount
+                    if (
+                        changed == 1
+                        and current["status"] in {"failed", "receiving"}
+                        and not replay_confirmed
+                    ):
+                        was_cancelled = (
+                            current["status"] == "failed"
+                            and current["error_code"] == "upload-cancelled"
+                        )
+                        self._record_event(
+                            connection,
+                            upload_id,
+                            "retry",
+                            "cancelled" if was_cancelled else current["status"],
+                            "failed" if was_cancelled else current["status"],
+                        )
+            try:
+                self._ensure_staging_token(
+                    directory, staging_token, staging_db_device, staging_db_inode
+                )
+            except (OSError, UploadConflict):
+                if retrying_cancel:
+                    with self.state.transaction() as connection:
+                        restored = connection.execute(
+                            "UPDATE package_uploads SET error_code='upload-cancelled' "
+                            "WHERE upload_id=? AND status='failed' AND error_code=?",
+                            (upload_id, staged_error),
+                        ).rowcount
+                        if restored == 1:
+                            self._record_event(
+                                connection,
+                                upload_id,
+                                "retry_failed",
+                                "failed",
+                                "cancelled",
+                            )
+                raise
             if replay_confirmed:
                 self._retire_archive_staging_alias(
                     directory,
@@ -755,17 +880,43 @@ class PackageUploads:
                     _publish_file(staging, confirmed_archive)
             if not replay_confirmed:
                 with self.state.transaction() as connection:
+                    current_status = connection.execute(
+                        "SELECT status FROM package_uploads WHERE upload_id=?", (upload_id,)
+                    ).fetchone()
                     changed = connection.execute(
                         "UPDATE package_uploads SET status='receiving',error_code=NULL,"
                         "updated_at=? "
-                        "WHERE upload_id=? AND status IN ('failed','receiving') "
+                        "WHERE upload_id=? AND status=? AND error_code IS ? "
                         "AND archive_sha256 IS NULL AND package_digest IS NULL "
                         "AND summary_json IS NULL AND staging_token=? "
                         "AND staging_db_device=? AND staging_db_inode=?",
-                        (now(), upload_id, staging_token, staging_db_device, staging_db_inode),
+                        (
+                            now(),
+                            upload_id,
+                            staged_status,
+                            staged_error,
+                            staging_token,
+                            staging_db_device,
+                            staging_db_inode,
+                        ),
                     ).rowcount
-                    if changed != 1:
-                        raise UploadConflict("upload changed while receiving was prepared")
+                    if (
+                        changed == 1
+                        and current_status is not None
+                        and current_status["status"] != "receiving"
+                    ):
+                        self._record_event(
+                            connection,
+                            upload_id,
+                            "receiving",
+                            current_status["status"],
+                            "receiving",
+                        )
+                if changed != 1:
+                    self._check_not_cancelled(upload_id)
+                    raise UploadConflict("upload changed while receiving was prepared")
+            else:
+                self._check_not_cancelled(upload_id)
             staging.unlink(missing_ok=True)
             descriptor = os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             with os.fdopen(descriptor, "wb") as stream:
@@ -778,7 +929,18 @@ class PackageUploads:
                         self.state.end_executor_session(executor.executor_id)
                     raise
                 finally:
-                    staging.unlink(missing_ok=True)
+                    current = self.get(upload_id)
+                    if (
+                        current["archive_sha256"] is None
+                        or staging.is_symlink()
+                        or not staging.is_file()
+                    ):
+                        staging.unlink(missing_ok=True)
+                    elif _digest(staging, limit=archive_size) != (
+                        archive_size,
+                        current["archive_sha256"],
+                    ):
+                        staging.unlink(missing_ok=True)
             if not sink.finished:
                 self._failed(upload_id, "upload-incomplete")
 
@@ -787,6 +949,35 @@ class PackageUploads:
     ) -> dict[str, Any]:
         with OperationExecutor(self.state, "upload-resume-" + uuid.uuid4().hex) as executor:
             try:
+                with self.state.transaction() as connection:
+                    row = connection.execute(
+                        "SELECT status,error_code,archive_sha256 FROM package_uploads "
+                        "WHERE upload_id=?",
+                        (upload_id,),
+                    ).fetchone()
+                    if (
+                        row is not None
+                        and row["archive_sha256"] is not None
+                        and row["status"] == "failed"
+                        and row["error_code"] == "upload-cancelled"
+                    ):
+                        updated = now()
+                        connection.execute(
+                            "UPDATE package_uploads SET status='validating',error_code=NULL,"
+                            "updated_at=? WHERE upload_id=? AND status=? "
+                            "AND archive_sha256 IS NOT NULL",
+                            (updated, upload_id, row["status"]),
+                        )
+                        self._record_event(
+                            connection, upload_id, "resume", "cancelled", "validating", updated
+                        )
+                    elif row is not None and row["archive_sha256"] is not None:
+                        if row["status"] == "validating":
+                            self._record_event(
+                                connection, upload_id, "resume", "validating", "validating"
+                            )
+                        elif row["status"] == "failed":
+                            self._record_event(connection, upload_id, "resume", "failed", "failed")
                 return self._validate(upload_id, after_publish_hook=after_publish_hook)
             except (CapacityPreflightError, CapacityShortfallError):
                 self.state.end_executor_session(executor.executor_id)
@@ -796,6 +987,7 @@ class PackageUploads:
         self, upload_id: str, *, after_publish_hook: Callable[[], None] | None = None
     ) -> dict[str, Any]:
         job = self.get(upload_id)
+        self._check_not_cancelled(upload_id)
         validate_data_mount(self.paths)
         directory = self._directory(upload_id)
         validate_data_mount(self.paths, directory)
@@ -890,6 +1082,7 @@ class PackageUploads:
             def remember(
                 artifact: PackageArtifact, evidence: ArchiveEvidence | None = None
             ) -> None:
+                self._check_not_cancelled(upload_id)
                 with self.state.transaction() as connection:
                     if evidence is not None:
                         if evidence.archive_sha256 != job["archive_sha256"]:
@@ -902,6 +1095,20 @@ class PackageUploads:
                         "WHERE upload_id=?",
                         (artifact.digest_sha256, now(), upload_id),
                     )
+
+            def before_extract(parent: Path, allocated_bytes: int, allocated_inodes: int) -> None:
+                self._check_not_cancelled(upload_id)
+                check = self._extraction_capacity_callback("package", "package-expansion")
+                if check is not None:
+                    check(parent, allocated_bytes, allocated_inodes)
+
+            def before_proof_extract(
+                parent: Path, allocated_bytes: int, allocated_inodes: int
+            ) -> None:
+                self._check_not_cancelled(upload_id)
+                check = self._extraction_capacity_callback("work", "archive-proof-expansion")
+                if check is not None:
+                    check(parent, allocated_bytes, allocated_inodes)
 
             if destination.exists() or destination.is_symlink():
                 if destination.is_symlink() or job["package_digest"] is None:
@@ -942,9 +1149,7 @@ class PackageUploads:
                                 max_bytes=self.max_bytes,
                                 policy=archive_policy(self.state),
                                 before_trusted_publish=adopt,
-                                before_extract=self._extraction_capacity_callback(
-                                    "work", "archive-proof-expansion"
-                                ),
+                                before_extract=before_proof_extract,
                                 staging_parent=staging_parent,
                             )
                         finally:
@@ -960,9 +1165,7 @@ class PackageUploads:
                         before_publish=None if self.require_trust else remember,
                         policy=archive_policy(self.state) if self.require_trust else None,
                         before_trusted_publish=remember if self.require_trust else None,
-                        before_extract=self._extraction_capacity_callback(
-                            "package", "package-expansion"
-                        ),
+                        before_extract=before_extract,
                         staging_parent=extraction_parent,
                     )
                 finally:
@@ -985,12 +1188,20 @@ class PackageUploads:
                     summary["transport_trust"] = verify_package_trust(
                         self.state, connection, upload_id, artifact
                     )
-                connection.execute(
+                row = connection.execute(
+                    "SELECT status FROM package_uploads WHERE upload_id=?", (upload_id,)
+                ).fetchone()
+                changed = connection.execute(
                     "UPDATE package_uploads SET status='ready',summary_json=?,"
                     "error_code=NULL,updated_at=? "
-                    "WHERE upload_id=?",
+                    "WHERE upload_id=? AND NOT (status='failed' "
+                    "AND error_code='upload-cancelled')",
                     (canonical_json(summary), now(), upload_id),
-                )
+                ).rowcount
+                if changed != 1:
+                    raise UploadCancelled("upload was cancelled")
+                if row is not None and row["status"] != "ready":
+                    self._record_event(connection, upload_id, "ready", row["status"], "ready")
         except Exception as exc:
             code = (
                 "archive-trust-required"
@@ -1015,6 +1226,7 @@ class UploadSink:
         self.finished = False
 
     def write(self, chunk: bytes) -> None:
+        self.service._check_not_cancelled(self.upload_id)
         if self.finished or self.received + len(chunk) > self.size:
             raise UploadLimit("received bytes exceed declared size")
         self.stream.write(chunk)
@@ -1024,6 +1236,7 @@ class UploadSink:
     def finish(
         self,
         *,
+        after_receipt_hook: Callable[[], None] | None = None,
         after_archive_hook: Callable[[], None] | None = None,
         after_publish_hook: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
@@ -1033,6 +1246,7 @@ class UploadSink:
         os.fsync(self.stream.fileno())
         digest = self.hash.hexdigest()
         current = self.service.get(self.upload_id)
+        self.service._check_not_cancelled(self.upload_id)
         if current["archive_sha256"] not in (None, digest):
             raise UploadConflict("upload ID already identifies different bytes")
         archive = self.path.with_name("archive.zip")
@@ -1041,12 +1255,25 @@ class UploadSink:
                 raise UploadConflict("saved archive disagrees with receipt")
         else:
             with self.service.state.transaction() as connection:
-                connection.execute(
+                row = connection.execute(
+                    "SELECT status FROM package_uploads WHERE upload_id=?", (self.upload_id,)
+                ).fetchone()
+                changed = connection.execute(
                     "UPDATE package_uploads SET status='validating',archive_sha256=?,"
                     "error_code=NULL,"
-                    "updated_at=? WHERE upload_id=?",
+                    "updated_at=? WHERE upload_id=? AND NOT (status='failed' "
+                    "AND error_code='upload-cancelled')",
                     (digest, now(), self.upload_id),
-                )
+                ).rowcount
+                if changed != 1:
+                    raise UploadCancelled("upload was cancelled")
+                if row is not None and row["status"] != "validating":
+                    self.service._record_event(
+                        connection, self.upload_id, "validating", row["status"], "validating"
+                    )
+            if after_receipt_hook is not None:
+                after_receipt_hook()
+            self.service._check_not_cancelled(self.upload_id)
             _publish_file(self.path, archive)
         if after_archive_hook is not None:
             after_archive_hook()

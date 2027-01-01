@@ -18,7 +18,13 @@ from unittest.mock import patch
 
 import httpx
 import plan_worker
-from browser_runtime import process_exited, serve
+from browser_runtime import (
+    hold_at_interruption_boundary,
+    process_exited,
+    read_cancellation_boundary,
+    serve,
+    wait_for_cancellation,
+)
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -30,6 +36,7 @@ from gitferry.application_package import inspect_package
 from gitferry.auth import AuthService
 from gitferry.connection_probe import LocalReferences, approve_connection, probe_connection
 from gitferry.connection_profiles import ConnectionProfile, ProfileService
+from gitferry.inventory_jobs import InventoryJobs
 from gitferry.runtime import RuntimePaths
 from gitferry.source_export_jobs import SourceExportJobs
 from gitferry.source_exports import SourceExports
@@ -385,6 +392,7 @@ def capture_result() -> dict[str, Any]:
         "archive_bytes": archive_info["archive_bytes"],
         "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
         "proxy_calls": events,
+        "remote_calls": _observed_source_requests(),
         "source_api_writes": [
             call
             for call in events
@@ -458,7 +466,7 @@ def serve_browser(
         }
     )
     plan_worker.ROOT, plan_worker.URL = ROOT, "http://source:3000"
-    with plan_worker.proxy(preserve_origin=True):
+    with plan_worker.proxy(preserve_origin=True, record_reads=True):
         if not interrupt_return_confirmation:
             serve(ROOT)
             return
@@ -491,7 +499,11 @@ def serve_browser(
 
 
 def start_browser(
-    *, interrupt_return_confirmation: bool = False, drift_state: bool = False
+    *,
+    interrupt_return_confirmation: bool = False,
+    drift_state: bool = False,
+    cancel_phase: str | None = None,
+    crash_phase: str | None = None,
 ) -> dict[str, Any]:
     mode = "serve-browser"
     command = [sys.executable, __file__, mode]
@@ -499,6 +511,10 @@ def start_browser(
         command.append("--interrupt-return-confirmation")
     if drift_state:
         command.append("--drift-state")
+    if cancel_phase:
+        command.extend(["--cancel-phase", cancel_phase])
+    if crash_phase:
+        command.extend(["--crash-phase", crash_phase])
     pid_path = ROOT / "browser-server.pid"
     if pid_path.exists():
         raise RuntimeError("source browser server already has a registered process")
@@ -528,7 +544,10 @@ def start_browser(
 
 def stop_browser() -> dict[str, Any]:
     pid_path = ROOT / "browser-server.pid"
-    pid = int(pid_path.read_text())
+    try:
+        pid = int(pid_path.read_text())
+    except FileNotFoundError:
+        return {"status": "stopped"}
     command = Path(f"/proc/{pid}/cmdline").read_bytes()
     if b"source_export_worker.py" not in command or b"serve-browser" not in command:
         raise RuntimeError("source browser process identity changed")
@@ -543,6 +562,123 @@ def stop_browser() -> dict[str, Any]:
     raise RuntimeError("source browser server did not stop")
 
 
+def crash_browser() -> dict[str, Any]:
+    pid_path = ROOT / "browser-server.pid"
+    pid = int(pid_path.read_text())
+    command = Path(f"/proc/{pid}/cmdline").read_bytes()
+    if b"source_export_worker.py" not in command or b"serve-browser" not in command:
+        raise RuntimeError("source browser process identity changed")
+    os.kill(pid, signal.SIGKILL)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if process_exited(Path(f"/proc/{pid}/stat")):
+            pid_path.unlink()
+            return {"status": "killed", "pid": pid}
+        time.sleep(0.1)
+    raise RuntimeError("source browser server did not exit after SIGKILL")
+
+
+def inventory_events(identifier: str) -> dict[str, Any]:
+    state = StateStore(DATABASE)
+    return InventoryJobs(state).get(identifier)
+
+
+def serve_cancel_browser(phase: str) -> None:
+    if phase == "inventory":
+        observe = InventoryJobs._observe
+
+        def pause_inventory(jobs, job):
+            document = observe(jobs, job)
+            identifier = job["inventory_id"]
+            wait_for_cancellation(
+                ROOT,
+                phase,
+                {"id": identifier, "observed_repositories": len(document.repositories)},
+                lambda: jobs.get(identifier)["cancel_requested"],
+            )
+            return document
+
+        with patch.object(InventoryJobs, "_observe", pause_inventory):
+            serve_browser()
+        return
+
+    check = SourceExportJobs._check_archive_capacity
+
+    def pause_archive(jobs, directory, artifact, *, signing):
+        check(jobs, directory, artifact, signing=signing)
+        identifier = directory.name
+        wait_for_cancellation(
+            ROOT,
+            phase,
+            {"id": identifier, "package_digest": artifact.digest_sha256},
+            lambda: jobs.get(identifier)["cancel_requested"],
+        )
+
+    with patch.object(SourceExportJobs, "_check_archive_capacity", pause_archive):
+        serve_browser()
+
+
+def serve_crash_browser(phase: str) -> None:
+    if phase == "inventory":
+        observe = InventoryJobs._observe
+
+        def pause_inventory(jobs, job):
+            document = observe(jobs, job)
+            hold_at_interruption_boundary(
+                ROOT,
+                f"{phase}-crash",
+                {"id": job["inventory_id"], "observed_repositories": len(document.repositories)},
+            )
+            return document
+
+        with patch.object(InventoryJobs, "_observe", pause_inventory):
+            serve_browser()
+        return
+
+    run_next = SourceExportJobs.run_next
+
+    def publish_then_pause(jobs, *, after_publish_hook=None):
+        def hook():
+            if after_publish_hook is not None:
+                after_publish_hook()
+            identifier = jobs.list()[0]["export_id"]
+            delivery = jobs.get(identifier)
+            archive = jobs._directory(identifier, create=False) / "package.zip"
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            hold_at_interruption_boundary(
+                ROOT,
+                "export-crash",
+                {
+                    "id": identifier,
+                    "package_digest": delivery["package_digest"],
+                    "archive_sha256": digest,
+                },
+            )
+
+        return run_next(jobs, after_publish_hook=hook)
+
+    with patch.object(SourceExportJobs, "run_next", publish_then_pause):
+        serve_browser()
+
+
+def _observed_source_requests() -> int:
+    return len((ROOT / "remote-request-count.log").read_text().splitlines())
+
+
+def stopped_export_evidence() -> dict[str, Any]:
+    boundary = json.loads((ROOT / "export-boundary.json").read_text())
+    paths = RuntimePaths(DATABASE, PACKAGE_DIR, WORK_DIR)
+    job = SourceExportJobs(StateStore(DATABASE), paths).get(boundary["id"])
+    return {
+        "id": boundary["id"],
+        "status": job["status"],
+        "capture_status": job["capture_status"],
+        "archive_sha256": job["archive_sha256"],
+        "package_digest": boundary["package_digest"],
+        "remote_calls": _observed_source_requests(),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     actions = {
@@ -552,6 +688,17 @@ def main() -> None:
         "approve-legacy-return-variants": approve_legacy_return_variants,
         "replay": replay,
         "start-browser": start_browser,
+        "start-browser-inventory-cancel": lambda: start_browser(cancel_phase="inventory"),
+        "start-browser-export-cancel": lambda: start_browser(cancel_phase="export"),
+        "start-browser-inventory-crash": lambda: start_browser(crash_phase="inventory"),
+        "start-browser-export-crash": lambda: start_browser(crash_phase="export"),
+        "inventory-crash-boundary": lambda: read_cancellation_boundary(ROOT, "inventory-crash"),
+        "export-crash-boundary": lambda: read_cancellation_boundary(ROOT, "export-crash"),
+        "crash-browser": crash_browser,
+        "inventory-events": None,
+        "inventory-boundary": lambda: read_cancellation_boundary(ROOT, "inventory"),
+        "export-boundary": lambda: read_cancellation_boundary(ROOT, "export"),
+        "stopped-export": stopped_export_evidence,
         "start-browser-return-fault": lambda: start_browser(interrupt_return_confirmation=True),
         "start-browser-drift": lambda: start_browser(drift_state=True),
         "stop-browser": stop_browser,
@@ -559,16 +706,31 @@ def main() -> None:
     parser.add_argument("mode", choices=(*actions, "serve-browser"))
     parser.add_argument("--interrupt-return-confirmation", action="store_true")
     parser.add_argument("--drift-state", action="store_true")
+    parser.add_argument("--cancel-phase", choices=("inventory", "export"))
+    parser.add_argument("--crash-phase", choices=("inventory", "export"))
+    parser.add_argument("--id")
     args = parser.parse_args()
     if args.mode == "serve-browser":
         _ensure_signing_key()
+        if args.cancel_phase:
+            serve_cancel_browser(args.cancel_phase)
+            return
+        if args.crash_phase:
+            serve_crash_browser(args.crash_phase)
+            return
         serve_browser(
             interrupt_return_confirmation=args.interrupt_return_confirmation,
             drift_state=args.drift_state,
         )
         return
     try:
-        print(json.dumps(actions[args.mode](), sort_keys=True))
+        if args.mode == "inventory-events":
+            if not args.id:
+                raise RuntimeError("inventory id is required")
+            result = inventory_events(args.id)
+        else:
+            result = actions[args.mode]()
+        print(json.dumps(result, sort_keys=True))
     except Exception as error:
         # Retain useful code locations without exception messages, request data,
         # credentials or private runtime paths in publishable diagnostics.

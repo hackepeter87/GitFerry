@@ -67,6 +67,12 @@ ASSERTIONS = frozenset(
         "api_restart_replay_no_source_access",
         "target_upload_files_only_before_local_setup",
         "target_upload_replay_persistent_identity",
+        "inventory_cancel_restart_same_selection",
+        "export_cancel_restart_confirmed_capture_reused",
+        "export_process_crash_restart_same_capture_archive",
+        "inventory_process_crash_restart_same_selection",
+        "upload_cancel_restart_same_archive_no_admission",
+        "intake_process_crash_restart_same_archive_no_duplicate_admission",
         "guided_browser_first_import",
         "guided_browser_source_export",
         "guided_browser_inventory_bound_export",
@@ -171,9 +177,12 @@ print(json.dumps({
 compile(TARGET_REPLAY_PROGRAM, "<target-replay>", "exec")
 
 
-def _worker(mode: str) -> dict[str, Any]:
+def _worker(mode: str, *arguments: str) -> dict[str, Any]:
     result = docker_service_exec(
-        "gitferry-a", ["python", "/probe/source_export_worker.py", mode], timeout=240, check=False
+        "gitferry-a",
+        ["python", "/probe/source_export_worker.py", mode, *arguments],
+        timeout=240,
+        check=False,
     )
     if result.returncode:
         diagnostic = docker_service_exec(
@@ -192,10 +201,10 @@ def _worker(mode: str) -> dict[str, Any]:
     return json.loads(result.stdout)
 
 
-def _target_worker(mode: str, context: str = "normal") -> dict[str, Any]:
+def _target_worker(mode: str, context: str = "normal", *arguments: str) -> dict[str, Any]:
     result = docker_service_exec(
         "gitferry-b",
-        ["python", "/probe/package_admission_worker.py", mode, "--context", context],
+        ["python", "/probe/package_admission_worker.py", mode, "--context", context, *arguments],
         timeout=240,
         check=False,
     )
@@ -246,6 +255,7 @@ def _run_browser(
     *,
     evidence_name: str | None = None,
     operator_evidence: Path | None = None,
+    extra_environment: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     evidence_name = evidence_name or phase
     evidence = WORK / f"browser-{evidence_name}.json"
@@ -257,6 +267,7 @@ def _run_browser(
         "GITFERRY_INTEGRATION_BROWSER_OUTPUT": str(WORK / ("browser-" + evidence_name)),
         "GITFERRY_INTEGRATION_SOURCE_DOWNLOAD": str(archive),
         "GITFERRY_INTEGRATION_OPERATOR_EVIDENCE": str(operator_evidence or ""),
+        **(extra_environment or {}),
     }
     with (WORK / f"browser-{evidence_name}.log").open("wb") as log:
         result = subprocess.run(  # noqa: S603
@@ -483,7 +494,45 @@ def run_source_export_probe() -> dict[str, Any]:
     docker_copy("gitferry-a:/state/source-export/transport-public-key.pem", source_public_key)
     docker_copy(source_public_key, "gitferry-b:/tmp/source-export-public-key.pem")
     archive_host = PACKAGE / "source-export-real.zip"
-    _worker("start-browser")
+    inventory_process = _worker("start-browser-inventory-cancel")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            inventory_queued = _run_browser(archive_host, "cancel-inventory-start", base_url)
+            inventory_boundary = _worker("inventory-boundary")
+            inventory_cancelled = _run_browser(archive_host, "cancel-inventory-apply", base_url)
+    finally:
+        _worker("stop-browser")
+    export_process = _worker("start-browser-export-cancel")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            export_queued = _run_browser(archive_host, "cancel-export-start", base_url)
+            _worker("export-boundary")
+            export_cancelled = _run_browser(archive_host, "cancel-export-apply", base_url)
+    finally:
+        _worker("stop-browser")
+    stopped_export = _worker("stopped-export")
+    export_crash_process = _worker("start-browser-export-crash")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            export_crash_queued = _run_browser(archive_host, "crash-export-start", base_url)
+            export_crash_boundary = _worker("export-crash-boundary")
+            killed_export = _worker("crash-browser")
+    finally:
+        _worker("stop-browser")
+    export_recovery_process = _worker("start-browser")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            export_crash_recovery = _run_browser(
+                archive_host,
+                "crash-export-recover",
+                base_url,
+                extra_environment={
+                    "GITFERRY_INTEGRATION_EXPORT_ID": export_crash_queued["export_id"]
+                },
+            )
+    finally:
+        _worker("stop-browser")
+    download_process = _worker("start-browser")
     try:
         with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
             source_browser = _run_browser(archive_host, "phase0", base_url)
@@ -497,6 +546,33 @@ def run_source_export_probe() -> dict[str, Any]:
     )
     captured = _worker("capture")
     replay = _worker("replay")
+    cooperative_inventory_history = _worker(
+        "inventory-events", "--id", inventory_queued["inventory_id"]
+    )
+    inventory_crash_process = _worker("start-browser-inventory-crash")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            inventory_crash_queued = _run_browser(archive_host, "crash-inventory-start", base_url)
+            inventory_crash_boundary = _worker("inventory-crash-boundary")
+            killed_inventory = _worker("crash-browser")
+    finally:
+        _worker("stop-browser")
+    inventory_recovery_process = _worker("start-browser")
+    try:
+        with browser_tunnel(COMPOSE, service="gitferry-a") as base_url:
+            inventory_crash_recovery = _run_browser(
+                archive_host,
+                "crash-inventory-recover",
+                base_url,
+                extra_environment={
+                    "GITFERRY_INTEGRATION_INVENTORY_ID": inventory_crash_queued["inventory_id"]
+                },
+            )
+    finally:
+        _worker("stop-browser")
+    inventory_crash_history = _worker(
+        "inventory-events", "--id", inventory_crash_queued["inventory_id"]
+    )
     archive_digest = hashlib.sha256(archive_host.read_bytes()).hexdigest()
     extracted = WORK / "source-export-target-receive"
     if extracted.exists():
@@ -557,10 +633,32 @@ def run_source_export_probe() -> dict[str, Any]:
     docker_copy(target_public_key, "gitferry-a:/tmp/package-admission-public-key.pem")
     _worker("trust-return-signer")
     _target_worker("trust-own-return-signer")
-    _target_worker("start-browser")
+    stopped_upload_process = _target_worker("start-browser-upload-cancel")
     try:
         with browser_tunnel(COMPOSE) as base_url:
-            uploaded = _run_browser(archive_host, "phase1", base_url)
+            upload_cancelled = _run_browser(archive_host, "cancel-upload", base_url)
+    finally:
+        _target_worker("stop-browser")
+    stopped_upload = _target_worker("stopped-upload")
+    resumed_upload_process = _target_worker("start-browser-upload-crash")
+    try:
+        with browser_tunnel(COMPOSE) as base_url:
+            upload_crash_start = _run_browser(archive_host, "crash-upload-start", base_url)
+            upload_crash_boundary = _target_worker("upload-crash-boundary")
+            killed_upload = _target_worker("crash-browser")
+    finally:
+        _target_worker("stop-browser")
+    upload_recovery_process = _target_worker("start-browser")
+    try:
+        with browser_tunnel(COMPOSE) as base_url:
+            uploaded = _run_browser(
+                archive_host,
+                "crash-upload-recover",
+                base_url,
+                extra_environment={
+                    "GITFERRY_INTEGRATION_UPLOAD_ID": upload_crash_start["upload_id"]
+                },
+            )
             _target_worker("browser-upload")
             _run_browser(archive_host, "structure", base_url)
             structure = _target_worker("browser-structure-result")
@@ -594,6 +692,9 @@ def run_source_export_probe() -> dict[str, Any]:
         finally:
             _target_worker("stop-browser")
     target_replay = _target_worker("replay")
+    upload_crash_history = _target_worker(
+        "upload-events", "normal", "--id", upload_crash_start["upload_id"]
+    )
     return_export = _git_return_worker("gitferry-b", "export-b")
     return_archive = PACKAGE / "git-return-real.zip"
     docker_copy("gitferry-b:/state/package-admission/git-return-real.zip", return_archive)
@@ -986,6 +1087,96 @@ def run_source_export_probe() -> dict[str, Any]:
             and target_replay["upload_resumed_status"] == "ready"
             and target_replay["upload_counts_unchanged"]
         ),
+        "inventory_cancel_restart_same_selection": (
+            inventory_process["pid"] != export_process["pid"]
+            and inventory_queued["inventory_id"]
+            == inventory_boundary["id"]
+            == inventory_cancelled["inventory_id"]
+            == export_queued["inventory_id"]
+            == source_browser["inventory_id"]
+            and inventory_boundary["observed_repositories"] == 2
+            and inventory_cancelled["status_after_cancel"] == "cancelled"
+            and all(
+                action in [event["action"] for event in cooperative_inventory_history["events"]]
+                for action in ("cancel_requested", "cancelled", "resumed")
+            )
+            and export_queued["inventory_digest"] == source_browser["inventory_digest"]
+        ),
+        "export_cancel_restart_confirmed_capture_reused": (
+            export_process["pid"] != download_process["pid"]
+            and export_queued["export_id"] == stopped_export["id"] == source_browser["export_id"]
+            and export_cancelled["status_after_cancel"] == stopped_export["status"] == "cancelled"
+            and stopped_export["capture_status"] == "captured"
+            and stopped_export["archive_sha256"] is None
+            and stopped_export["package_digest"] == captured["package_digest"]
+            and stopped_export["remote_calls"] == captured["remote_calls"]
+        ),
+        "export_process_crash_restart_same_capture_archive": (
+            export_crash_process["pid"] != export_recovery_process["pid"]
+            and killed_export["status"] == "killed"
+            and export_crash_queued["export_id"] == stopped_export["id"]
+            and export_crash_queued["export_id"]
+            == export_crash_boundary["id"]
+            == export_crash_recovery["export_id"]
+            and export_crash_boundary["package_digest"] == captured["package_digest"]
+            and export_crash_boundary["archive_sha256"]
+            == export_crash_recovery["archive_sha256"]
+            == export_crash_recovery["downloaded_sha256"]
+            and export_crash_recovery["status_after"] == "ready"
+            and export_crash_recovery["capture_status"] == "captured"
+            and export_crash_recovery["downloaded"]
+            and archive_host.is_file()
+            and archive_host.stat().st_size > 0
+        ),
+        "inventory_process_crash_restart_same_selection": (
+            inventory_crash_process["pid"] != inventory_recovery_process["pid"]
+            and killed_inventory["status"] == "killed"
+            and inventory_crash_queued["inventory_id"]
+            == inventory_crash_boundary["id"]
+            == inventory_crash_recovery["inventory_id"]
+            == inventory_crash_history["inventory_id"]
+            and inventory_crash_boundary["observed_repositories"] == 2
+            and inventory_crash_history["status"] == "ready"
+            and [event["action"] for event in inventory_crash_history["events"]].count("recovered")
+            == 1
+        ),
+        "upload_cancel_restart_same_archive_no_admission": (
+            stopped_upload_process["pid"] != resumed_upload_process["pid"]
+            and upload_cancelled["upload_id"] == stopped_upload["id"] == uploaded["upload_id"]
+            and upload_cancelled["archive_sha256"]
+            == stopped_upload["archive_sha256"]
+            == stopped_upload["boundary_digest"]
+            == uploaded["archive_sha256"]
+            == archive_digest
+            and stopped_upload["error_code"] == "upload-cancelled"
+            and uploaded["additional_puts"] == 0
+            and not stopped_upload["remote_writes"]
+            and not target_package["upload"]["remote_writes"]
+            and stopped_upload["domain_facts"]["instances"] == 1
+            and not any(
+                count
+                for table, count in stopped_upload["domain_facts"].items()
+                if table != "instances"
+            )
+            and target_package["upload"]["counts_unchanged"]
+        ),
+        "intake_process_crash_restart_same_archive_no_duplicate_admission": (
+            stopped_upload_process["pid"] != resumed_upload_process["pid"]
+            and resumed_upload_process["pid"] != upload_recovery_process["pid"]
+            and killed_upload["status"] == "killed"
+            and upload_crash_start["upload_id"]
+            == upload_crash_boundary["id"]
+            == uploaded["upload_id"]
+            and upload_crash_start["archive_sha256"]
+            == upload_crash_boundary["archive_sha256"]
+            == uploaded["archive_sha256"]
+            == archive_digest
+            and upload_crash_start["additional_puts"] == uploaded["additional_puts"] == 0
+            and uploaded["status_after"] == "ready"
+            and upload_crash_history["archive_sha256"] == archive_digest
+            and sum(event["action"] == "ready" for event in upload_crash_history["events"]) == 1
+            and not target_package["upload"]["remote_writes"]
+        ),
     }
     assertions["guided_browser_first_import"] = (
         browser["status"] == "passed"
@@ -1330,6 +1521,58 @@ def run_source_export_probe() -> dict[str, Any]:
         "status": "passed",
         "native_payloads": target_package["native_payloads"],
         "source_browser": source_browser,
+        "local_transfer_cancellation": {
+            "inventory_boundary": inventory_boundary,
+            "inventory_cancelled": inventory_cancelled,
+            "inventory_resumed": export_queued,
+            "source_processes": [inventory_process, export_process, download_process],
+            "export_stopped": stopped_export,
+            "upload_stopped": stopped_upload,
+            "upload_resumed": uploaded,
+            "target_processes": [stopped_upload_process, resumed_upload_process],
+            "hard_stops": {
+                "inventory": {
+                    "before": inventory_crash_process,
+                    "killed": killed_inventory,
+                    "after": inventory_recovery_process,
+                    "id_before": inventory_crash_queued["inventory_id"],
+                    "id_at_boundary": inventory_crash_boundary["id"],
+                    "id_after": inventory_crash_recovery["inventory_id"],
+                    "status_after": inventory_crash_history["status"],
+                    "observed_repositories": inventory_crash_boundary["observed_repositories"],
+                    "events": [event["action"] for event in inventory_crash_history["events"]],
+                    "cooperative_events": [
+                        event["action"] for event in cooperative_inventory_history["events"]
+                    ],
+                },
+                "export": {
+                    "before": export_crash_process,
+                    "killed": killed_export,
+                    "after": export_recovery_process,
+                    "id_before": export_crash_queued["export_id"],
+                    "id_at_boundary": export_crash_boundary["id"],
+                    "id_after": export_crash_recovery["export_id"],
+                    "status_after": export_crash_recovery["status_after"],
+                    "capture_status": export_crash_recovery["capture_status"],
+                    "package_digest": export_crash_boundary["package_digest"],
+                    "published_archive_sha256": export_crash_boundary["archive_sha256"],
+                    "download_header_sha256": export_crash_recovery["archive_sha256"],
+                    "downloaded_archive_sha256": export_crash_recovery["downloaded_sha256"],
+                },
+                "intake": {
+                    "before": resumed_upload_process,
+                    "killed": killed_upload,
+                    "after": upload_recovery_process,
+                    "id_before": upload_crash_start["upload_id"],
+                    "id_at_boundary": upload_crash_boundary["id"],
+                    "id_after": uploaded["upload_id"],
+                    "status_after": uploaded["status_after"],
+                    "archive_sha256": uploaded["archive_sha256"],
+                    "events": [event["action"] for event in upload_crash_history["events"]],
+                    "additional_puts": uploaded["additional_puts"],
+                },
+            },
+        },
         "desktop_return_package_rejections": package_rejections,
         "managed_archive_rejections": managed_archive_rejections,
         "desktop_return_drift": desktop_drift,

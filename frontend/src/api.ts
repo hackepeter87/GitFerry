@@ -67,7 +67,7 @@ export interface BrowseResponse {
   inventory_complete: false;
 }
 
-export type InventoryStatus = "queued" | "running" | "ready" | "blocked" | "failed";
+export type InventoryStatus = "queued" | "running" | "ready" | "blocked" | "failed" | "cancelled";
 export type InventoryClassStatus = "observed" | "not-supported" | "not-checked" | "excluded" | "blocked" | "failed";
 export interface InventoryCapabilities { classes: string[]; supported: string[]; schema_version: number; }
 export interface InventoryRepositoryRequest { repository: string; global_id: string; }
@@ -152,15 +152,24 @@ export interface InventoryCoverageReport {
 export interface InventoryJobSummary {
   inventory_id: string;
   status: InventoryStatus;
+  cancel_requested: boolean;
   document_digest: string | null;
   error_code: string | null;
   created_at: string;
   updated_at: string;
 }
+export interface TransferLifecycleEvent {
+  event_id: number;
+  action: string;
+  from_status: string | null;
+  to_status: string;
+  occurred_at: string;
+}
 export interface InventoryJob extends InventoryJobSummary {
   request: InventoryRequest;
   document: InventoryDocument | null;
   summary: InventorySummary | null;
+  events: TransferLifecycleEvent[];
 }
 
 export type PlanStatus = "draft" | "queued" | "preflighting" | "running" | "confirmed" | "blocked" | "failed" | "cancelled" | (string & {});
@@ -219,7 +228,7 @@ export interface TransferPlan {
 }
 
 export type SourceExportCaptureStatus = "prepared" | "capturing" | "captured" | "failed";
-export type SourceExportStatus = "prepared" | "queued" | "running" | "ready" | "failed";
+export type SourceExportStatus = "prepared" | "queued" | "running" | "ready" | "failed" | "cancelled";
 
 export interface SourceExportRepository {
   repository: string;
@@ -252,6 +261,8 @@ export interface SourceExportJob {
   request: SourceExportRequest;
   capture_status: SourceExportCaptureStatus;
   status: SourceExportStatus;
+  cancel_requested?: boolean;
+  publish_started?: boolean;
   archive_sha256: string | null;
   archive_size: number | null;
   error_code: string | null;
@@ -289,6 +300,7 @@ export interface PackageUpload {
   created_at: string;
   updated_at: string;
   summary: PackageUploadSummary | null;
+  events?: TransferLifecycleEvent[];
 }
 
 export type TransportTrustPurpose = "provision" | "return";
@@ -490,6 +502,12 @@ export function resumePackageUpload(uploadId: string): Promise<PackageUpload> {
   });
 }
 
+export function cancelPackageUpload(uploadId: string): Promise<PackageUpload> {
+  return request(`/api/v1/package-uploads/${encodeURIComponent(uploadId)}/cancel`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}),
+  });
+}
+
 export function browseConnection(
   key: string,
   value: { expected_revision: number; kind: BrowseKind; organization: string | null; page: number },
@@ -592,6 +610,14 @@ export function queueSourceExport(exportId: string): Promise<SourceExportJob> {
   });
 }
 
+export function cancelSourceExport(exportId: string): Promise<SourceExportJob> {
+  return request(`/api/v1/exports/${encodeURIComponent(exportId)}/cancel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+}
+
 export function getSourceExport(exportId: string): Promise<SourceExportJob> {
   return request(`/api/v1/exports/${encodeURIComponent(exportId)}`);
 }
@@ -617,6 +643,22 @@ export function createInventory(inventoryId: string, value: InventoryRequest): P
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ inventory_id: inventoryId, request: value }),
+  });
+}
+
+export function cancelInventory(inventoryId: string): Promise<InventoryJob> {
+  return request(`/api/v1/inventories/${encodeURIComponent(inventoryId)}/cancel`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+}
+
+export function resumeInventory(inventoryId: string): Promise<InventoryJob> {
+  return request(`/api/v1/inventories/${encodeURIComponent(inventoryId)}/resume`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
   });
 }
 

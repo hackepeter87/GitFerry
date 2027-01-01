@@ -20,7 +20,13 @@ from unittest.mock import patch
 
 import httpx
 import plan_worker
-from browser_runtime import process_exited, serve
+from browser_runtime import (
+    hold_at_interruption_boundary,
+    process_exited,
+    read_cancellation_boundary,
+    serve,
+    wait_for_cancellation,
+)
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
@@ -795,7 +801,7 @@ def trust_own_return_signer() -> dict[str, str]:
     return {"status": "approved", "purpose": "return", "key_id": key_id}
 
 
-def serve_browser() -> None:
+def serve_browser(*, cancel_upload: bool = False, crash_upload: bool = False) -> None:
     os.environ.update(
         {
             "GITFERRY_RUNTIME_MANAGED": "1",
@@ -809,16 +815,52 @@ def serve_browser() -> None:
     )
     plan_worker.ROOT, plan_worker.URL = ROOT, URL
     with plan_worker.proxy(preserve_origin=True):
-        serve(ROOT)
+        if not cancel_upload:
+            if not crash_upload:
+                serve(ROOT)
+                return
+            validate = PackageUploads._validate
+
+            def pause_after_receipt(uploads, identifier, **kwargs):
+                receipt = uploads.get(identifier, summary=False)
+                hold_at_interruption_boundary(
+                    ROOT,
+                    "upload-crash",
+                    {"id": identifier, "archive_sha256": receipt["archive_sha256"]},
+                )
+                return validate(uploads, identifier, **kwargs)
+
+            with patch.object(PackageUploads, "_validate", pause_after_receipt):
+                serve(ROOT)
+            return
+        validate = PackageUploads._validate
+
+        def pause_validation(uploads, identifier, **kwargs):
+            receipt = uploads.get(identifier, summary=False)
+            wait_for_cancellation(
+                ROOT,
+                "upload",
+                {"id": identifier, "archive_sha256": receipt["archive_sha256"]},
+                lambda: uploads.get(identifier, summary=False)["error_code"] == "upload-cancelled",
+            )
+            return validate(uploads, identifier, **kwargs)
+
+        with patch.object(PackageUploads, "_validate", pause_validation):
+            serve(ROOT)
 
 
-def start_browser() -> dict[str, Any]:
+def start_browser(*, cancel_upload: bool = False, crash_upload: bool = False) -> dict[str, Any]:
     pid_path = ROOT / "browser-server.pid"
     if pid_path.exists():
         raise RuntimeError("browser server already has a registered process")
+    command = [sys.executable, __file__, "serve-browser", "--context", CONTEXT]
+    if cancel_upload:
+        command.append("--cancel-upload")
+    if crash_upload:
+        command.append("--crash-upload")
     with (ROOT / "browser-server.log").open("ab") as log:
         process = subprocess.Popen(  # noqa: S603
-            [sys.executable, __file__, "serve-browser", "--context", CONTEXT],
+            command,
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -842,7 +884,10 @@ def start_browser() -> dict[str, Any]:
 
 def stop_browser() -> dict[str, Any]:
     pid_path = ROOT / "browser-server.pid"
-    pid = int(pid_path.read_text())
+    try:
+        pid = int(pid_path.read_text())
+    except FileNotFoundError:
+        return {"status": "stopped"}
     command = Path(f"/proc/{pid}/cmdline").read_bytes()
     if b"package_admission_worker.py" not in command or b"serve-browser" not in command:
         raise RuntimeError("browser process identity changed")
@@ -855,6 +900,54 @@ def stop_browser() -> dict[str, Any]:
             return {"status": "stopped"}
         time.sleep(0.1)
     raise RuntimeError("browser server did not stop")
+
+
+def crash_browser() -> dict[str, Any]:
+    pid_path = ROOT / "browser-server.pid"
+    pid = int(pid_path.read_text())
+    command = Path(f"/proc/{pid}/cmdline").read_bytes()
+    if b"package_admission_worker.py" not in command or b"serve-browser" not in command:
+        raise RuntimeError("browser process identity changed")
+    os.kill(pid, signal.SIGKILL)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if process_exited(Path(f"/proc/{pid}/stat")):
+            pid_path.unlink()
+            return {"status": "killed", "pid": pid}
+        time.sleep(0.1)
+    raise RuntimeError("browser server did not exit after SIGKILL")
+
+
+def upload_events(identifier: str) -> dict[str, Any]:
+    state = StateStore(DATABASE)
+    return PackageUploads(
+        state,
+        RuntimePaths(DATABASE, ROOT / "packages", ROOT / "work"),
+        require_trust=True,
+    ).get(identifier, summary=False, events=True)
+
+
+def _upload_remote_writes() -> list[dict[str, Any]]:
+    event_log = ROOT / "remote-events.jsonl"
+    if not event_log.exists():
+        return []
+    return [json.loads(line) for line in event_log.read_text().splitlines()]
+
+
+def stopped_upload_evidence() -> dict[str, Any]:
+    boundary = json.loads((ROOT / "upload-boundary.json").read_text())
+    state = StateStore(DATABASE)
+    paths = RuntimePaths(DATABASE, ROOT / "packages", ROOT / "work")
+    receipt = PackageUploads(state, paths).get(boundary["id"], summary=False)
+    return {
+        "id": boundary["id"],
+        "archive_sha256": receipt["archive_sha256"],
+        "boundary_digest": boundary["archive_sha256"],
+        "error_code": receipt["error_code"],
+        "status": receipt["status"],
+        "domain_facts": _counts(PackageAdmissions(state, paths)),
+        "remote_writes": _upload_remote_writes(),
+    }
 
 
 def browser_upload_evidence() -> dict[str, Any]:
@@ -887,6 +980,7 @@ def browser_upload_evidence() -> dict[str, Any]:
         "archive_sha256": row["archive_sha256"],
         "resumed_status": resumed.json()["status"],
         "counts_unchanged": counts == after,
+        "remote_writes": _upload_remote_writes(),
         "transport_trust": PackageUploads(
             state,
             RuntimePaths(DATABASE, ROOT / "packages", ROOT / "work"),
@@ -1359,6 +1453,12 @@ def main() -> None:
         "prepare-browser": prepare_browser,
         "trust-own-return-signer": trust_own_return_signer,
         "start-browser": start_browser,
+        "start-browser-upload-cancel": lambda: start_browser(cancel_upload=True),
+        "start-browser-upload-crash": lambda: start_browser(crash_upload=True),
+        "upload-crash-boundary": lambda: read_cancellation_boundary(ROOT, "upload-crash"),
+        "crash-browser": crash_browser,
+        "upload-events": None,
+        "stopped-upload": stopped_upload_evidence,
         "stop-browser": stop_browser,
         "browser-upload": browser_upload_evidence,
         "browser-result": browser_result,
@@ -1370,16 +1470,25 @@ def main() -> None:
     }
     parser.add_argument("mode", choices=(*actions, "serve-browser"))
     parser.add_argument("--context", choices=("normal", "collision"), default="normal")
+    parser.add_argument("--cancel-upload", action="store_true")
+    parser.add_argument("--crash-upload", action="store_true")
+    parser.add_argument("--id")
     args = parser.parse_args()
     CONTEXT = args.context
     if CONTEXT == "collision":
         ROOT = Path("/state/package-collision")
         DATABASE = ROOT / "state" / "state.sqlite3"
     if args.mode == "serve-browser":
-        serve_browser()
+        serve_browser(cancel_upload=args.cancel_upload, crash_upload=args.crash_upload)
         return
     try:
-        print(json.dumps(actions[args.mode](), sort_keys=True))
+        if args.mode == "upload-events":
+            if not args.id:
+                raise RuntimeError("upload id is required")
+            result = upload_events(args.id)
+        else:
+            result = actions[args.mode]()
+        print(json.dumps(result, sort_keys=True))
     except Exception as error:
         evidence = {
             "exception_type": type(error).__name__,

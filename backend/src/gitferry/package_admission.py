@@ -520,9 +520,24 @@ class PackageAdmissions:
         self.state, self.paths = state, paths
         self.require_trust = require_trust
 
+    @staticmethod
+    def _ready_upload_digest(connection: sqlite3.Connection, package_ref: str) -> str | None:
+        upload = connection.execute(
+            "SELECT status,package_digest FROM package_uploads WHERE upload_id=?",
+            (package_ref,),
+        ).fetchone()
+        if upload is None:  # Existing CLI and locally generated packages have no upload receipt.
+            return None
+        if upload["status"] != "ready" or not upload["package_digest"]:
+            raise PackageAdmissionConflict("resume upload validation before reviewing this package")
+        return str(upload["package_digest"])
+
     def trust_report(
         self, connection: sqlite3.Connection, package_ref: str, artifact: PackageArtifact
     ) -> dict[str, Any]:
+        upload_digest = self._ready_upload_digest(connection, package_ref)
+        if upload_digest is not None and upload_digest != artifact.digest_sha256:
+            raise PackageAdmissionConflict("package bytes disagree with the confirmed upload")
         if not self.require_trust:
             return {}
         return {
@@ -531,10 +546,15 @@ class PackageAdmissions:
 
     def artifact(self, package_ref: str) -> PackageArtifact:
         _identifier(package_ref)
+        with self.state.read_connection() as connection:
+            upload_digest = self._ready_upload_digest(connection, package_ref)
         root = self.paths.package_directory
         if root.is_symlink() or not root.is_dir():
             raise PackageAdmissionConflict("package directory is not an owned local directory")
-        return inspect_package(root / package_ref)
+        artifact = inspect_package(root / package_ref)
+        if upload_digest is not None and upload_digest != artifact.digest_sha256:
+            raise PackageAdmissionConflict("package bytes disagree with the confirmed upload")
+        return artifact
 
     def review(
         self, package_ref: str, *, target_instance_key: str, profile_revision: int

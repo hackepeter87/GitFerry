@@ -57,8 +57,26 @@ test("resumes failed validation with the same ID and displays server conflict", 
   await open(page, [failed]);
   await page.getByRole("button", { name: /upload-failed/ }).click();
   await expect(page.getByRole("alert").first()).toContainText("archive-conflict");
-  await page.getByRole("button", { name: "Resume validation" }).click();
+  await page.getByRole("button", { name: "Restart validation" }).click();
   await expect(page.getByRole("alert").first()).toContainText("archive-conflict");
+  expect(resumed).toBe(true);
+});
+
+test("shows cancellation and restarts validation from the retained archive", async ({ page }) => {
+  const cancelled = { ...ready, upload_id: "upload-cancelled", status: "failed", summary: null, error_code: "upload-cancelled" };
+  let resumed = false;
+  await page.route("**/api/v1/package-uploads/upload-cancelled", (route) => route.fulfill({ json: resumed ? { ...ready, upload_id: "upload-cancelled" } : cancelled }));
+  await page.route("**/api/v1/package-uploads/upload-cancelled/resume", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    resumed = true;
+    await route.fulfill({ json: { ...ready, upload_id: "upload-cancelled" } });
+  });
+  await open(page, [cancelled]);
+  await page.getByRole("button", { name: /upload-cancelled/ }).click();
+  await expect(page.getByText("Status:").locator(".." )).toContainText("Cancelled");
+  await expect(page.getByRole("alert")).toContainText("confirmed archive are retained");
+  await page.getByRole("button", { name: "Restart validation" }).click();
+  await expect(page.getByText("Package validation completed.")).toBeVisible();
   expect(resumed).toBe(true);
 });
 

@@ -674,6 +674,8 @@ class PlanService:
             row = self._get_row(c, plan_id)
             if row["status"] in ("confirmed", "cancelled", "blocked", "failed"):
                 return self._read(c, plan_id)
+            if row["cancel_requested"]:
+                return self._read(c, plan_id)
             c.execute(
                 "UPDATE transfer_plans SET cancel_requested=1,updated_at=? WHERE plan_id=?",
                 (now(), plan_id),
@@ -699,8 +701,6 @@ class PlanService:
             row = self._get_row(c, plan_id)
             if row["status"] not in {"queued", "preflighting", "running"}:
                 raise PlanConflict("plan is not executable")
-            if row["cancel_requested"]:
-                return self._transition_row(c, row, "cancelled", "cancelled at safe boundary")
             try:
                 self._validate(c, row)
             except PlanConflict as exc:
@@ -709,6 +709,8 @@ class PlanService:
                 return self._transition_row(
                     c, row, "blocked", "operation journal requires reconciliation"
                 )
+            if row["cancel_requested"]:
+                return self._transition_row(c, row, "cancelled", "cancelled at safe boundary")
             return self._transition_row(c, row, "preflighting")
 
     def finish(self, plan_id: str, status: str, reason: str | None = None) -> dict[str, Any]:

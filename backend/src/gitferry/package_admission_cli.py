@@ -11,6 +11,7 @@ from typing import Any
 
 from gitferry.application_package import PackageError
 from gitferry.package_admission import PackageAdmissionConflict, PackageAdmissions
+from gitferry.package_uploads import PackageUploads
 from gitferry.runtime import RuntimePaths
 from gitferry.state_store import StateStore, StateStoreError
 
@@ -30,6 +31,11 @@ def configure(parser: argparse.ArgumentParser, database_default: str | None) -> 
     listing.add_argument(
         "--database", type=Path, default=database_default, required=database_default is None
     )
+    history = actions.add_parser("upload-history")
+    history.add_argument(
+        "--database", type=Path, default=database_default, required=database_default is None
+    )
+    history.add_argument("--upload-id", required=True)
     for name in ("review", "admit", "plan-review", "prepare-plan"):
         action = actions.add_parser(name)
         common(action)
@@ -61,8 +67,18 @@ def _refs(values: list[str]) -> dict[str, str]:
 def execute(args: argparse.Namespace) -> int:
     try:
         state = StateStore(args.database)
-        service = PackageAdmissions(state, _paths(args.database), require_trust=True)
+        paths = _paths(args.database)
         action = args.intake_action
+        if action == "upload-history":
+            receipt = PackageUploads(state, paths, require_trust=True).get(args.upload_id)
+            print(
+                json.dumps(
+                    {"upload_id": receipt["upload_id"], "events": receipt["events"]},
+                    sort_keys=True,
+                )
+            )
+            return 0
+        service = PackageAdmissions(state, paths, require_trust=True)
         if action == "list":
             result: Any = service.list()
         else:

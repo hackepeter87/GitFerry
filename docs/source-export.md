@@ -33,10 +33,37 @@ status if automatic polling has stopped. An uncertain create response must be re
 same saved request ID, not treated as proof that no command exists.
 
 The protected `/api/v1/exports` endpoints provide list/create, recipient registrations, status,
-explicit queueing and download. Writes require the existing admin session and CSRF header.
+explicit queueing, cancellation and download. Writes require the existing admin session and CSRF header.
 Download streams from owned persistent storage; it does not load the full package into browser
 JavaScript memory. The work directory retains both download evidence and the ZIP. Do not delete
 or replace confirmed files as a retry procedure.
+
+### Stop and resume a saved export
+
+Use **Cancel export** on a queued or running export. A queued export stops
+immediately. A running export records the request and finishes its current
+bounded source or packaging step before stopping at a safe boundary. Once the
+worker records **Publishing verified archive**, it finishes publishing the
+verified candidate and the export can become `ready`. Saved exports are
+read-only against the source system.
+
+Use **Resume this export** to queue the same selection and ID. A still-valid,
+confirmed capture is reused. If capture did not finish, GitFerry reads the
+source again after checking its current registration and selection. Incomplete
+working files left by a process crash can remain until that retry. Reloading
+the browser, restarting the service or replaying the original creation request
+does not undo a cancellation.
+
+The local CLI controls the same managed export queue:
+
+```sh
+gitferry exports cancel --database STATE_PATH --export-id selected-export
+gitferry exports resume --database STATE_PATH --export-id selected-export
+```
+
+These commands control the background export worker. Standalone
+`gitferry exports run` captures in the invoking process. A change to the selected
+scope requires a new export ID.
 
 ## CLI capture and inspect
 

@@ -21,7 +21,7 @@ from gitferry.auth_api import (
 from gitferry.connection_profiles import ProfileValidationError
 from gitferry.operations import ExecutorBusy
 from gitferry.package_archive import ArchiveStorageError, ArchiveTrustError
-from gitferry.package_uploads import PackageUploads, UploadConflict, UploadLimit
+from gitferry.package_uploads import PackageUploads, UploadCancelled, UploadConflict, UploadLimit
 from gitferry.plan_api import _json_body
 from gitferry.runtime import RuntimeStorageError
 from gitferry.state_store import StateStoreError
@@ -44,6 +44,8 @@ def _error(error: Exception) -> AuthBoundaryError:
         return error
     if isinstance(error, UploadLimit):
         return AuthBoundaryError(413, "upload_limit", "The archive exceeds the upload limit")
+    if isinstance(error, UploadCancelled):
+        return AuthBoundaryError(409, "upload_cancelled", "The upload was cancelled")
     if isinstance(error, ExecutorBusy):
         return AuthBoundaryError(
             409, "executor_busy", "Another operation is active. Retry this upload later."
@@ -104,6 +106,15 @@ def create_package_upload_router(settings: AuthCookieSettings) -> APIRouter:
     def get(upload_id: str, request: Request) -> Any:
         return run(lambda: _service(request).get(upload_id))
 
+    @router.post("/{upload_id}/cancel", dependencies=write)
+    async def cancel(upload_id: str, request: Request) -> dict[str, Any]:
+        try:
+            if await _json_body(request):
+                raise AuthBoundaryError(400, "invalid_request", "Cancel accepts an empty object")
+            return await run_in_threadpool(_service(request).cancel, upload_id)
+        except Exception as error:
+            raise _error(error) from None
+
     @router.put("/{upload_id}", dependencies=write)
     async def upload(upload_id: str, request: Request) -> dict[str, Any]:
         try:
@@ -124,10 +135,56 @@ def create_package_upload_router(settings: AuthCookieSettings) -> APIRouter:
             timeout = float(os.environ.get("GITFERRY_UPLOAD_TIMEOUT_SECONDS", "900"))
             if not 0 < timeout <= 86400:
                 raise AuthBoundaryError(503, "upload_configuration", "Upload time limit is invalid")
+
+            async def stream_body(send: anyio.abc.ObjectSendStream[bytes]) -> None:
+                async with send:
+                    async for chunk in request.stream():
+                        await send.send(chunk)
+
             with service.receiving(upload_id, size) as sink:
                 with anyio.fail_after(timeout):
-                    async for chunk in request.stream():
-                        await run_in_threadpool(sink.write, chunk)
+                    send, receive = anyio.create_memory_object_stream[bytes](1)
+                    async with send, receive:
+                        body_scope = anyio.CancelScope()
+                        cancelled = False
+                        producer_error: Exception | None = None
+
+                        async def pump_body() -> None:
+                            nonlocal producer_error
+                            with body_scope:
+                                try:
+                                    await stream_body(send)
+                                except Exception as error:
+                                    producer_error = error
+
+                        async with anyio.create_task_group() as tasks:
+                            tasks.start_soon(pump_body)
+                            while True:
+                                try:
+                                    with anyio.move_on_after(0.5) as poll:
+                                        chunk = await receive.receive()
+                                except anyio.EndOfStream:
+                                    break
+                                if poll.cancel_called:
+                                    try:
+                                        await run_in_threadpool(
+                                            service._check_not_cancelled, upload_id
+                                        )
+                                    except UploadCancelled:
+                                        body_scope.cancel()
+                                        cancelled = True
+                                        break
+                                    continue
+                                try:
+                                    await run_in_threadpool(sink.write, chunk)
+                                except UploadCancelled:
+                                    body_scope.cancel()
+                                    cancelled = True
+                                    break
+                        if cancelled:
+                            raise UploadCancelled("upload was cancelled")
+                        if producer_error is not None:
+                            raise producer_error
                 # The completed body is processed independently of browser
                 # polling. No entire-file allocation and no target API call.
                 return await run_in_threadpool(sink.finish)

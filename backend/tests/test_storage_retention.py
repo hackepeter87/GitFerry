@@ -359,6 +359,12 @@ with service.receiving('crash-left',int(sys.argv[2])) as sink:
     assert service.get("crash-left")["status"] == "failed"
     assert service.get("crash-left")["error_code"] == "upload-staging-expired"
     assert "staging_token" not in service.get("crash-left")
+    event = service.get("crash-left")["events"][-1]
+    assert (event["action"], event["from_status"], event["to_status"]) == (
+        "staging_expired",
+        "receiving",
+        "failed",
+    )
 
 
 def test_retry_refreshes_expiry_before_part_and_crash_is_not_immediately_expired(

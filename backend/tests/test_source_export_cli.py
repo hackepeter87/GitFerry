@@ -8,6 +8,22 @@ from gitferry import source_export_cli
 from gitferry.cli import main
 from gitferry.source_exports import GiteaBundleError, SourceSnapshotError
 from test_source_exports import configure as configure_source
+from test_source_exports import requested
+
+
+def test_cli_cancels_and_resumes_the_same_export(tmp_path, monkeypatch, capsys) -> None:
+    service = configure_source(tmp_path)
+    monkeypatch.setenv("GITFERRY_PACKAGE_DIR", str(service.paths.package_directory))
+    monkeypatch.setenv("GITFERRY_WORK_DIR", str(service.paths.work_directory))
+    service.prepare(requested(), export_id="local-export")
+    args = ["--database", str(service.state.path), "--export-id", "local-export"]
+
+    assert main(["exports", "cancel", *args]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "cancelled"
+    assert main(["exports", "resume", *args]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["export_id"] == "local-export"
+    assert resumed["status"] == "queued" and not resumed["cancel_requested"]
 
 
 def test_exports_prepare_list_show_route_to_source_service(
