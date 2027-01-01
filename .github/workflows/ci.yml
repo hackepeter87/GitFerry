@@ -111,11 +111,11 @@ jobs:
         timeout-minutes: 2
         run: make doctor
       - name: Run Gitea integration
-        timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.inject_integration_timeout) && 5 || 25 }}
+        timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.inject_integration_timeout) && 5 || 30 }}
         env:
-          # Keep the probe bounded while allowing time for browser and native payload scenarios.
-          # The outer step also has to cover image setup and report finalization.
-          GITFERRY_IT_PROBE_TIMEOUT_SECONDS: "1200"
+          # The full transfer recovery matrix includes several real worker restarts.
+          # The outer step also covers image setup, evidence collection, and cleanup.
+          GITFERRY_IT_PROBE_TIMEOUT_SECONDS: "1500"
           GITFERRY_IT_INJECT_FAILURE: ${{ (github.event_name == 'workflow_dispatch' && inputs.inject_integration_timeout) && 'timeout-after-environment-start' || (github.event_name == 'workflow_dispatch' && inputs.inject_integration_failure) && 'after-environment-start' || '' }}
           GITFERRY_IT_INJECT_TIMEOUT_SECONDS: ${{ (github.event_name == 'workflow_dispatch' && inputs.inject_integration_timeout) && '30' || '' }}
         run: make test-integration
