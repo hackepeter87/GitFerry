@@ -85,35 +85,9 @@ def _assert_isolated(side: str) -> None:
 def _cert(root: Path) -> ssl.SSLContext:
     certificate = root / "trusted.pem"
     key = root / "trusted.key"
-    if not certificate.exists():
-        subprocess.run(  # noqa: S603
-            [  # noqa: S607
-                "openssl",
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-days",
-                "1",
-                "-keyout",
-                str(key),
-                "-out",
-                str(certificate),
-                "-subj",
-                "/CN=localhost",
-                "-addext",
-                "subjectAltName=DNS:localhost",
-                "-addext",
-                "basicConstraints=critical,CA:TRUE",
-            ],
-            check=True,
-            capture_output=True,
-        )
-        certificate.chmod(0o600)
-        key.chmod(0o600)
-    context = ssl.create_default_context(cafile=str(certificate))
-    return context
+    if not certificate.is_file() or not key.is_file():
+        raise RuntimeError("integration harness did not provide the native payload TLS fixture")
+    return ssl.create_default_context(cafile=str(certificate))
 
 
 def _token(root: Path, side: str) -> str:
