@@ -414,6 +414,8 @@ def test_trusted_legacy_revalidation_uses_work_growth_without_recharging_package
         "archive-proof-expansion",
     ]
     assert [(item.stage, item.label) for item in calls[1]] == [("work", "archive-proof-expansion")]
+    assert calls[1][0].inodes > 0
+    assert calls[1][0].bytes > len(data)
     assert result["summary"]["transport_trust"]["status"] == "legacy"
 
 
@@ -422,6 +424,64 @@ def test_managed_preflight_rechecks_package_growth_with_real_capacity_math(tmp_p
     service.capacity_check = preflight_capacity
     result = receive(service, data, "managed-preflight")
     assert result["status"] == "ready"
+
+
+def test_extraction_recheck_counts_allocated_file_and_directory_inodes(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    exact = []
+
+    def allow(demands, _roots):
+        exact.extend(demands)
+        return CapacityReport((), ())
+
+    service.capacity_check = allow
+    receive(service, data, "allocation-check")
+    expansion = [d for d in exact if d.label == "package-expansion"][-1]
+    assert expansion.bytes > len(data)
+    assert expansion.inodes > 1
+
+
+def test_inode_shortfall_stops_extraction_before_package_creation(tmp_path, monkeypatch) -> None:
+    from gitferry import package_archive
+
+    service, data = setup(tmp_path)
+    calls = []
+
+    def reject_extraction(demands, _roots):
+        calls.append(tuple(demands))
+        if any(d.label == "package-expansion" and d.inodes for d in demands):
+            requested = sum(d.bytes for d in demands) + 10
+            labels = tuple(f"{d.stage}:{d.label}" for d in demands)
+            return CapacityReport(
+                (),
+                (
+                    CapacityShortfall(
+                        "volume-1",
+                        labels,
+                        requested,
+                        0,
+                        requested,
+                        requested_inodes=demands[0].inodes,
+                        available_inodes=0,
+                        shortfall_inodes=demands[0].inodes,
+                    ),
+                ),
+            )
+        return CapacityReport((), ())
+
+    service.capacity_check = reject_extraction
+    with monkeypatch.context() as blocked:
+        blocked.setattr(
+            package_archive,
+            "_extract_member",
+            lambda *_args: pytest.fail("extraction began before capacity was available"),
+        )
+        with pytest.raises(CapacityShortfallError):
+            receive(service, data, "inode-blocked")
+    assert any(d.label == "package-expansion" and d.inodes > 0 for d in calls[-1])
+    assert not (service.paths.package_directory / "inode-blocked").exists()
+    service.capacity_check = lambda _demands, _roots: CapacityReport((), ())
+    assert service.resume("inode-blocked")["status"] == "ready"
 
 
 def test_managed_application_enables_capacity_preflight_by_default(tmp_path, monkeypatch) -> None:

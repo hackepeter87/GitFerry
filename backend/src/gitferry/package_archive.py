@@ -28,6 +28,7 @@ from gitferry.application_package import (
     inspect_package,
     package_path,
 )
+from gitferry.storage_capacity import CapacityPreflightError
 from gitferry.transport import MAX_MANIFEST_BYTES, ManifestValidationError, _parse
 from gitferry.transport_envelope import (
     ENVELOPE_NAME,
@@ -360,6 +361,7 @@ def receive_package_archive(
     before_publish: Callable[[PackageArtifact], None] | None = None,
     policy: ArchivePolicy | None = None,
     before_trusted_publish: Callable[[PackageArtifact, ArchiveEvidence], None] | None = None,
+    before_extract: Callable[[Path, int, int], None] | None = None,
 ) -> PackageArtifact:
     """Safely receive a stored ZIP archive into a new package directory."""
     if before_trusted_publish is not None and policy is None:
@@ -370,7 +372,7 @@ def receive_package_archive(
         raise PackageError("package destination already exists")
     destination = destination.absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=f".{destination.name}.", dir=destination.parent))
+    staging: Path | None = None
     try:
         source_fd = os.open(
             source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -417,6 +419,14 @@ def receive_package_archive(
                 evidence, verified = _inspect_archive_trust(
                     archive, members, policy, archive_sha256
                 )
+                if before_extract is not None:
+                    allocated_bytes, allocated_inodes = _extraction_allocation(
+                        members, destination.parent
+                    )
+                    before_extract(destination.parent, allocated_bytes, allocated_inodes)
+                staging = Path(
+                    tempfile.mkdtemp(prefix=f".{destination.name}.", dir=destination.parent)
+                )
                 used = [0]
                 for name, info in members.items():
                     if name not in {ENVELOPE_NAME, SIGNATURE_NAME}:
@@ -429,6 +439,8 @@ def receive_package_archive(
                 final_details.st_ctime_ns,
             ):
                 raise PackageError("archive source changed during receipt")
+        if staging is None:
+            raise PackageError("archive extraction did not start")
         artifact = inspect_package(staging)
         if verified is not None and (
             artifact.files != verified.files
@@ -456,4 +468,46 @@ def receive_package_archive(
     except (OSError, zipfile.BadZipFile, UnicodeError, EOFError) as exc:
         raise PackageError("invalid package archive") from exc
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _extraction_allocation(members: dict[str, zipfile.ZipInfo], root: Path) -> tuple[int, int]:
+    """Estimate allocated blocks and inodes for the validated extraction inventory."""
+    controls = {ENVELOPE_NAME, SIGNATURE_NAME}
+    try:
+        capacity = os.statvfs(root)
+    except OSError as exc:
+        raise CapacityPreflightError("archive extraction capacity is unavailable") from exc
+    block_size = max(capacity.f_bsize, capacity.f_frsize)
+    if block_size <= 0:
+        raise CapacityPreflightError("archive extraction capacity is unavailable")
+
+    directory_children: dict[str, int] = {"": 0}
+    allocation = 0
+    file_count = 0
+    for name, info in members.items():
+        if name in controls:
+            continue
+        parts = PurePosixPath(name).parts
+        parent = ""
+        for part in parts[:-1]:
+            directory = f"{parent}/{part}" if parent else part
+            if directory not in directory_children:
+                directory_children[directory] = 0
+                directory_children[parent] += 1
+            parent = directory
+        directory_children[parent] += 1
+        file_count += 1
+        allocation += ((info.file_size + block_size - 1) // block_size) * block_size
+        if allocation > (1 << 63) - 1:
+            raise PackageError("archive extraction capacity exceeds supported bounds")
+
+    # Reserve directory-entry space at a conservative fixed minimum per entry,
+    # rounded independently for every directory, plus one block for directory metadata.
+    for entries in directory_children.values():
+        directory_bytes = block_size + entries * 512
+        allocation += ((directory_bytes + block_size - 1) // block_size) * block_size
+        if allocation > (1 << 63) - 1:
+            raise PackageError("archive extraction capacity exceeds supported bounds")
+    return allocation, file_count + len(directory_children)

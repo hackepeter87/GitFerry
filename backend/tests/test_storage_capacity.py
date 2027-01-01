@@ -21,8 +21,12 @@ def _directory(path: Path) -> Path:
     return path
 
 
-def _statvfs(available: int, *, flags: int = 0) -> SimpleNamespace:
-    return SimpleNamespace(f_bavail=available, f_frsize=1, f_flag=flags)
+def _statvfs(available: int, *, flags: int = 0, inodes: int | None = None) -> SimpleNamespace:
+    values = {"f_bavail": available, "f_frsize": 1, "f_flag": flags}
+    if inodes is not None:
+        values["f_favail"] = inodes
+        values["f_files"] = 100
+    return SimpleNamespace(**values)
 
 
 def _mock_roots(
@@ -143,6 +147,38 @@ def test_low_space_reports_shortfall_with_requested_and_available_bytes(
     assert shortfall.requested_bytes == 2_000 + DEFAULT_SAFETY_MARGIN_BYTES
     assert shortfall.available_bytes == 1_000
     assert shortfall.shortfall_bytes == shortfall.requested_bytes - 1_000
+
+
+def test_inode_shortfall_is_reported_when_filesystem_exposes_free_inodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _directory(tmp_path / "private-root")
+    target = _directory(root / "target")
+    _mock_roots(monkeypatch, {root: 8, target: 8}, {root: 1_000_000_000, target: 1_000_000_000})
+    monkeypatch.setattr(os, "statvfs", lambda _path: _statvfs(1_000_000_000, inodes=4))
+    report = preflight_capacity(
+        [CapacityDemand("receive", "tiny-files", target, 1, inodes=5)],
+        managed_roots={"receive": root},
+    )
+    assert not report.fits
+    assert report.shortfalls[0].requested_inodes == 5
+    assert report.shortfalls[0].available_inodes == 4
+    assert report.shortfalls[0].shortfall_inodes == 1
+    assert report.shortfalls[0].shortfall_bytes == 0
+
+    exhausted = _statvfs(1_000_000_000, inodes=0)
+    monkeypatch.setattr(os, "statvfs", lambda _path: exhausted)
+    assert not preflight_capacity(
+        [CapacityDemand("receive", "tiny-files", target, 1, inodes=5)],
+        managed_roots={"receive": root},
+    ).fits
+
+    exhausted.f_files = 0
+    unknown = preflight_capacity(
+        [CapacityDemand("receive", "tiny-files", target, 1, inodes=5)],
+        managed_roots={"receive": root},
+    )
+    assert unknown.fits and unknown.filesystems[0].available_inodes is None
 
 
 def test_read_only_or_lost_volume_fails_closed(

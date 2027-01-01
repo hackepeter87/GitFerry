@@ -127,6 +127,17 @@ class PackageUploads:
         if not report.fits:
             raise CapacityShortfallError(report)
 
+    def _extraction_capacity_callback(
+        self, stage: str, label: str
+    ) -> Callable[[Path, int, int], None] | None:
+        if self.capacity_check is None:
+            return None
+
+        def check(path: Path, allocated_bytes: int, inodes: int) -> None:
+            self._check_capacity([CapacityDemand(stage, label, path, allocated_bytes, inodes)])
+
+        return check
+
     def _receiving_capacity_demands(
         self, upload_id: str, archive_size: int
     ) -> Sequence[CapacityDemand]:
@@ -285,37 +296,20 @@ class PackageUploads:
                                 )
                             remember(artifact, evidence)
 
-                        self._check_capacity(
-                            [
-                                CapacityDemand(
-                                    "work",
-                                    "archive-proof-expansion",
-                                    directory,
-                                    int(job["archive_size"]),
-                                )
-                            ]
-                        )
                         with tempfile.TemporaryDirectory(
                             prefix="archive-proof-", dir=directory
-                        ) as work:
+                        ) as proof_work:
                             receive_package_archive(
                                 archive,
-                                Path(work) / "verified",
+                                Path(proof_work) / "verified",
                                 max_bytes=self.max_bytes,
                                 policy=archive_policy(self.state),
                                 before_trusted_publish=adopt,
+                                before_extract=self._extraction_capacity_callback(
+                                    "work", "archive-proof-expansion"
+                                ),
                             )
             else:
-                self._check_capacity(
-                    [
-                        CapacityDemand(
-                            "package",
-                            "package-expansion",
-                            root,
-                            int(job["archive_size"]),
-                        )
-                    ]
-                )
                 artifact = receive_package_archive(
                     archive,
                     destination,
@@ -323,6 +317,9 @@ class PackageUploads:
                     before_publish=None if self.require_trust else remember,
                     policy=archive_policy(self.state) if self.require_trust else None,
                     before_trusted_publish=remember if self.require_trust else None,
+                    before_extract=self._extraction_capacity_callback(
+                        "package", "package-expansion"
+                    ),
                 )
             if after_publish_hook is not None:
                 after_publish_hook()

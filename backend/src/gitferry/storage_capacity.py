@@ -36,6 +36,7 @@ class CapacityDemand:
     label: str
     path: Path
     bytes: int
+    inodes: int = 0
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,9 @@ class CapacityShortfall:
     requested_bytes: int
     available_bytes: int
     shortfall_bytes: int
+    requested_inodes: int = 0
+    available_inodes: int | None = None
+    shortfall_inodes: int = 0
 
 
 @dataclass(frozen=True)
@@ -60,6 +64,8 @@ class FilesystemCapacity:
     reserved_bytes: int
     requested_bytes: int
     available_bytes: int
+    expected_inodes: int = 0
+    available_inodes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -100,7 +106,7 @@ def preflight_capacity(
         roots[stage] = _private_directory(root, "managed storage root")
 
     seen: set[tuple[str, str]] = set()
-    grouped: dict[int, list[tuple[CapacityDemand, int]]] = defaultdict(list)
+    grouped: dict[int, list[tuple[CapacityDemand, int, int | None]]] = defaultdict(list)
     for demand in demands:
         if not isinstance(demand, CapacityDemand):
             raise CapacityPreflightError("capacity demands must use CapacityDemand values")
@@ -113,6 +119,7 @@ def preflight_capacity(
         if demand.stage not in roots:
             raise CapacityPreflightError("capacity demand has no supplied managed root")
         _bounded_int(demand.bytes, "capacity demand bytes")
+        _bounded_int(demand.inodes, "capacity demand inodes")
         if not isinstance(demand.path, Path):
             raise CapacityPreflightError("capacity demand paths must be Path values")
         path, metadata = _existing_directory(demand.path, "capacity demand path")
@@ -122,8 +129,8 @@ def preflight_capacity(
             raise CapacityPreflightError(
                 "capacity demand path is outside its supplied managed root"
             ) from None
-        volume_available = _available_bytes(path)
-        grouped[metadata.st_dev].append((demand, volume_available))
+        volume_available, volume_inodes = _available_capacity(path)
+        grouped[metadata.st_dev].append((demand, volume_available, volume_inodes))
 
     reservations = reserved_bytes_by_device or {}
     if not isinstance(reservations, Mapping):
@@ -138,16 +145,24 @@ def preflight_capacity(
     shortfalls: list[CapacityShortfall] = []
     for index, (device, items) in enumerate(sorted(grouped.items()), start=1):
         volume = f"volume-{index}"
-        expected = _sum_bounded((item.bytes for item, _ in items), "expected growth bytes")
+        expected = _sum_bounded((item.bytes for item, _, _ in items), "expected growth bytes")
+        expected_inodes = _sum_bounded(
+            (item.inodes for item, _, _ in items), "expected growth inodes"
+        )
         margin = max(
             DEFAULT_SAFETY_MARGIN_BYTES,
             (expected * DEFAULT_SAFETY_MARGIN_PERCENT + 99) // 100,
         )
         requested = _sum_bounded((expected, margin), "requested bytes")
-        raw_available = min(available for _, available in items)
+        raw_available = min(available for _, available, _ in items)
+        inode_observations = [value for _, _, value in items if value is not None]
+        available_inodes = min(inode_observations) if inode_observations else None
         reserved = reservations.get(device, 0)
         available = max(0, raw_available - reserved)
-        labels = tuple(sorted(f"{item.stage}:{item.label}" for item, _ in items))
+        inode_shortfall = (
+            max(0, expected_inodes - available_inodes) if available_inodes is not None else 0
+        )
+        labels = tuple(sorted(f"{item.stage}:{item.label}" for item, _, _ in items))
         filesystems.append(
             FilesystemCapacity(
                 volume=volume,
@@ -157,16 +172,21 @@ def preflight_capacity(
                 reserved_bytes=reserved,
                 requested_bytes=requested,
                 available_bytes=available,
+                expected_inodes=expected_inodes,
+                available_inodes=available_inodes,
             )
         )
-        if requested > available:
+        if requested > available or inode_shortfall > 0:
             shortfalls.append(
                 CapacityShortfall(
                     volume=volume,
                     labels=labels,
                     requested_bytes=requested,
                     available_bytes=available,
-                    shortfall_bytes=requested - available,
+                    shortfall_bytes=max(0, requested - available),
+                    requested_inodes=expected_inodes,
+                    available_inodes=available_inodes,
+                    shortfall_inodes=inode_shortfall,
                 )
             )
     return CapacityReport(tuple(filesystems), tuple(shortfalls))
@@ -177,11 +197,20 @@ def capacity_shortfall_message(report: CapacityReport) -> str:
     details = []
     for shortfall in report.shortfalls[:4]:
         labels = ", ".join(shortfall.labels[:4]) or "storage"
-        details.append(
-            f"{labels}: requested {shortfall.requested_bytes} bytes, "
-            f"available {shortfall.available_bytes} bytes, "
-            f"shortfall {shortfall.shortfall_bytes} bytes"
-        )
+        shortages = []
+        if shortfall.shortfall_bytes:
+            shortages.append(
+                f"requested {shortfall.requested_bytes} bytes, "
+                f"available {shortfall.available_bytes} bytes, "
+                f"shortfall {shortfall.shortfall_bytes} bytes"
+            )
+        if shortfall.shortfall_inodes:
+            shortages.append(
+                f"requested {shortfall.requested_inodes} inodes, "
+                f"available {shortfall.available_inodes} inodes, "
+                f"shortfall {shortfall.shortfall_inodes} inodes"
+            )
+        details.append(f"{labels}: " + "; ".join(shortages))
     return ("Insufficient local storage: " + "; ".join(details))[:1000]
 
 
@@ -211,7 +240,7 @@ def _private_directory(path: Path, description: str) -> Path:
         raise CapacityPreflightError(f"{description} must be privately owned by this runtime")
     if not metadata.st_mode & stat.S_IWUSR or not os.access(resolved, os.W_OK):
         raise CapacityPreflightError(f"{description} is not writable")
-    _available_bytes(resolved)
+    _available_capacity(resolved)
     return resolved
 
 
@@ -232,7 +261,7 @@ def _existing_directory(path: Path, description: str) -> tuple[Path, os.stat_res
     return resolved, metadata
 
 
-def _available_bytes(path: Path) -> int:
+def _available_capacity(path: Path) -> tuple[int, int | None]:
     try:
         values = os.statvfs(path)
     except OSError as error:
@@ -246,4 +275,14 @@ def _available_bytes(path: Path) -> int:
         raise CapacityPreflightError("filesystem fragment size is unavailable")
     if blocks_available and fragment_size > MAX_CAPACITY_BYTES // blocks_available:
         raise CapacityPreflightError("available filesystem bytes exceed supported bounds")
-    return blocks_available * fragment_size
+    total_inodes = getattr(values, "f_files", None)
+    free_inodes_value = getattr(values, "f_favail", None)
+    free_inodes = (
+        free_inodes_value
+        if type(total_inodes) is int
+        and total_inodes > 0
+        and type(free_inodes_value) is int
+        and 0 <= free_inodes_value <= min(total_inodes, MAX_CAPACITY_BYTES)
+        else None
+    )
+    return blocks_available * fragment_size, free_inodes

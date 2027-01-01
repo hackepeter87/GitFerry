@@ -11,8 +11,11 @@ the incoming archive and its possible extracted copy. Stored ZIP entries have
 no compression, so the declared archive size bounds the uncompressed file bytes.
 Before extracting or resuming, GitFerry checks the remaining growth again.
 The margin per checked filesystem is the larger of 256 MiB or 10% of the
-estimated growth. The estimate uses logical bytes. Per-file block allocation,
-directory overhead and inode availability still need separate checks. The existing writer lock serializes these checks with
+estimated growth. After ZIP inventory and trust validation, extraction checks
+round each file to the destination filesystem block size, account for directory
+entry space, and compare the required file and directory inodes with free inode
+counts when the filesystem reports them. The retained legacy proof path uses
+the same check on its temporary work-directory extraction. The existing writer lock serializes these checks with
 application operations. Other processes can still consume filesystem space, so
 a later write may fail with the original storage error.
 
