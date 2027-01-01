@@ -506,7 +506,6 @@ def run_source_export_probe() -> dict[str, Any]:
     )
     tampered_archive = PACKAGE / "source-export-tampered.zip"
     _tamper_archive(archive_host, tampered_archive)
-    docker_copy(tampered_archive, "gitferry-b:/package/source-export-tampered.zip")
     tampered_rejected = _reject_signed_archive(
         tampered_archive,
         WORK / "tampered-archive-receive",
