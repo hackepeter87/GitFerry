@@ -266,11 +266,14 @@ function formatSize(size: number | null): string {
         <li v-for="job in jobs" :key="job.export_id">
           <div><strong>{{ job.export_id }}</strong><span class="export-status" :data-status="job.status">{{ job.status === "prepared" ? "prepared, not queued" : job.status }}</span></div>
           <p class="supporting">{{ job.request.repositories.length }} repositories · {{ job.request.source_instance_key }} → {{ job.request.recipient_instance_key }}</p>
-          <p v-if="job.error_code" class="alert">Export failed: {{ job.error_code }}</p>
+          <p v-if="job.error_code === 'export-signing-unavailable'" class="alert">Signing is unavailable. Configure the local signing key or create a new export to replace a legacy download.</p>
+          <p v-else-if="job.error_code" class="alert">Export failed: {{ job.error_code }}</p>
           <button v-if="job.status === 'prepared' || job.status === 'failed'" type="button" :disabled="saving" @click="start(job)">{{ job.status === "failed" ? "Retry this export" : "Start export" }}</button>
           <template v-if="job.status === 'ready'">
             <p class="supporting">SHA-256: <code>{{ job.archive_sha256 }}</code> · {{ formatSize(job.archive_size) }}</p>
-            <a :href="sourceExportDownloadUrl(job.export_id)">Download archive</a>
+            <p v-if="job.signer_key_id" class="supporting">Signer: <code>{{ job.signer_key_id }}</code></p>
+            <p v-if="job.signer_key_id === null" class="supporting">This saved archive predates signing. Create a new signed export.</p>
+            <a v-else :href="sourceExportDownloadUrl(job.export_id)">Download archive</a>
           </template>
         </li>
       </ul>

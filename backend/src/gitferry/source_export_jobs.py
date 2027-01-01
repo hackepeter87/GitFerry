@@ -13,19 +13,29 @@ from typing import Any, BinaryIO
 from gitferry.application_package import _digest
 from gitferry.connection_probe import LocalReferences
 from gitferry.operations import OperationExecutor
-from gitferry.package_archive import _publish_file, write_package_archive
+from gitferry.package_archive import ArchiveTrustError, _publish_file, write_package_archive
+from gitferry.package_trust import configured_signing_key
 from gitferry.runtime import RuntimePaths
 from gitferry.source_exports import SourceExportConflict, SourceExports
 from gitferry.state_codec import now
 from gitferry.state_store import StateStore
+from gitferry.transport_envelope import key_id
 
 
 class SourceExportJobs:
     def __init__(
-        self, state: StateStore, paths: RuntimePaths, references: LocalReferences | None = None
+        self,
+        state: StateStore,
+        paths: RuntimePaths,
+        references: LocalReferences | None = None,
+        *,
+        require_signing: bool = False,
     ):
         self.state, self.paths = state, paths
-        self.exports = SourceExports(state, paths, references)
+        self.require_signing = require_signing
+        self.exports = SourceExports(
+            state, paths, references, require_transport_trust=require_signing
+        )
 
     def get(self, export_id: str) -> dict[str, Any]:
         capture = self.exports.get(export_id)
@@ -39,6 +49,7 @@ class SourceExportJobs:
             "status": delivery["status"] if delivery else "prepared",
             "archive_sha256": delivery["archive_sha256"] if delivery else None,
             "archive_size": delivery["archive_size"] if delivery else None,
+            "signer_key_id": delivery["signer_key_id"] if delivery else None,
             "error_code": delivery["error_code"] if delivery else capture["error_code"],
             "updated_at": delivery["updated_at"] if delivery else capture["updated_at"],
         }
@@ -73,8 +84,8 @@ class SourceExportJobs:
             if row is None:
                 timestamp = now()
                 connection.execute(
-                    "INSERT INTO source_export_deliveries VALUES "
-                    "(?,'queued',NULL,NULL,NULL,NULL,?,?)",
+                    "INSERT INTO source_export_deliveries (export_id,status,created_at,updated_at) "
+                    "VALUES (?,'queued',?,?)",
                     (export_id, timestamp, timestamp),
                 )
             elif row["status"] == "failed":
@@ -126,16 +137,23 @@ class SourceExportJobs:
                     (now(), export_id),
                 )
             try:
-                self.exports._run_owned(export_id)
                 directory = self._directory(export_id, create=True)
                 archive = directory / "package.zip"
+                signing_key = (
+                    configured_signing_key()
+                    if self.require_signing and not archive.exists()
+                    else None
+                )
+                self.exports._run_owned(export_id)
                 with self.state.read_connection() as connection:
                     candidate = connection.execute(
-                        "SELECT candidate_digest,archive_size FROM source_export_deliveries "
-                        "WHERE export_id=?",
+                        "SELECT candidate_digest,archive_size,signer_key_id "
+                        "FROM source_export_deliveries WHERE export_id=?",
                         (export_id,),
                     ).fetchone()
                 if archive.exists() or archive.is_symlink():
+                    if self.require_signing and candidate[2] is None:
+                        raise ArchiveTrustError("legacy download requires a new signed export")
                     if candidate[0] is None or candidate[1] is None:
                         raise SourceExportConflict("published archive lacks local evidence")
                     size, digest = _digest(archive, limit=candidate[1])
@@ -150,13 +168,18 @@ class SourceExportJobs:
                         if leftover.is_symlink() or (leftover.exists() and not leftover.is_file()):
                             raise SourceExportConflict("download staging is not a regular file")
                         leftover.unlink(missing_ok=True)
-                    write_package_archive(self.paths.package_directory / export_id, staging)
+                    if self.require_signing and signing_key is None:
+                        raise ArchiveTrustError("published archive disappeared during signing")
+                    write_package_archive(
+                        self.paths.package_directory / export_id, staging, signing_key=signing_key
+                    )
                     size, digest = _digest(staging)
+                    signer = key_id(signing_key.public_key()) if signing_key is not None else None
                     with self.state.transaction() as connection:
                         connection.execute(
                             "UPDATE source_export_deliveries SET candidate_digest=?,archive_size=?,"
-                            "updated_at=? WHERE export_id=?",
-                            (digest, size, now(), export_id),
+                            "signer_key_id=?,updated_at=? WHERE export_id=?",
+                            (digest, size, signer, now(), export_id),
                         )
                     _publish_file(staging, archive)
                 if after_publish_hook is not None:
@@ -167,12 +190,17 @@ class SourceExportJobs:
                         "archive_size=?,updated_at=? WHERE export_id=?",
                         (digest, size, now(), export_id),
                     )
-            except Exception:
+            except Exception as exc:
+                code = (
+                    "export-signing-unavailable"
+                    if isinstance(exc, ArchiveTrustError)
+                    else "export-delivery-not-confirmed"
+                )
                 with self.state.transaction() as connection:
                     connection.execute(
                         "UPDATE source_export_deliveries SET status='failed',"
-                        "error_code='export-delivery-not-confirmed',updated_at=? WHERE export_id=?",
-                        (now(), export_id),
+                        "error_code=?,updated_at=? WHERE export_id=?",
+                        (code, now(), export_id),
                     )
         return self.get(export_id)
 
@@ -180,6 +208,8 @@ class SourceExportJobs:
         job = self.get(export_id)
         if job["status"] != "ready":
             raise SourceExportConflict("export download is not ready")
+        if self.require_signing and job["signer_key_id"] is None:
+            raise SourceExportConflict("legacy download requires a new signed export")
         archive = self._directory(export_id, create=False) / "package.zip"
         descriptor = os.open(
             archive, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)

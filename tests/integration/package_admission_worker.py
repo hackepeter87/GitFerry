@@ -21,6 +21,11 @@ from unittest.mock import patch
 import httpx
 import plan_worker
 from browser_runtime import process_exited, serve
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from fastapi.testclient import TestClient
 from gitferry.api import create_app
 from gitferry.auth import AuthService
@@ -29,11 +34,13 @@ from gitferry.connection_profiles import ConnectionProfile, ProfileService
 from gitferry.gitea_plan_adapter import GiteaPlanAdapter
 from gitferry.issue_operations import issue_values
 from gitferry.package_admission import PackageAdmissionConflict, PackageAdmissions
+from gitferry.package_uploads import PackageUploads
 from gitferry.plan_runner import PlanRunner
 from gitferry.runtime import RuntimePaths
 from gitferry.state_store import StateStore
 from gitferry.transfer_plans import PlanService
 from gitferry.transport_state import get_import_observation
+from gitferry.transport_trust import TransportTrust
 from native_browser_fixture import verify as verify_native_browser
 
 ROOT = Path("/state/package-admission")
@@ -106,6 +113,39 @@ def _references() -> LocalReferences:
     return LocalReferences(ROOT / "secrets", ROOT)
 
 
+def _ensure_signing_key() -> None:
+    signing_key = ROOT / "transport-signing-key.pem"
+    if signing_key.exists():
+        return
+    private = Ed25519PrivateKey.generate()
+    signing_key.write_bytes(
+        private.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    signing_key.chmod(0o600)
+    public_path = ROOT / "transport-public-key.pem"
+    public_path.write_bytes(
+        private.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+    public_path.chmod(0o644)
+
+
+def _trust_source_signers(state: StateStore) -> tuple[str, str]:
+    source_key = serialization.load_pem_public_key(
+        Path("/tmp/source-export-public-key.pem").read_bytes()
+    )
+    if not isinstance(source_key, Ed25519PublicKey):
+        raise RuntimeError("source signer public key is invalid")
+    trust = TransportTrust(state)
+    return trust.trust_signer(source_key, "provision"), trust.trust_signer(source_key, "return")
+
+
 def _unreachable(host: str, port: int) -> bool:
     try:
         with socket.create_connection((host, port), timeout=2):
@@ -148,6 +188,7 @@ def _managed_upload(state: StateStore, paths: RuntimePaths) -> dict[str, Any]:
         "GITFERRY_WORK_DIR": str(paths.work_directory),
         "GITFERRY_SECRET_DIR": str(ROOT / "secrets"),
         "GITFERRY_CA_DIR": str(ROOT),
+        "GITFERRY_SIGNING_KEY_FILE": str(ROOT / "transport-signing-key.pem"),
     }
     with patch.dict(os.environ, environment, clear=False):
         with TestClient(
@@ -197,6 +238,8 @@ def _initialize() -> tuple[PackageAdmissions, str, dict[str, Any]]:
         shutil.copyfile(directory_ca, ROOT / "directory.pem")
     _mint_user_tokens(ROOT / "secrets")
     state = StateStore(DATABASE)
+    _ensure_signing_key()
+    _trust_source_signers(state)
     DATABASE.chmod(0o600)
     paths = RuntimePaths(DATABASE, ROOT / "packages", ROOT / "work")
     before_upload = _counts(PackageAdmissions(state, paths))
@@ -603,6 +646,7 @@ def prepare_browser() -> dict[str, Any]:
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     for directory in (DATABASE.parent, ROOT / "packages", ROOT / "work", ROOT / "secrets"):
         directory.mkdir(mode=0o700, exist_ok=True)
+    _ensure_signing_key()
     shutil.copyfile("/tmp/package-admission-trusted.pem", ROOT / "trusted.pem")
     shutil.copyfile("/tmp/package-admission-trusted.key", ROOT / "trusted.key")
     directory_ca = Path("/run/directory-ca/ca.pem")
@@ -610,6 +654,7 @@ def prepare_browser() -> dict[str, Any]:
         shutil.copyfile(directory_ca, ROOT / "directory.pem")
     _mint_user_tokens(ROOT / "secrets")
     state = StateStore(DATABASE)
+    trusted_source_key, trusted_source_return_key = _trust_source_signers(state)
     DATABASE.chmod(0o600)
     AuthService(state).bootstrap_admin("synthetic.admin", "synthetic integration passphrase")
     service = PackageAdmissions(state, RuntimePaths(DATABASE, ROOT / "packages", ROOT / "work"))
@@ -618,6 +663,9 @@ def prepare_browser() -> dict[str, Any]:
         raise RuntimeError("browser setup unexpectedly contains application authority")
     return {
         "counts": counts,
+        "trusted_source_key_id": trusted_source_key,
+        "trusted_source_purpose": "provision",
+        "trusted_source_return_key_id": trusted_source_return_key,
         "target_only": _unreachable("source", 3000),
         "external_unreachable": _unreachable("1.1.1.1", 80),
     }
@@ -632,6 +680,7 @@ def serve_browser() -> None:
             "GITFERRY_WORK_DIR": str(ROOT / "work"),
             "GITFERRY_SECRET_DIR": str(ROOT / "secrets"),
             "GITFERRY_CA_DIR": str(ROOT),
+            "GITFERRY_SIGNING_KEY_FILE": str(ROOT / "transport-signing-key.pem"),
         }
     )
     plan_worker.ROOT, plan_worker.URL = ROOT, URL
@@ -714,6 +763,11 @@ def browser_upload_evidence() -> dict[str, Any]:
         "archive_sha256": row["archive_sha256"],
         "resumed_status": resumed.json()["status"],
         "counts_unchanged": counts == after,
+        "transport_trust": PackageUploads(
+            state,
+            RuntimePaths(DATABASE, ROOT / "packages", ROOT / "work"),
+            require_trust=True,
+        ).get(row["upload_id"])["summary"]["transport_trust"],
     }
     # Boolean derives from the complete asserted snapshot above, not a placeholder.
     (ROOT / "browser-upload.json").write_text(json.dumps(result))

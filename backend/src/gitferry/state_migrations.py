@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -823,5 +823,55 @@ CREATE INDEX git_import_observations_target
     21: """
 CREATE INDEX operation_events_by_operation
     ON operation_events(operation_id, event_id);
+""",
+    22: """
+ALTER TABLE source_export_deliveries ADD COLUMN signer_key_id TEXT;
+
+CREATE TABLE transport_trusted_signers (
+    key_id TEXT NOT NULL CHECK (length(key_id) = 64),
+    purpose TEXT NOT NULL CHECK (purpose IN ('provision', 'return')),
+    public_key BLOB NOT NULL CHECK (length(public_key) = 32),
+    status TEXT NOT NULL CHECK (status IN ('approved', 'revoked')),
+    created_at TEXT NOT NULL,
+    revoked_at TEXT,
+    PRIMARY KEY (key_id, purpose),
+    CHECK ((status = 'approved' AND revoked_at IS NULL)
+        OR (status = 'revoked' AND revoked_at IS NOT NULL))
+);
+
+CREATE TABLE transport_trust_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key_id TEXT NOT NULL CHECK (length(key_id) = 64),
+    purpose TEXT NOT NULL CHECK (purpose IN ('provision', 'return')),
+    action TEXT NOT NULL CHECK (action IN ('approved', 'revoked')),
+    public_key BLOB NOT NULL CHECK (length(public_key) = 32),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE transport_legacy_approvals (
+    archive_sha256 TEXT NOT NULL CHECK (length(archive_sha256) = 64),
+    purpose TEXT NOT NULL CHECK (purpose IN ('provision', 'return')),
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (archive_sha256, purpose)
+);
+
+CREATE TABLE transport_legacy_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    archive_sha256 TEXT NOT NULL CHECK (length(archive_sha256) = 64),
+    purpose TEXT NOT NULL CHECK (purpose IN ('provision', 'return')),
+    action TEXT NOT NULL CHECK (action = 'approved'),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE transport_archive_evidence (
+    package_ref TEXT PRIMARY KEY,
+    package_digest TEXT NOT NULL,
+    archive_sha256 TEXT NOT NULL CHECK (length(archive_sha256) = 64),
+    purpose TEXT NOT NULL CHECK (purpose IN ('provision', 'return')),
+    envelope BLOB,
+    signature BLOB,
+    CHECK ((envelope IS NULL AND signature IS NULL)
+        OR (envelope IS NOT NULL AND signature IS NOT NULL))
+);
 """,
 }

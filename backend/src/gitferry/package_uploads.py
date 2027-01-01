@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -14,7 +15,14 @@ from typing import Any, BinaryIO
 from gitferry.application_package import PackageArtifact, PackageError, _digest, inspect_package
 from gitferry.connection_profiles import _identifier
 from gitferry.operations import OperationExecutor
-from gitferry.package_archive import _publish_file, _sync_directory, receive_package_archive
+from gitferry.package_archive import (
+    ArchiveEvidence,
+    ArchiveTrustError,
+    _publish_file,
+    _sync_directory,
+    receive_package_archive,
+)
+from gitferry.package_trust import archive_policy, record_archive_evidence, verify_package_trust
 from gitferry.runtime import RuntimePaths
 from gitferry.state_codec import canonical_json, now
 from gitferry.state_store import StateStore
@@ -29,8 +37,16 @@ class UploadLimit(PackageError):
 
 
 class PackageUploads:
-    def __init__(self, state: StateStore, paths: RuntimePaths, *, max_bytes: int | None = None):
+    def __init__(
+        self,
+        state: StateStore,
+        paths: RuntimePaths,
+        *,
+        max_bytes: int | None = None,
+        require_trust: bool = False,
+    ):
         self.state, self.paths = state, paths
+        self.require_trust = require_trust
         self.max_bytes = (
             max_bytes
             if max_bytes is not None
@@ -158,27 +174,65 @@ class PackageUploads:
             if root.is_symlink() or not root.is_dir():
                 raise UploadConflict("package storage is unavailable")
             destination = root / upload_id
+
+            def remember(
+                artifact: PackageArtifact, evidence: ArchiveEvidence | None = None
+            ) -> None:
+                with self.state.transaction() as connection:
+                    if evidence is not None:
+                        if evidence.archive_sha256 != job["archive_sha256"]:
+                            raise ArchiveTrustError(
+                                "verified archive differs from the saved upload"
+                            )
+                        record_archive_evidence(connection, upload_id, artifact, evidence)
+                    connection.execute(
+                        "UPDATE package_uploads SET package_digest=?,updated_at=? "
+                        "WHERE upload_id=?",
+                        (artifact.digest_sha256, now(), upload_id),
+                    )
+
             if destination.exists() or destination.is_symlink():
                 if destination.is_symlink() or job["package_digest"] is None:
                     raise UploadConflict("unproven destination cannot be adopted")
                 artifact = inspect_package(destination)
                 if artifact.digest_sha256 != job["package_digest"]:
                     raise UploadConflict("published package changed")
+                if self.require_trust:
+                    with self.state.read_connection() as connection:
+                        evidence_present = connection.execute(
+                            "SELECT 1 FROM transport_archive_evidence WHERE package_ref=?",
+                            (upload_id,),
+                        ).fetchone()
+                    if evidence_present is None:
+
+                        def adopt(candidate: PackageArtifact, evidence: ArchiveEvidence) -> None:
+                            if (
+                                candidate.digest_sha256 != artifact.digest_sha256
+                                or candidate.files != artifact.files
+                            ):
+                                raise ArchiveTrustError(
+                                    "published package differs from the saved archive"
+                                )
+                            remember(artifact, evidence)
+
+                        with tempfile.TemporaryDirectory(
+                            prefix="archive-proof-", dir=directory
+                        ) as work:
+                            receive_package_archive(
+                                archive,
+                                Path(work) / "verified",
+                                max_bytes=self.max_bytes,
+                                policy=archive_policy(self.state),
+                                before_trusted_publish=adopt,
+                            )
             else:
-
-                def remember(artifact: PackageArtifact) -> None:
-                    with self.state.transaction() as connection:
-                        connection.execute(
-                            "UPDATE package_uploads SET package_digest=?,updated_at=? "
-                            "WHERE upload_id=?",
-                            (artifact.digest_sha256, now(), upload_id),
-                        )
-
                 artifact = receive_package_archive(
                     archive,
                     destination,
                     max_bytes=self.max_bytes,
-                    before_publish=remember,
+                    before_publish=None if self.require_trust else remember,
+                    policy=archive_policy(self.state) if self.require_trust else None,
+                    before_trusted_publish=remember if self.require_trust else None,
                 )
             if after_publish_hook is not None:
                 after_publish_hook()
@@ -193,14 +247,23 @@ class PackageUploads:
                 inventory_complete=False,
             )
             with self.state.transaction() as connection:
+                if self.require_trust:
+                    summary["transport_trust"] = verify_package_trust(
+                        self.state, connection, upload_id, artifact
+                    )
                 connection.execute(
                     "UPDATE package_uploads SET status='ready',summary_json=?,"
                     "error_code=NULL,updated_at=? "
                     "WHERE upload_id=?",
                     (canonical_json(summary), now(), upload_id),
                 )
-        except Exception:
-            self._failed(upload_id, "package-validation-not-confirmed")
+        except Exception as exc:
+            code = (
+                "archive-trust-required"
+                if isinstance(exc, ArchiveTrustError)
+                else "package-validation-not-confirmed"
+            )
+            self._failed(upload_id, code)
             raise
         return self.get(upload_id)
 

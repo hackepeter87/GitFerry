@@ -47,6 +47,7 @@ from gitferry.transport import (
     write_transport,
 )
 from gitferry.transport_state import admit_transport, record_export
+from gitferry.transport_trust import TransportTrust
 
 MAX_EVIDENCE_BYTES = 1024 * 1024
 MAX_SECRET_FILE_BYTES = 4096
@@ -559,6 +560,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report = record_export(state, artifact, local_instance_key=args.local_instance)
             else:
                 artifact = load_transport(args.path)
+                purpose = "return" if artifact.document["mode"] == "return" else "provision"
+                # A legacy bare manifest binds its own declared payloads by size and digest.
+                TransportTrust(state).allow_legacy(artifact.digest_sha256, purpose)
                 report = admit_transport(state, artifact, local_instance_key=args.local_instance)
             print(
                 json.dumps(

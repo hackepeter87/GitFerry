@@ -32,6 +32,7 @@ onBeforeUnmount(() => { disposed = true; ++requestGeneration; ++connectionsGener
 const target = computed(() => connections.value.find((item) => item.instance_key === targetKey.value));
 const packageRef = computed(() => props.upload?.package_ref ?? "");
 const digest = computed(() => prerequisites.value?.digest_sha256 ?? props.upload?.package_digest ?? "");
+const transportTrust = computed(() => prerequisites.value?.transport_trust ?? props.upload?.transport_trust ?? props.upload?.summary?.transport_trust);
 const identities = computed(() => prerequisites.value?.identities ?? []);
 const authors = computed(() => identities.value.filter((item) => item.roles.includes("author")));
 const authorRefs = computed(() => Object.fromEntries(authors.value.filter((item) => identityForm(item).credential_ref.trim()).map((item) => [item.binding?.binding_id ?? id(item), identityForm(item).credential_ref.trim()] )));
@@ -120,6 +121,8 @@ function handleError(cause: unknown, fallback: string): void { if (cause instanc
 <template>
   <section v-if="upload?.status === 'ready' && upload.package_ref" class="package-admission-panel" aria-labelledby="admission-title">
     <div class="package-heading"><div><p class="kicker">Guided local admission</p><h2 id="admission-title">Approve package {{ upload.package_ref }}</h2><p class="supporting">Claims from the source are proposals. Every sender, realm, and identity binding below is explicit local evidence.</p></div><button type="button" :disabled="busy" @click="loadPrerequisites">Load prerequisites</button></div>
+    <p v-if="transportTrust" class="notice" role="status">Transport trust: <strong>{{ transportTrust.status === 'signed' ? 'Signed archive' : 'Exact legacy archive exception' }}</strong> · {{ transportTrust.purpose }}<span v-if="transportTrust.key_id"> · signer {{ transportTrust.key_id }}</span><span v-if="transportTrust.archive_sha256"> · SHA-256 <code>{{ transportTrust.archive_sha256 }}</code></span></p>
+    <p v-else class="supporting">Transport trust result is not available for this package.</p>
     <p v-if="error" class="alert" role="alert">{{ error }}</p><p v-if="notice" class="notice" role="status">{{ notice }}</p>
     <label for="admission-target">Locally approved target</label><select id="admission-target" v-model="targetKey" :disabled="busy"><option value="">Choose a target</option><option v-for="connection in connections" :key="connection.instance_key" :value="connection.instance_key" :disabled="!connection.enabled || !connection.locally_approved">{{ connection.display_name }} ({{ connection.instance_key }})</option></select>
     <p v-if="target && (!target.enabled || !target.locally_approved)" class="alert">This target is not enabled and locally approved.</p>

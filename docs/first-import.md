@@ -91,15 +91,19 @@ The shared file service exposes developer/operator CLI commands:
 ```text
 gitferry packages verify PACKAGE_DIRECTORY
 gitferry packages pack PACKAGE_DIRECTORY --output TRANSFER.zip
-gitferry packages receive TRANSFER.zip --output NEW_PACKAGE_DIRECTORY
+gitferry packages receive TRANSFER.zip --database STATE.sqlite3 --output NEW_PACKAGE_DIRECTORY
 ```
 
-Receipt checks declared file bytes, digests, paths, manifest relationships and author references
-before publishing the directory. The default receiver bounds are 64 GiB of archive/payload input
-and 10,000 entries; these are safety limits, **not a measured 30 GB acceptance result**. ZIP
-compression, links, special files, undeclared files, duplicate names and path traversal are
-rejected. Existing destinations are preserved. Reports say `validated-files-only` and
-`execution_authorized: false`. No database, credential or network access is used by these commands.
+The export signs the archive with the configured local key. Receipt verifies the
+complete file inventory against local signer trust, then validates manifest
+relationships and author references before publishing the directory. Earlier
+unsigned archives require a local exception for the exact byte digest. The
+archive limit is 64 GiB and at most 4,096 ZIP members. These are safety
+limits; measured transfer capacity is qualified separately. Compression, links,
+special files, undeclared files, duplicate names and path traversal are rejected.
+Existing destinations are preserved. Reports say `validated-files-only` and
+`execution_authorized: false`. Signer verification works offline using the
+recipient's local trust registry. See [operator setup](package-admission.md).
 
 The guided workflow uses these application-core services. Administrators do not assemble
 descriptors manually. See

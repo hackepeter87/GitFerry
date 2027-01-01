@@ -31,7 +31,9 @@ from gitferry.transport import ManifestConflict
 from test_source_exports import configure, mock_reads, requested
 
 
-def received(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[PackageAdmissions, str]:
+def received(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, trusted: bool = False
+) -> tuple[PackageAdmissions, str]:
     source = tmp_path / "source"
     source.mkdir()
     exporter = configure(source)
@@ -39,14 +41,27 @@ def received(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[PackageAd
     job = exporter.prepare(requested())
     exporter.run(job["export_id"])
     archive = tmp_path / "transfer.tar"
-    write_package_archive(source / "packages" / job["export_id"], archive)
     target = tmp_path / "target"
     target.mkdir()
     paths = RuntimePaths(target / "state.sqlite", target / "packages", target / "work")
     paths.package_directory.mkdir()
     paths.work_directory.mkdir()
-    receive_package_archive(archive, paths.package_directory / "received")
     state = StateStore(paths.state_database)
+    if trusted:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from gitferry.package_uploads import PackageUploads
+        from gitferry.transport_trust import TransportTrust
+
+        key = Ed25519PrivateKey.generate()
+        TransportTrust(state).trust_signer(key.public_key(), "provision")
+        write_package_archive(source / "packages" / job["export_id"], archive, signing_key=key)
+        service = PackageUploads(state, paths, require_trust=True)
+        with service.receiving("received", archive.stat().st_size) as sink:
+            sink.write(archive.read_bytes())
+            assert sink.finish()["status"] == "ready"
+    else:
+        write_package_archive(source / "packages" / job["export_id"], archive)
+        receive_package_archive(archive, paths.package_directory / "received")
     state.register_instance("a", "Source registration", "https://source.invalid", "install-a")
     profiles = ProfileService(state)
     profiles.create(
@@ -73,7 +88,7 @@ def received(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[PackageAd
         expected_revision=1,
         evidence_digest=hashlib.sha256(identity.encode()).hexdigest(),
     )
-    return PackageAdmissions(state, paths), "received"
+    return PackageAdmissions(state, paths, require_trust=trusted), "received"
 
 
 def counts(service: PackageAdmissions) -> dict[str, int]:

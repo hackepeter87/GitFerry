@@ -153,7 +153,8 @@ def test_matrix_keeps_known_boundaries_and_integration_baselines_visible() -> No
     assert "do not restore native `created_at`" in text
     assert "no atomic server-side version precondition" in text
     assert "directory authority remains local" in text
-    assert "Current manifests are unsigned" in text
+    assert "Historical manifest bytes are unchanged" in normalized
+    assert "separate outer envelope authenticates" in normalized
     assert "Manifest v1 carries issues; Manifest v2 adds normal issue comments" in normalized
     assert "SQLite schema versions are independent" in normalized
     assert "native Gitea numeric ID is an instance-scoped replica fact" in normalized

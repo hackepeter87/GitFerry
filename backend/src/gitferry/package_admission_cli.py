@@ -61,7 +61,7 @@ def _refs(values: list[str]) -> dict[str, str]:
 def execute(args: argparse.Namespace) -> int:
     try:
         state = StateStore(args.database)
-        service = PackageAdmissions(state, _paths(args.database))
+        service = PackageAdmissions(state, _paths(args.database), require_trust=True)
         action = args.intake_action
         if action == "list":
             result: Any = service.list()

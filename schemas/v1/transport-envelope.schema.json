@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gitferry.io/schemas/v1/transport-envelope.schema.json",
+  "title": "GitFerry signed transport envelope v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format", "schema_version", "algorithm", "purpose", "key_id",
+    "package", "inventory_sha256", "files"
+  ],
+  "properties": {
+    "format": {"const": "gitferry.transport-envelope"},
+    "schema_version": {"const": 1},
+    "algorithm": {"const": "Ed25519"},
+    "package": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["package_id", "schema_version", "created_at"],
+      "properties": {
+        "package_id": {"type": "string", "minLength": 1, "maxLength": 64},
+        "schema_version": {"type": "integer", "minimum": 1},
+        "created_at": {"type": "string", "format": "date-time"}
+      }
+    },
+    "purpose": {"enum": ["provision", "return"]},
+    "key_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "inventory_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "files": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "size", "sha256"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1, "maxLength": 256},
+          "size": {"type": "integer", "minimum": 0},
+          "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+        }
+      }
+    }
+  }
+}

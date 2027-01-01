@@ -23,8 +23,8 @@ from gitferry.transfer_plans import PlanConflict
 from test_package_admission import counts, received
 
 
-def setup(tmp_path, monkeypatch):
-    admission, ref = received(tmp_path, monkeypatch)
+def setup(tmp_path, monkeypatch, *, trusted=False):
+    admission, ref = received(tmp_path, monkeypatch, trusted=trusted)
     secrets = tmp_path / "secrets"
     secrets.mkdir()
     for name in ("admin", "author"):
@@ -302,7 +302,7 @@ def test_existing_registration_methods_join_atomic_transaction(tmp_path, monkeyp
 
 
 def test_admin_api_requires_explicit_fields_and_csrf_without_admitting_facts(tmp_path, monkeypatch):
-    service, ref, initial, intent = setup(tmp_path, monkeypatch)
+    service, ref, initial, intent = setup(tmp_path, monkeypatch, trusted=True)
     auth = AuthService(service.state)
     auth.bootstrap_admin("synthetic.admin", "synthetic local decision password")
     app = create_app(auth_service=auth)

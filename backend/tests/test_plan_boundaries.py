@@ -119,7 +119,12 @@ def test_managed_worker_survives_http_client_disconnect(tmp_path: Path, monkeypa
     paths = RuntimePaths(state.path, tmp_path, tmp_path)
     monkeypatch.setenv("GITFERRY_RUNTIME_MANAGED", "1")
     monkeypatch.setattr(api_module, "initialize_runtime", lambda: RuntimeContext(paths, state))
-    monkeypatch.setattr(api_module, "GiteaPlanAdapter", lambda *args: Adapter())
+
+    def adapter(*args, require_transport_trust: bool):
+        assert require_transport_trust
+        return Adapter()
+
+    monkeypatch.setattr(api_module, "GiteaPlanAdapter", adapter)
     app = create_app(auth_service=auth)
     with TestClient(app, base_url="https://testserver") as server:
         browser = TestClient(app, base_url="https://testserver")
@@ -367,3 +372,22 @@ def test_plan_operation_evidence_reads_selected_replica_and_saved_observation(
         ).fetchone()[3]
     assert "operation_events_by_operation" in query
     assert state.get_operation(comment["operation_id"]).status == "conflict"
+
+
+def test_raw_http_plan_preparation_cannot_omit_package_verification(tmp_path):
+    state, request = configured_plan(tmp_path)
+    client, csrf = _client(state)
+    with client:
+        for encoded in (
+            {"package_ref": "unverified"},
+            {"package_ref": "unverified", "package_digest": "a" * 64},
+        ):
+            response = client.post(
+                "/api/v1/plans/prepare",
+                json={**request, **encoded},
+                headers={"x-gitferry-csrf": csrf},
+            )
+            assert response.status_code == 422
+        assert client.get("/api/v1/plans").json() == []
+    with state.read_connection() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM operations").fetchone()[0] == 0

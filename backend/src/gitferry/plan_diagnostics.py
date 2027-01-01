@@ -13,6 +13,7 @@ from gitferry.state_store import OperationBlocked
 class PreflightCheck(Enum):
     JOURNAL = "journal: reconcile the selected operation before requesting another check"
     SELECTION = "selection: review supported content and target selection"
+    TRANSPORT_TRUST = "transport_trust: verify current local signer or exact legacy approval"
     STORAGE = "storage: check available package and workspace capacity"
     CONNECTION = "connection: check local credentials, CA and approved target identity"
     ADMINISTRATOR = "administrator: verify the separate technical administrator account"

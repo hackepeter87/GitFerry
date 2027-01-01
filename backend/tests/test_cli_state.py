@@ -242,20 +242,33 @@ def test_cli_creates_verifies_and_admits_transport(tmp_path: Path, capsys: objec
     assert main(["transport", "verify", str(transport)]) == 0
     verified = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
     assert verified["valid"] is True
+    args = [
+        "transport",
+        "admit",
+        "--database",
+        str(b_database),
+        "--local-instance",
+        "instance-b",
+        str(transport),
+    ]
+    assert main(args) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "failed"
     assert (
         main(
             [
-                "transport",
-                "admit",
+                "packages",
+                "trust",
                 "--database",
                 str(b_database),
-                "--local-instance",
-                "instance-b",
-                str(transport),
+                "approve-legacy",
+                "provision",
+                verified["digest_sha256"],
             ]
         )
         == 0
     )
+    assert json.loads(capsys.readouterr().out)["legacy"]
+    assert main(args) == 0
     admitted = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
     assert admitted["status"] == "admitted"
 

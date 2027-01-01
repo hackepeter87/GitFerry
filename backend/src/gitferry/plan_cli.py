@@ -14,7 +14,7 @@ from gitferry.gitea_plan_adapter import GiteaPlanAdapter
 from gitferry.gitea_provisioning import ProvisioningTargetConflict
 from gitferry.gitea_wiki import GiteaWikiError
 from gitferry.operations import ExecutorBusy
-from gitferry.plan_application import prepare_transfer_plan
+from gitferry.package_admission import prepare_operator_plan
 from gitferry.plan_runner import PlanRunner
 from gitferry.profile_api import MAX_CONFIGURATION_BYTES, parse_configuration
 from gitferry.runtime import RuntimePaths
@@ -105,7 +105,8 @@ def execute(args: argparse.Namespace) -> int:
             )
             result = {"operation_id": operation.operation_id, "status": operation.status}
         elif action == "prepare":
-            result = prepare_transfer_plan(state, _input(args.input))
+            paths = replace(RuntimePaths.from_environment(), state_database=args.database)
+            result = prepare_operator_plan(state, paths, _input(args.input))
         elif action == "list":
             result = service.list()
         elif action == "show":
@@ -117,14 +118,16 @@ def execute(args: argparse.Namespace) -> int:
         elif action == "preview":
             paths = _paths(args.database)
             service.request_preview(args.plan_id, args.digest)
-            result = PlanRunner(service, lambda _: GiteaPlanAdapter(state, paths)).preview(
-                args.plan_id
-            )
+            result = PlanRunner(
+                service, lambda _: GiteaPlanAdapter(state, paths, require_transport_trust=True)
+            ).preview(args.plan_id)
         elif action == "cancel":
             result = service.cancel(args.plan_id)
         elif action == "run":
             paths = _paths(args.database)
-            runner = PlanRunner(service, lambda _: GiteaPlanAdapter(state, paths))
+            runner = PlanRunner(
+                service, lambda _: GiteaPlanAdapter(state, paths, require_transport_trust=True)
+            )
             result = runner.run(args.plan_id) if args.plan_id else runner.run_next()
         else:
             raise ValueError("Unknown plan command")

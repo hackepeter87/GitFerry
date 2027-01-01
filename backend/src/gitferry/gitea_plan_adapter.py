@@ -49,9 +49,15 @@ class GiteaPlanAdapter:
     """No caller-supplied URLs, credentials, adapters or status overrides in a plan."""
 
     def __init__(
-        self, state: StateStore, paths: RuntimePaths, references: LocalReferences | None = None
+        self,
+        state: StateStore,
+        paths: RuntimePaths,
+        references: LocalReferences | None = None,
+        *,
+        require_transport_trust: bool = False,
     ):
         self.state, self.paths = state, paths
+        self.require_transport_trust = require_transport_trust
         self.references = references or LocalReferences()
         self.resources = ExitStack()
         self.issues: dict[str, GiteaIssueClient] = {}
@@ -114,16 +120,27 @@ class GiteaPlanAdapter:
         self.forward_package = None
         self.forward_metadata = None
         self.forward_empty_repositories = frozenset()
+        if self.require_transport_trust and request.package_ref and request.package_digest is None:
+            self.check = PreflightCheck.TRANSPORT_TRUST
+            raise OperationBlocked("package plans require a verified package digest")
         if request.package_digest is not None:
             from gitferry.package_admission import PackageAdmissions
 
             if request.package_ref is None:
                 raise OperationBlocked("package-bound plan has no local package reference")
-            artifact = PackageAdmissions(self.state, self.paths).verify_receipt(
+            self.check = (
+                PreflightCheck.TRANSPORT_TRUST
+                if self.require_transport_trust
+                else PreflightCheck.SELECTION
+            )
+            artifact = PackageAdmissions(
+                self.state, self.paths, require_trust=self.require_transport_trust
+            ).verify_receipt(
                 request.package_ref,
                 target_instance_key=request.target_instance_key,
                 expected_digest=request.package_digest,
             )
+            self.check = PreflightCheck.SELECTION
             self.content_inventory = read_inventory(artifact.directory, artifact.document)
             if artifact.document["schema_version"] == 6:
                 from gitferry.package_selection import build_package_selection

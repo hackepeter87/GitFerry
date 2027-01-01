@@ -14,9 +14,14 @@ from zipfile import ZipFile
 
 from browser_tunnel import browser_tunnel
 from connection_profile_probe import certificate
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from gitea_compat import PRIMARY_GITEA_VERSION
-from gitferry.application_package import inspect_package
+from gitferry.application_package import PackageError, inspect_package
 from gitferry.package_archive import receive_package_archive
+from gitferry.package_trust import archive_policy, record_archive_evidence
+from gitferry.state_store import StateStore
+from gitferry.transport_trust import TransportTrust, public_key_id
 from support import (
     ADMIN,
     COMPOSE,
@@ -46,6 +51,9 @@ ASSERTIONS = frozenset(
         "capture_has_no_api_writes",
         "offline_replay_exact",
         "target_only_archive_verified",
+        "signed_archive_trust_a_to_b",
+        "signed_archive_trust_b_to_a",
+        "signed_archive_rejections_before_domain_facts",
         "source_and_target_databases_independent",
         "package_admission_apply_confirmed",
         "structure_phase_confirmed_without_bindings_or_memberships",
@@ -119,25 +127,45 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.request
+from cryptography.hazmat.primitives import serialization
 from gitferry.package_archive import receive_package_archive
+from gitferry.package_trust import archive_policy, record_archive_evidence
 from gitferry.state_store import StateStore
+from gitferry.transport_trust import TransportTrust
 try:
     urllib.request.urlopen('http://source:3000/api/v1/version', timeout=2)
 except urllib.error.URLError:
     pass
 else:
     raise RuntimeError('source reachable from target context')
-receive_package_archive(
-    Path('/package/source-export-real.zip'), Path('/state/source-export-target')
-)
 db = Path('/state/source-export-target.sqlite3')
 state = StateStore(db)
+public = serialization.load_pem_public_key(Path('/tmp/source-export-public-key.pem').read_bytes())
+trust = TransportTrust(state)
+trust.trust_signer(public, 'provision')
+archive_key_id = None
+def record(artifact, evidence):
+    global archive_key_id
+    archive_key_id = evidence.key_id
+    with state.transaction() as connection:
+        record_archive_evidence(connection, 'source-export-target', artifact, evidence)
+received = receive_package_archive(
+    Path('/package/source-export-real.zip'), Path('/state/source-export-target'),
+    policy=archive_policy(state), before_trusted_publish=record,
+)
 with state.read_connection() as connection:
     source_exports_rows = connection.execute('SELECT count(*) FROM source_exports').fetchone()[0]
+    signed_evidence = connection.execute(
+        'SELECT purpose, archive_sha256 FROM transport_archive_evidence '
+        'WHERE package_ref=?', ('source-export-target',)
+    ).fetchone()
 print(json.dumps({
     'target_db_sha256': hashlib.sha256(db.read_bytes()).hexdigest(),
     'source_exports_rows': source_exports_rows,
     'source_state_absent': not Path('/state/source-export').exists(),
+    'signed_archive': bool(signed_evidence and signed_evidence['purpose'] == 'provision'),
+    'archive_sha256': signed_evidence['archive_sha256'] if signed_evidence else None,
+    'key_id': archive_key_id,
 }))
 """
 compile(TARGET_REPLAY_PROGRAM, "<target-replay>", "exec")
@@ -254,6 +282,88 @@ def _run_browser(
     return value
 
 
+def _receive_signed_archive(
+    archive: Path,
+    destination: Path,
+    public_key_path: Path,
+    package_ref: str,
+    *,
+    purpose: str = "provision",
+):
+    state = StateStore(WORK / f"archive-evidence-{package_ref}.sqlite3")
+    public_key = serialization.load_pem_public_key(public_key_path.read_bytes())
+    if not isinstance(public_key, Ed25519PublicKey):
+        raise ProbeFailure("integration archive signer is not an Ed25519 key")
+    key_id = TransportTrust(state).trust_signer(public_key, purpose)
+    evidence: dict[str, Any] = {}
+
+    def persist(artifact: Any, archive_evidence: Any) -> None:
+        evidence.update(
+            key_id=archive_evidence.key_id,
+            purpose=archive_evidence.purpose,
+            archive_sha256=archive_evidence.archive_sha256,
+        )
+        with state.transaction() as connection:
+            record_archive_evidence(connection, package_ref, artifact, archive_evidence)
+
+    artifact = receive_package_archive(
+        archive,
+        destination,
+        policy=archive_policy(state),
+        before_trusted_publish=persist,
+    )
+    if evidence.get("key_id") != key_id or evidence.get("purpose") != purpose:
+        raise ProbeFailure("host did not persist verified signed archive evidence")
+    with state.read_connection() as connection:
+        row = connection.execute(
+            "SELECT package_digest, archive_sha256, purpose, envelope, signature "
+            "FROM transport_archive_evidence WHERE package_ref=?",
+            (package_ref,),
+        ).fetchone()
+    if row is None or row["envelope"] is None or row["signature"] is None:
+        raise ProbeFailure("host archive evidence is not durably signed")
+    return artifact, {**evidence, "package_digest": row["package_digest"]}
+
+
+def _reject_signed_archive(
+    archive: Path,
+    destination: Path,
+    public_key_path: Path,
+    package_ref: str,
+    *,
+    trust_purpose: str | None,
+) -> bool:
+    state = StateStore(WORK / f"archive-rejection-{package_ref}.sqlite3")
+    if trust_purpose is not None:
+        public_key = serialization.load_pem_public_key(public_key_path.read_bytes())
+        if not isinstance(public_key, Ed25519PublicKey):
+            raise ProbeFailure("integration archive signer is not an Ed25519 key")
+        TransportTrust(state).trust_signer(public_key, trust_purpose)
+    try:
+        receive_package_archive(archive, destination, policy=archive_policy(state))
+    except PackageError:
+        rejected = True
+    else:
+        rejected = False
+    with state.read_connection() as connection:
+        evidence_rows = connection.execute(
+            "SELECT count(*) FROM transport_archive_evidence"
+        ).fetchone()[0]
+        package_rows = connection.execute("SELECT count(*) FROM package_receipts").fetchone()[0]
+    return rejected and not destination.exists() and evidence_rows == 0 and package_rows == 0
+
+
+def _tamper_archive(source: Path, destination: Path) -> None:
+    with ZipFile(source) as original, ZipFile(destination, "w") as changed:
+        controls = {"envelope.json", "envelope.ed25519"}
+        payload_name = next(name for name in original.namelist() if name not in controls)
+        for name in original.namelist():
+            content = original.read(name)
+            if name == payload_name:
+                content += b"tampered"
+            changed.writestr(name, content)
+
+
 def _return_archive_variants(archive: Path) -> dict[str, Path]:
     variants = {
         name: PACKAGE / f"joint-return-{name}.zip"
@@ -367,6 +477,9 @@ def run_source_export_probe() -> dict[str, Any]:
     finally:
         token_path.unlink()
     _worker("prepare-browser")
+    source_public_key = WORK / "source-export-public-key.pem"
+    docker_copy("gitferry-a:/state/source-export/transport-public-key.pem", source_public_key)
+    docker_copy(source_public_key, "gitferry-b:/tmp/source-export-public-key.pem")
     archive_host = PACKAGE / "source-export-real.zip"
     _worker("start-browser")
     try:
@@ -386,7 +499,32 @@ def run_source_export_probe() -> dict[str, Any]:
     extracted = WORK / "source-export-target-receive"
     if extracted.exists():
         raise ProbeFailure("target receive destination unexpectedly exists")
-    received = receive_package_archive(archive_host, extracted)
+    received, host_archive_evidence = _receive_signed_archive(
+        archive_host, extracted, source_public_key, "host-source-export"
+    )
+    tampered_archive = PACKAGE / "source-export-tampered.zip"
+    _tamper_archive(archive_host, tampered_archive)
+    tampered_rejected = _reject_signed_archive(
+        tampered_archive,
+        WORK / "tampered-archive-receive",
+        source_public_key,
+        "tampered-archive",
+        trust_purpose="provision",
+    )
+    unapproved_rejected = _reject_signed_archive(
+        archive_host,
+        WORK / "unapproved-archive-receive",
+        source_public_key,
+        "unapproved-archive",
+        trust_purpose=None,
+    )
+    wrong_purpose_rejected = _reject_signed_archive(
+        archive_host,
+        WORK / "wrong-purpose-archive-receive",
+        source_public_key,
+        "wrong-purpose-archive",
+        trust_purpose="return",
+    )
     package = inspect_package(received.directory)
     manifest = received.directory / "metadata" / "manifest.json"
     target_probe = docker_service_exec(
@@ -411,6 +549,10 @@ def run_source_export_probe() -> dict[str, Any]:
         raise ProbeFailure(
             "browser setup contains unauthorized application facts or network access"
         )
+    target_public_key = WORK / "package-admission-public-key.pem"
+    docker_copy("gitferry-b:/state/package-admission/transport-public-key.pem", target_public_key)
+    docker_copy(target_public_key, "gitferry-a:/tmp/package-admission-public-key.pem")
+    _worker("trust-return-signer")
     _target_worker("start-browser")
     try:
         with browser_tunnel(COMPOSE) as base_url:
@@ -452,6 +594,13 @@ def run_source_export_probe() -> dict[str, Any]:
     return_archive = PACKAGE / "git-return-real.zip"
     docker_copy("gitferry-b:/state/package-admission/git-return-real.zip", return_archive)
     docker_copy(return_archive, "gitferry-a:/state/source-export/git-return-real.zip")
+    _, return_archive_evidence = _receive_signed_archive(
+        return_archive,
+        WORK / "host-return-archive-inspection",
+        target_public_key,
+        "host-return-export",
+        purpose="return",
+    )
     return_drift = _git_return_worker("gitferry-a", "drift-a")
     return_live_writer = _git_return_worker("gitferry-a", "live-writer-a")
     drift_evidence = WORK / "return-drift-operator.json"
@@ -487,6 +636,13 @@ def run_source_export_probe() -> dict[str, Any]:
     digest = hashlib.sha256(joint_archive.read_bytes()).hexdigest()
     if digest != joint_export["archive_sha256"]:
         raise ProbeFailure("return browser did not download the verified archive bytes")
+    _, joint_archive_evidence = _receive_signed_archive(
+        joint_archive,
+        WORK / "host-joint-return-archive-inspection",
+        source_public_key,
+        "host-joint-return-export",
+        purpose="return",
+    )
     docker_copy(joint_archive, "gitferry-a:/state/source-export/joint-return-real.zip")
     prepared_a = _git_return_worker("gitferry-a", "prepare-joint-a")
 
@@ -718,7 +874,28 @@ def run_source_export_probe() -> dict[str, Any]:
         ),
         "target_only_archive_verified": received.document["format"]
         == "gitferry.application-package"
-        and target_probe.returncode == 0,
+        and target_probe.returncode == 0
+        and target_details["signed_archive"] is True
+        and host_archive_evidence["purpose"] == "provision"
+        and host_archive_evidence["archive_sha256"] == archive_digest,
+        "signed_archive_trust_a_to_b": (
+            target_details["signed_archive"] is True
+            and target_details["key_id"] == host_archive_evidence["key_id"]
+            and target_package["upload"]["transport_trust"]["status"] == "signed"
+        ),
+        "signed_archive_trust_b_to_a": (
+            return_archive_evidence["purpose"] == "return"
+            and return_archive_evidence["key_id"]
+            == public_key_id(serialization.load_pem_public_key(target_public_key.read_bytes()))
+            and return_replay["transport_trust"]["status"] == "signed"
+            and return_replay["transport_trust"]["purpose"] == "return"
+            and return_replay["transport_trust"]["key_id"] == return_archive_evidence["key_id"]
+            and joint_archive_evidence["purpose"] == "return"
+            and joint_archive_evidence["archive_sha256"] == digest,
+        ),
+        "signed_archive_rejections_before_domain_facts": (
+            tampered_rejected and unapproved_rejected and wrong_purpose_rejected
+        ),
         "source_and_target_databases_independent": (
             captured["source_exports_rows"] == 1
             and target_details["source_exports_rows"] == 0

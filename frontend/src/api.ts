@@ -255,6 +255,7 @@ export interface SourceExportJob {
   archive_sha256: string | null;
   archive_size: number | null;
   error_code: string | null;
+  signer_key_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -274,6 +275,7 @@ export interface PackageUploadSummary {
   metadata_present: boolean;
   inventory_complete: false;
   limitations: string[];
+  transport_trust?: TransportTrustResult | null;
 }
 export interface PackageUpload {
   upload_id: string;
@@ -283,9 +285,28 @@ export interface PackageUpload {
   package_ref: string | null;
   package_digest: string | null;
   error_code: string | null;
+  transport_trust?: TransportTrustResult | null;
   created_at: string;
   updated_at: string;
   summary: PackageUploadSummary | null;
+}
+
+export type TransportTrustPurpose = "provision" | "return";
+export interface TransportTrustResult {
+  status: "signed" | "legacy";
+  key_id?: string | null;
+  purpose: TransportTrustPurpose;
+  archive_sha256?: string | null;
+}
+export interface TransportTrustSigner {
+  key_id: string;
+  purpose: TransportTrustPurpose;
+  public_key: string;
+  status: string;
+}
+export interface TransportTrustDocument {
+  signers: TransportTrustSigner[];
+  legacy: Array<{ archive_sha256: string; purpose: TransportTrustPurpose }>;
 }
 
 export interface PackageReceipt {
@@ -318,6 +339,7 @@ export interface PackageAdmissionPrerequisite {
   bundle_bytes: number;
   metadata_present: boolean;
   limitations: string[];
+  transport_trust?: TransportTrustResult | null;
 }
 
 export interface PackagePlanReview {
@@ -400,6 +422,22 @@ export async function request<T>(path: string, init: RequestInit = {}): Promise<
   }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
+}
+
+export function getTransportTrust(): Promise<TransportTrustDocument> {
+  return request("/api/v1/transport-trust");
+}
+
+export function addTransportTrustSigner(value: { purpose: TransportTrustPurpose; public_key: string }): Promise<unknown> {
+  return request("/api/v1/transport-trust/signers", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) });
+}
+
+export function revokeTransportTrustSigner(keyId: string, purpose: TransportTrustPurpose): Promise<unknown> {
+  return request(`/api/v1/transport-trust/signers/${encodeURIComponent(keyId)}/revoke`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ purpose }) });
+}
+
+export function addTransportTrustLegacyException(value: { archive_sha256: string; purpose: TransportTrustPurpose }): Promise<unknown> {
+  return request("/api/v1/transport-trust/legacy", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) });
 }
 
 export function getAuthStatus(): Promise<{ bootstrapRequired: boolean }> {

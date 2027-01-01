@@ -9,7 +9,8 @@ from gitferry.package_admission_cli import configure, execute
 class _Admissions:
     instances: list[_Admissions] = []
 
-    def __init__(self, state, paths) -> None:
+    def __init__(self, state, paths, *, require_trust: bool) -> None:
+        assert require_trust
         self.paths = paths
         self.calls: list[tuple[str, str, dict[str, object]]] = []
         self.instances.append(self)

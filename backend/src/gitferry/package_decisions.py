@@ -23,6 +23,7 @@ from gitferry.state_store import BindingConflict, OperationBlocked
 from gitferry.target_accounts import check_target_account
 from gitferry.transport import ManifestConflict
 from gitferry.transport_state import _check_endpoint
+from gitferry.transport_trust import transport_writer_lock
 
 Reference = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")]
 Text = Annotated[str, Field(min_length=1, max_length=256)]
@@ -110,6 +111,7 @@ class PackageDecisions:
         ):
             raise PackageAdmissionConflict("package changed since review")
         with self.state.read_connection() as connection:
+            self.admissions.trust_report(connection, package_ref, artifact)
             self._authority(connection, artifact, request)
         return artifact
 
@@ -164,7 +166,10 @@ class PackageDecisions:
                 }
             except OperationBlocked:
                 item["binding"] = None
+        with self.state.read_connection() as connection:
+            trust_report = self.admissions.trust_report(connection, package_ref, artifact)
         return {
+            **trust_report,
             "package_id": document["package_id"],
             "digest_sha256": artifact.digest_sha256,
             "target_instance_key": request.target_instance_key,
@@ -189,6 +194,7 @@ class PackageDecisions:
         sender = artifact.document["sender"]
         base_url = normalize_url(request.base_url)
         with self.state.transaction() as connection:
+            self.admissions.trust_report(connection, package_ref, artifact)
             self._authority(connection, artifact, request)
             self.state.register_instance(
                 sender["instance_key"],
@@ -204,6 +210,7 @@ class PackageDecisions:
         if not any(item["realm_key"] == request.realm_key for item in artifact.document["realms"]):
             raise PackageAdmissionConflict("realm is not a proposal in this package")
         with self.state.transaction() as connection:
+            self.admissions.trust_report(connection, package_ref, artifact)
             self._authority(connection, artifact, request)
             self.state.register_realm(
                 request.realm_key,
@@ -239,6 +246,14 @@ class PackageDecisions:
 
     def confirm_binding(
         self, package_ref: str, request: BindingRequest, *, actor: str = "local-cli"
+    ) -> dict[str, Any]:
+        if self.admissions.require_trust:
+            with transport_writer_lock(self.state):
+                return self._confirm_binding(package_ref, request, actor=actor)
+        return self._confirm_binding(package_ref, request, actor=actor)
+
+    def _confirm_binding(
+        self, package_ref: str, request: BindingRequest, *, actor: str
     ) -> dict[str, Any]:
         # Package-local approval and general identity administration share one journal.
         # A new package ID must not bypass a rejected or conflicted local decision.

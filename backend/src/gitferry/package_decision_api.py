@@ -21,6 +21,7 @@ from gitferry.connection_profiles import ProfileConflict
 from gitferry.gitea_provisioning import ProvisioningTargetConflict
 from gitferry.package_admission import PackageAdmissionConflict, PackageRecipientMismatch
 from gitferry.package_api import _admin_read, _service
+from gitferry.package_archive import ArchiveTrustError
 from gitferry.package_decisions import (
     AccountRequest,
     BindingRequest,
@@ -33,6 +34,7 @@ from gitferry.plan_api import _json_body
 from gitferry.state_store import BindingConflict, OperationBlocked, StateStoreError
 from gitferry.transfer_plans import PlanConflict
 from gitferry.transport import ManifestConflict
+from gitferry.transport_trust import TransportTrustBusy
 
 
 def create_package_decision_router(settings: AuthCookieSettings) -> APIRouter:
@@ -74,6 +76,16 @@ def create_package_decision_router(settings: AuthCookieSettings) -> APIRouter:
                 422,
                 "account_unavailable",
                 "Check the local credential/CA reference and selected target account",
+            ) from None
+        except TransportTrustBusy:
+            raise AuthBoundaryError(
+                409, "writer_busy", "Another local operation is active. Retry this decision later."
+            ) from None
+        except ArchiveTrustError:
+            raise AuthBoundaryError(
+                409,
+                "archive_trust_required",
+                "Current local trust does not authorize this archive.",
             ) from None
         except (PackageError, ValueError, KeyError, TypeError):
             raise AuthBoundaryError(

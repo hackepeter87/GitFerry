@@ -5,7 +5,6 @@ from __future__ import annotations
 import fcntl
 import os
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 from gitferry.state_store import (
@@ -22,6 +21,32 @@ RemoteWrite = Callable[[dict[str, Any]], TargetConfirmation]
 
 class ExecutorBusy(RuntimeError):
     """Raised when the local state volume already has an active writer."""
+
+
+def acquire_writer_lock(state: StateStore) -> int:
+    """Acquire the local writer lock without starting an executor session."""
+    database = state.path.resolve(strict=True)
+    if database.stat().st_nlink != 1:
+        raise ExecutorBusy("GitFerry writer database must not have hard-link aliases")
+    path = database.with_name(database.name + ".executor.lock")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        os.close(descriptor)
+        raise ExecutorBusy("another GitFerry writer is active") from exc
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def release_writer_lock(descriptor: int) -> None:
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+    finally:
+        os.close(descriptor)
 
 
 class OutcomeUnknownError(RuntimeError):
@@ -58,21 +83,8 @@ class OperationExecutor:
         self.after_remote_hook = after_remote_hook
         self._lock_fd: int | None = None
 
-    @property
-    def lock_path(self) -> Path:
-        return self.state.path.with_name(self.state.path.name + ".executor.lock")
-
     def __enter__(self) -> OperationExecutor:
-        flags = os.O_CREAT | os.O_RDWR
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        file_descriptor = os.open(self.lock_path, flags, 0o600)
-        try:
-            fcntl.flock(file_descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            os.close(file_descriptor)
-            raise ExecutorBusy(f"another GitFerry writer is active for {self.state.path}") from exc
-        self._lock_fd = file_descriptor
+        self._lock_fd = acquire_writer_lock(self.state)
         try:
             self.state.start_executor_session(self.executor_id, recover_abandoned=True)
         except ExecutorLeaseConflict as exc:
@@ -100,11 +112,9 @@ class OperationExecutor:
     def _unlock(self) -> None:
         if self._lock_fd is None:
             return
-        try:
-            fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(self._lock_fd)
-            self._lock_fd = None
+        descriptor = self._lock_fd
+        self._lock_fd = None
+        release_writer_lock(descriptor)
 
     def execute(self, operation_id: str, remote_write: RemoteWrite) -> OperationRecord:
         current = self.state.get_operation(operation_id)

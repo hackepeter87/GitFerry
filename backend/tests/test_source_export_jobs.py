@@ -220,3 +220,68 @@ def test_background_worker_continues_without_browser(tmp_path, monkeypatch) -> N
     finally:
         worker.stop()
     assert not worker.thread.is_alive()
+
+
+def test_managed_download_requires_signing_evidence_and_recovers_signed_archive(
+    tmp_path, monkeypatch
+):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from gitferry.package_trust import archive_policy
+    from gitferry.transport_envelope import key_id
+    from gitferry.transport_trust import TransportTrust
+
+    prior = jobs(tmp_path, monkeypatch)
+    prior.create("historical", requested())
+    historical = prior.run_next()
+    assert historical["status"] == "ready" and historical["signer_key_id"] is None
+    managed = SourceExportJobs(
+        prior.state, prior.paths, prior.exports.references, require_signing=True
+    )
+    with pytest.raises(SourceExportConflict, match="requires a new signed export"):
+        managed.open_download("historical")
+    with managed.state.transaction() as connection:
+        connection.execute(
+            "UPDATE source_export_deliveries SET status='running',archive_sha256=NULL "
+            "WHERE export_id='historical'"
+        )
+    rejected = managed.run_next()
+    assert rejected["status"] == "failed"
+    assert rejected["error_code"] == "export-signing-unavailable"
+
+    key = Ed25519PrivateKey.generate()
+    path = tmp_path / "synthetic.pem"
+    path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    path.chmod(0o600)
+    monkeypatch.setenv("GITFERRY_SIGNING_KEY_FILE", str(path))
+    managed.create("signed-download", requested())
+
+    def interrupt() -> None:
+        raise SystemExit(11)
+
+    with pytest.raises(SystemExit):
+        managed.run_next(after_publish_hook=interrupt)
+    recovered = SourceExportJobs(
+        StateStore(prior.state.path), prior.paths, prior.exports.references, require_signing=True
+    )
+    ready = recovered.run_next()
+    assert ready["export_id"] == "signed-download"
+    assert ready["status"] == "ready" and ready["signer_key_id"] == key_id(key.public_key())
+    incoming = tmp_path / "signed.zip"
+    stream, _ = recovered.open_download("signed-download")
+    with stream:
+        incoming.write_bytes(stream.read())
+    recipient = StateStore(tmp_path / "recipient.sqlite3")
+    TransportTrust(recipient).trust_signer(key.public_key(), "provision")
+    assert (
+        receive_package_archive(
+            incoming, tmp_path / "signed-received", policy=archive_policy(recipient)
+        ).document["recipient"]["instance_key"]
+        == "b"
+    )

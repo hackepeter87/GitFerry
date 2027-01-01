@@ -30,7 +30,8 @@ from gitferry.gitea_plan_adapter import GiteaPlanAdapter
 from gitferry.label_return import label_origin_id
 from gitferry.operations import OperationBlocked, OperationExecutor
 from gitferry.package_admission import PackageAdmissions
-from gitferry.package_archive import receive_package_archive
+from gitferry.package_archive import ArchiveEvidence, receive_package_archive
+from gitferry.package_trust import archive_policy, record_archive_evidence, verify_package_trust
 from gitferry.plan_diagnostics import PreflightBlocked, PreflightCheck
 from gitferry.plan_reconciliation import reconcile_plan_operation
 from gitferry.plan_runner import PlanRunner
@@ -39,6 +40,22 @@ from gitferry.source_export_jobs import SourceExportJobs
 from gitferry.state_codec import origin_id
 from gitferry.state_store import StateStore
 from gitferry.transfer_plans import PlanService
+
+
+def _receive_trusted_archive(
+    state: StateStore, source: Path, destination: Path, package_ref: str
+) -> PackageArtifact:
+    def persist(artifact: PackageArtifact, evidence: ArchiveEvidence) -> None:
+        with state.transaction() as connection:
+            record_archive_evidence(connection, package_ref, artifact, evidence)
+
+    return receive_package_archive(
+        source,
+        destination,
+        policy=archive_policy(state),
+        before_trusted_publish=persist,
+    )
+
 
 REPOSITORY = "source-export-lab/selected"
 CONTROL_REPOSITORY = "source-export-lab/not-selected"
@@ -359,7 +376,12 @@ def export_return() -> dict[str, Any]:
         "include_metadata": False,
         "include_members": False,
     }
-    jobs = SourceExportJobs(state, paths, LocalReferences(B_ROOT / "secrets", B_ROOT))
+    jobs = SourceExportJobs(
+        state,
+        paths,
+        LocalReferences(B_ROOT / "secrets", B_ROOT),
+        require_signing=True,
+    )
     capture_failure: list[str] = []
     run_owned = jobs.exports._run_owned
 
@@ -401,7 +423,7 @@ def apply_return() -> dict[str, Any]:
     package_ref = "received-git-return"
     destination = paths.package_directory / package_ref
     if not destination.exists():
-        receive_package_archive(A_RETURN_ARCHIVE, destination)
+        _receive_trusted_archive(state, A_RETURN_ARCHIVE, destination, package_ref)
     admissions = PackageAdmissions(state, paths)
     artifact = admissions.artifact(package_ref)
     admissions.admit(
@@ -455,6 +477,7 @@ def apply_return() -> dict[str, Any]:
             "ON o.operation_id=e.operation_id "
             "WHERE o.operation_type='push_git_ref' AND e.to_status='executing'"
         ).fetchone()[0]
+        transport_trust = verify_package_trust(state, connection, package_ref, artifact)
     return {
         "status": result["status"],
         "plan_id": plan["plan_id"],
@@ -463,6 +486,7 @@ def apply_return() -> dict[str, Any]:
         "control_unchanged": before_control == after_control,
         "push_attempts": executing,
         "target_unreachable": _unreachable("target", 3000),
+        "transport_trust": transport_trust,
     }
 
 
@@ -472,7 +496,7 @@ def _prepare_return_plan() -> tuple[StateStore, RuntimePaths, PlanService, dict[
     package_ref = "received-git-return"
     destination = paths.package_directory / package_ref
     if not destination.exists():
-        receive_package_archive(A_RETURN_ARCHIVE, destination)
+        _receive_trusted_archive(state, A_RETURN_ARCHIVE, destination, package_ref)
     admissions = PackageAdmissions(state, paths)
     artifact = admissions.artifact(package_ref)
     admissions.admit(
@@ -874,10 +898,12 @@ def replay_return() -> dict[str, Any]:
             "ON o.operation_id=e.operation_id "
             "WHERE o.operation_type='push_git_ref' AND e.to_status='executing'"
         ).fetchone()[0]
+        transport_trust = verify_package_trust(state, connection, "received-git-return", artifact)
     return {
         "status": replayed["status"],
         "same_refs": before == after,
         "push_attempts": executing,
+        "transport_trust": transport_trust,
     }
 
 
@@ -1058,7 +1084,12 @@ def prepare_joint_return() -> dict[str, Any]:
 def _joint_transport(paths: RuntimePaths) -> PackageArtifact:
     location = paths.work_directory / "joint-return-inspection"
     if not location.exists():
-        return receive_package_archive(A_JOINT_RETURN_ARCHIVE, location)
+        return _receive_trusted_archive(
+            StateStore(paths.state_database),
+            A_JOINT_RETURN_ARCHIVE,
+            location,
+            "joint-return-inspection",
+        )
     return inspect_package(location)
 
 
@@ -1658,6 +1689,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=actions)
     args = parser.parse_args()
+    os.environ.setdefault("GITFERRY_SIGNING_KEY_FILE", str(B_ROOT / "transport-signing-key.pem"))
     try:
         print(json.dumps(actions[args.mode](), sort_keys=True))
     except Exception as error:
