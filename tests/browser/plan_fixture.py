@@ -16,6 +16,8 @@ from gitferry.state_store import OriginKey, StateStore, TargetConfirmation
 
 STARTED = threading.Event()
 RELEASE = threading.Event()
+WRITE_LOCK = threading.Lock()
+WRITE_ATTEMPTS = 0
 
 
 class BrowserPlanAdapter:
@@ -34,6 +36,9 @@ class BrowserPlanAdapter:
 
     def apply(self, plan: dict[str, Any], executor: OperationExecutor) -> None:
         def accepted(_: dict[str, Any]) -> TargetConfirmation:
+            global WRITE_ATTEMPTS
+            with WRITE_LOCK:
+                WRITE_ATTEMPTS += 1
             STARTED.set()
             if not RELEASE.wait(timeout=15):
                 raise RuntimeError("browser test did not release the simulated remote call")
@@ -45,6 +50,9 @@ class BrowserPlanAdapter:
 def attach_plan_fixture(application: FastAPI, state: StateStore) -> None:
     @application.post("/__test__/seed-plan")
     def seed_plan() -> dict[str, Any]:
+        global WRITE_ATTEMPTS
+        with WRITE_LOCK:
+            WRITE_ATTEMPTS = 0
         STARTED.clear()
         RELEASE.clear()
         profiles = ProfileService(state)
@@ -120,8 +128,9 @@ def attach_plan_fixture(application: FastAPI, state: StateStore) -> None:
         )
 
     @application.get("/__test__/plan-gate")
-    def gate() -> dict[str, bool]:
-        return {"started": STARTED.is_set()}
+    def gate() -> dict[str, bool | int]:
+        with WRITE_LOCK:
+            return {"started": STARTED.is_set(), "write_attempts": WRITE_ATTEMPTS}
 
     @application.post("/__test__/release-plan")
     def release() -> dict[str, bool]:

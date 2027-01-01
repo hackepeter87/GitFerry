@@ -81,7 +81,7 @@ test("renders portable metadata operation types and durable results", async ({ p
   await expect(page.locator(".operation-status", { hasText: "Confirmed" })).toHaveCount(4);
 });
 
-test("real backend/simulated remote: queues, survives browser close, and confirms", async ({ page, context }) => {
+test("real backend/simulated remote: a running plan survives session expiry and browser closure", async ({ page, context }) => {
   const seeded = await page.request.post("http://127.0.0.1:8089/__test__/seed-plan");
   expect(seeded.ok()).toBeTruthy();
   const seededPlan = await seeded.json();
@@ -90,22 +90,34 @@ test("real backend/simulated remote: queues, survives browser close, and confirm
   await page.getByRole("button", { name: "Request prerequisite preview" }).click();
   await expect(page.locator(".preview-box dd").filter({ hasText: /^passed$/ })).toBeVisible();
   await expect(page.getByRole("button", { name: "Start reviewed plan" })).toBeEnabled();
-  expect(await (await page.request.get("http://127.0.0.1:8089/__test__/plan-gate")).json()).toEqual({ started: false });
+  expect(await (await page.request.get("http://127.0.0.1:8089/__test__/plan-gate")).json()).toEqual({ started: false, write_attempts: 0 });
   await page.getByRole("button", { name: "Start reviewed plan" }).focus();
   await page.keyboard.press("Enter");
   await expect.poll(async () => (await page.request.get("http://127.0.0.1:8089/__test__/plan-gate")).json()).toMatchObject({ started: true });
+  const planUrl = `/api/v1/plans/${seededPlan.plan_id}`;
+  const running = await page.request.get(planUrl);
+  expect(running.ok()).toBeTruthy();
+  expect(await running.json()).toMatchObject({ status: "running", cancel_requested: false });
+
+  const expired = await page.request.post("http://127.0.0.1:8089/__test__/expire-sessions");
+  expect(expired.ok()).toBeTruthy();
+  expect((await page.request.get(planUrl)).status()).toBe(401);
+  expect((await page.request.post(`${planUrl}/cancel`, { data: {} })).status()).toBe(401);
+  await expect(page.getByRole("heading", { name: "Sign in to GitFerry" })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveText("Your session expired or was revoked. Sign in again.");
   await page.close();
   const released = await context.request.post("http://127.0.0.1:8089/__test__/release-plan");
   expect(released.ok()).toBeTruthy();
   const reopened = await context.newPage();
-  await reopened.goto("/");
+  await signIn(reopened);
   await expect(reopened.getByRole("heading", { name: "browser-disconnect" })).toBeVisible();
   await expect(reopened.locator(".plan-detail-heading")).toContainText("Confirmed");
   const plans = await reopened.request.get("/api/v1/plans");
   const result = (await plans.json()).find((item: { plan_id: string }) => item.plan_id === seededPlan.plan_id);
   expect(result.status).toBe("confirmed");
+  expect(result.cancel_requested).toBe(false);
   expect(result.operations).toHaveLength(1);
-  expect(result.operations[0].status).toBe("confirmed");
+  expect(result.operations[0]).toMatchObject({ status: "confirmed", target_global_id: "101" });
   await reopened.getByLabel("New plan round").fill("browser-copy");
   await reopened.getByRole("button", { name: "Prepare draft", exact: true }).click();
   await expect(reopened.getByRole("heading", { name: "browser-copy", exact: true })).toBeVisible();
@@ -114,6 +126,7 @@ test("real backend/simulated remote: queues, survives browser close, and confirm
   expect(copied.plan_id).not.toBe(seededPlan.plan_id);
   expect(copied.operations[0].operation_id).toBe(result.operations[0].operation_id);
   expect(copied.operations[0].status).toBe("confirmed");
+  expect(await (await reopened.request.get("http://127.0.0.1:8089/__test__/plan-gate")).json()).toEqual({ started: true, write_attempts: 1 });
   await reopened.locator(".plans-panel").screenshot({ path: test.info().outputPath("plans.png") });
   await reopened.close();
 });
