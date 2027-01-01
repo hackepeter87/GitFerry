@@ -1,0 +1,361 @@
+from __future__ import annotations
+
+import os
+import secrets
+import sqlite3
+import subprocess
+import sys
+from datetime import timedelta
+from pathlib import Path
+
+import gitferry.package_uploads as package_uploads
+import pytest
+from fastapi.testclient import TestClient
+from gitferry.api import create_app
+from gitferry.auth import AuthService
+from gitferry.package_uploads import PackageUploads, UploadConflict
+from gitferry.runtime import RuntimePaths
+from gitferry.state_store import StateStore
+from gitferry.storage_retention import StorageRetention
+from test_package_uploads import setup
+
+
+def _two_services(root: Path, data: bytes) -> tuple[PackageUploads, PackageUploads]:
+    root.mkdir(mode=0o700)
+    work = root / "work"
+    packages = root / "packages"
+    work.mkdir(mode=0o700)
+    packages.mkdir(mode=0o700)
+    first_db, second_db = root / "first.sqlite3", root / "second.sqlite3"
+    first = PackageUploads(StateStore(first_db), RuntimePaths(first_db, packages, work))
+    second = PackageUploads(StateStore(second_db), RuntimePaths(second_db, packages, work))
+    return first, second
+
+
+def test_other_database_cannot_clean_same_id_part(tmp_path: Path) -> None:
+    _, data = setup(tmp_path / "source")
+    first, second = _two_services(tmp_path / "shared", data)
+    context = first.receiving("same-id", len(data))
+    sink = context.__enter__()
+    sink.write(data[:17])
+    part = first.paths.work_directory / ".uploads" / "same-id" / "incoming.part"
+    original = part.read_bytes()
+
+    with pytest.raises(UploadConflict, match="ownership is unproven"):
+        with second.receiving("same-id", len(data)):
+            pytest.fail("second database must not adopt the first staging file")
+    with second.state.transaction() as connection:
+        db_device, db_inode = second._database_identity()
+        connection.execute(
+            "INSERT INTO package_uploads "
+            "(upload_id,archive_size,status,archive_sha256,package_digest,summary_json,"
+            "error_code,created_at,updated_at,staging_token,staging_db_device,staging_db_inode) "
+            "VALUES ('same-id',?,'receiving',NULL,NULL,NULL,NULL,?,?,?,?,?)",
+            (
+                len(data),
+                "2000-01-01T00:00:00+00:00",
+                "2000-01-01T00:00:00+00:00",
+                secrets.token_hex(32),
+                db_device,
+                db_inode,
+            ),
+        )
+    with pytest.raises(UploadConflict, match="belongs to another"):
+        with second.receiving("same-id", len(data)):
+            pytest.fail("foreign ownership must be rejected before receiving state is refreshed")
+    with second.state.read_connection() as connection:
+        assert (
+            connection.execute(
+                "SELECT updated_at FROM package_uploads WHERE upload_id='same-id'"
+            ).fetchone()[0]
+            == "2000-01-01T00:00:00+00:00"
+        )
+    report = StorageRetention(second).cleanup_expired_incomplete_uploads()
+
+    assert report["removed"] == []
+    assert report["failures"] == [{"upload_id": "same-id", "reason": "ownership-unproven"}]
+    assert part.read_bytes() == original
+    context.__exit__(RuntimeError, RuntimeError("synthetic disconnect"), None)
+
+
+def test_copied_database_cannot_authorize_cleanup_of_shared_staging(tmp_path: Path) -> None:
+    service, data = setup(tmp_path)
+    context = service.receiving("copied-state", len(data))
+    sink = context.__enter__()
+    sink.write(data[:19])
+    part = service.paths.work_directory / ".uploads" / "copied-state" / "incoming.part"
+    original = part.read_bytes()
+
+    copied_db = tmp_path / "copied-state.sqlite3"
+    with service.state.read_connection() as source_connection:
+        target_connection = sqlite3.connect(copied_db)
+        try:
+            source_connection.backup(target_connection)
+        finally:
+            target_connection.close()
+    copied = PackageUploads(
+        StateStore(copied_db),
+        RuntimePaths(copied_db, service.paths.package_directory, service.paths.work_directory),
+    )
+    with copied.state.transaction() as connection:
+        connection.execute(
+            "UPDATE package_uploads SET updated_at='2000-01-01T00:00:00+00:00' "
+            "WHERE upload_id='copied-state'"
+        )
+
+    result = StorageRetention(copied).cleanup_expired_incomplete_uploads()
+
+    assert result["removed"] == []
+    assert result["failures"] == [{"upload_id": "copied-state", "reason": "ownership-unproven"}]
+    assert part.read_bytes() == original
+    context.__exit__(RuntimeError, RuntimeError("synthetic disconnect"), None)
+
+
+def _make_stale_owned_part(service: PackageUploads, upload_id: str) -> tuple[Path, Path]:
+    context = service.receiving(upload_id, 10)
+    sink = context.__enter__()
+    sink.write(b"partial")
+    context.__exit__(RuntimeError, RuntimeError("synthetic disconnect"), None)
+    directory = service.paths.work_directory / ".uploads" / upload_id
+    part = directory / "incoming.part"
+    part.write_bytes(b"partial")
+    part.chmod(0o600)
+    with service.state.transaction() as connection:
+        connection.execute(
+            "UPDATE package_uploads SET status='receiving',archive_sha256=NULL,"
+            "package_digest=NULL,summary_json=NULL,updated_at='2000-01-01T00:00:00+00:00' "
+            "WHERE upload_id=?",
+            (upload_id,),
+        )
+    return directory, part
+
+
+def test_symlink_upload_namespace_is_reported_and_left_untouched(tmp_path: Path) -> None:
+    service, _ = setup(tmp_path)
+    _, part = _make_stale_owned_part(service, "symlinked")
+    uploads = service.paths.work_directory / ".uploads"
+    moved = service.paths.work_directory / ".uploads-real"
+    uploads.rename(moved)
+    uploads.symlink_to(moved, target_is_directory=True)
+
+    result = StorageRetention(service).cleanup_expired_incomplete_uploads()
+
+    assert result["removed"] == []
+    assert result["failures"] == [{"upload_id": "symlinked", "reason": "cleanup-failed"}]
+    assert part.read_bytes() == b"partial"
+
+
+def test_directory_substitution_after_open_cannot_redirect_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = setup(tmp_path)
+    directory, _ = _make_stale_owned_part(service, "substituted")
+    moved = directory.with_name("pinned-original")
+    decoy = tmp_path / "decoy"
+    decoy.mkdir(mode=0o700)
+    decoy_part = decoy / "incoming.part"
+    decoy_part.write_bytes(b"other database part")
+    decoy_part.chmod(0o600)
+    original_reader = PackageUploads._read_staging_marker_at
+
+    def substitute(cls, directory_fd):
+        directory.rename(moved)
+        directory.symlink_to(decoy, target_is_directory=True)
+        return original_reader(directory_fd)
+
+    monkeypatch.setattr(PackageUploads, "_read_staging_marker_at", classmethod(substitute))
+
+    result = StorageRetention(service).cleanup_expired_incomplete_uploads()
+
+    assert result["removed"] == ["substituted"]
+    assert not moved.joinpath("incoming.part").exists()
+    assert decoy_part.read_bytes() == b"other database part"
+    assert directory.is_symlink()
+
+
+@pytest.mark.parametrize(
+    "corruption", ["hardlinked-marker", "hardlinked-part", "malformed-token", "confirmed-hash"]
+)
+def test_unproven_candidate_is_reported_without_aborting_cleanup(
+    tmp_path: Path, corruption: str
+) -> None:
+    service, _ = setup(tmp_path)
+    directory, part = _make_stale_owned_part(service, "unproven")
+    marker = directory / ".incoming.owner"
+    external_link = tmp_path / "marker-link"
+    if corruption == "hardlinked-marker":
+        os.link(marker, external_link)
+    elif corruption == "hardlinked-part":
+        os.link(part, external_link)
+    else:
+        with service.state.transaction() as connection:
+            if corruption == "malformed-token":
+                connection.execute(
+                    "UPDATE package_uploads SET staging_token=? WHERE upload_id='unproven'",
+                    ("z" * 64,),
+                )
+            else:
+                connection.execute(
+                    "UPDATE package_uploads SET archive_sha256=? WHERE upload_id='unproven'",
+                    ("a" * 64,),
+                )
+
+    result = StorageRetention(service).cleanup_expired_incomplete_uploads()
+
+    assert result["removed"] == []
+    if corruption == "confirmed-hash":
+        assert result["protected"] == 1
+        assert result["failures"] == []
+    else:
+        expected_reason = (
+            "part-unavailable" if corruption == "hardlinked-part" else "ownership-unproven"
+        )
+        assert result["failures"] == [{"upload_id": "unproven", "reason": expected_reason}]
+    assert part.read_bytes() == b"partial"
+    external_link.unlink(missing_ok=True)
+
+
+def test_crash_left_receiving_part_is_removed_and_marked_failed(tmp_path: Path) -> None:
+    service, data = setup(tmp_path)
+    (tmp_path / "source.zip").write_bytes(data)
+    program = """
+import os, sys
+from pathlib import Path
+from gitferry.package_uploads import PackageUploads
+from gitferry.runtime import RuntimePaths
+from gitferry.state_store import StateStore
+root=Path(sys.argv[1]); db=root/'state.sqlite3'
+service=PackageUploads(StateStore(db),RuntimePaths(db,root/'packages',root/'work'))
+with service.receiving('crash-left',int(sys.argv[2])) as sink:
+    sink.write((root/'source.zip').read_bytes()[:23])
+    os._exit(91)
+"""
+    command = [sys.executable, "-c", program, str(tmp_path), str(len(data))]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=20)  # noqa: S603
+    assert result.returncode == 91, result.stderr
+
+    part = tmp_path / "work" / ".uploads" / "crash-left" / "incoming.part"
+    assert part.exists()
+    with service.state.transaction() as connection:
+        connection.execute(
+            "UPDATE package_uploads SET updated_at='2000-01-01T00:00:00+00:00' "
+            "WHERE upload_id='crash-left'"
+        )
+    report = StorageRetention(service, incomplete_ttl=timedelta(days=1))
+    result = report.cleanup_expired_incomplete_uploads()
+
+    assert result["removed"] == ["crash-left"]
+    assert result["failures"] == []
+    assert not part.exists()
+    assert service.get("crash-left")["status"] == "failed"
+    assert service.get("crash-left")["error_code"] == "upload-staging-expired"
+    assert "staging_token" not in service.get("crash-left")
+
+
+def test_retry_refreshes_expiry_before_part_and_crash_is_not_immediately_expired(
+    tmp_path: Path,
+) -> None:
+    service, data = setup(tmp_path)
+    with service.receiving("retry-crash", len(data)) as sink:
+        sink.write(data[:17])
+    with service.state.transaction() as connection:
+        connection.execute(
+            "UPDATE package_uploads SET updated_at='2000-01-01T00:00:00+00:00' "
+            "WHERE upload_id='retry-crash'"
+        )
+    program = """
+import os, sys
+from pathlib import Path
+from gitferry.package_uploads import PackageUploads
+from gitferry.runtime import RuntimePaths
+from gitferry.state_store import StateStore
+root=Path(sys.argv[1]); db=root/'state.sqlite3'
+service=PackageUploads(StateStore(db),RuntimePaths(db,root/'packages',root/'work'))
+with service.receiving('retry-crash',int(sys.argv[2])) as sink:
+    sink.write((root/'source.zip').read_bytes()[:23])
+    os._exit(92)
+"""
+    (tmp_path / "source.zip").write_bytes(data)
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", program, str(tmp_path), str(len(data))],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 92, result.stderr
+
+    refreshed = service.get("retry-crash")
+    part = tmp_path / "work" / ".uploads" / "retry-crash" / "incoming.part"
+    assert refreshed["status"] == "receiving"
+    assert refreshed["error_code"] is None
+    assert refreshed["updated_at"] > "2000-01-01T00:00:00+00:00"
+    assert part.exists()
+    assert StorageRetention(service).cleanup_expired_incomplete_uploads()["expired_candidates"] == 0
+    assert part.exists()
+    with service.state.transaction() as connection:
+        connection.execute(
+            "UPDATE package_uploads SET updated_at='2000-01-01T00:00:00+00:00' "
+            "WHERE upload_id='retry-crash'"
+        )
+    assert StorageRetention(service).cleanup_expired_incomplete_uploads()["removed"] == [
+        "retry-crash"
+    ]
+
+
+def test_atomic_marker_failure_does_not_refresh_or_publish_partial_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, data = setup(tmp_path)
+    with service.receiving("marker-retry", len(data)) as sink:
+        sink.write(data[:11])
+    directory = service.paths.work_directory / ".uploads" / "marker-retry"
+    marker = directory / ".incoming.owner"
+    marker.unlink()
+    with service.state.transaction() as connection:
+        connection.execute(
+            "UPDATE package_uploads SET updated_at='2000-01-01T00:00:00+00:00' "
+            "WHERE upload_id='marker-retry'"
+        )
+    monkeypatch.setattr(
+        package_uploads,
+        "_publish_file",
+        lambda *_args: (_ for _ in ()).throw(OSError("synthetic marker publish failure")),
+    )
+
+    with pytest.raises(OSError, match="synthetic marker publish failure"):
+        with service.receiving("marker-retry", len(data)):
+            pytest.fail("body must not be accepted before atomic marker publication")
+
+    assert service.get("marker-retry")["status"] == "failed"
+    assert service.get("marker-retry")["updated_at"] == "2000-01-01T00:00:00+00:00"
+    assert not marker.exists()
+    assert not (directory / "incoming.part").exists()
+
+
+def test_cleanup_api_requires_admin_csrf(tmp_path: Path) -> None:
+    service, _ = setup(tmp_path)
+    auth = AuthService(service.state)
+    auth.bootstrap_admin("synthetic.admin", "synthetic retention password")
+    application = create_app(auth_service=auth)
+    application.state.package_uploads = service
+    client = TestClient(application, base_url="https://testserver")
+    path = "/api/v1/storage/retention/cleanup"
+
+    assert client.post(path).status_code == 401
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"username": "synthetic.admin", "password": "synthetic retention password"},
+    )
+    assert login.status_code == 200
+    assert client.post(path).status_code == 403
+    response = client.post(
+        path,
+        headers={"x-gitferry-csrf": client.cookies["gitferry_csrf"]},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "expired_candidates": 0,
+        "removed": [],
+        "protected": 0,
+        "failures": [],
+    }

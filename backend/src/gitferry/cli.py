@@ -24,6 +24,7 @@ from gitferry import (
     plan_cli,
     profile_cli,
     source_export_cli,
+    storage_retention_cli,
 )
 from gitferry.auth import AuthError, AuthService
 from gitferry.blueprints import BlueprintValidationError, load_and_validate
@@ -126,6 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     package_admission_cli.configure(subparsers.add_parser("intake"), database_default)
     identity_cli.configure(subparsers.add_parser("identities"), database_default)
     directory_cli.configure(subparsers.add_parser("directories"), database_default)
+    storage_retention_cli.configure(subparsers.add_parser("storage"), database_default)
     validate = subparsers.add_parser("validate-blueprint")
     validate.add_argument("path", type=Path)
 
@@ -280,6 +282,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return directory_cli.execute(args)
     if args.command == "identities":
         return identity_cli.execute(args)
+    if args.command == "storage":
+        return storage_retention_cli.execute(args)
     if args.command == "intake":
         return package_admission_cli.execute(args)
     if args.command == "admin":

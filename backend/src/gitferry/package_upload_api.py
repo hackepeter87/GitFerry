@@ -23,6 +23,7 @@ from gitferry.operations import ExecutorBusy
 from gitferry.package_archive import ArchiveTrustError
 from gitferry.package_uploads import PackageUploads, UploadConflict, UploadLimit
 from gitferry.plan_api import _json_body
+from gitferry.runtime import RuntimeStorageError
 from gitferry.state_store import StateStoreError
 from gitferry.storage_capacity import (
     CapacityPreflightError,
@@ -51,7 +52,7 @@ def _error(error: Exception) -> AuthBoundaryError:
         return AuthBoundaryError(
             507, "insufficient_storage", capacity_shortfall_message(error.report)
         )
-    if isinstance(error, CapacityPreflightError):
+    if isinstance(error, (CapacityPreflightError, RuntimeStorageError)):
         return AuthBoundaryError(503, "storage_unavailable", "Local storage is unavailable")
     if isinstance(error, UploadConflict):
         return AuthBoundaryError(

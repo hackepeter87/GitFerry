@@ -30,5 +30,81 @@ there is too little space, the export status reports `export-storage-insufficien
 The captured data stays available, so retry can assemble the archive without
 reading the source again. This check covers archive assembly after capture.
 
-Source-capture quotas, retention for immutable packages and packages used for
-recovery, and measured 30 GB acceptance are separate gates.
+Full retention and measured 30 GB acceptance are separate gates.
+
+## Keep transfer growth away from durable state
+
+For large transfers, provision two separately capacity-limited Linux filesystems.
+Mount one at the parent directory of the state database. Mount the other for
+both package and work directories so completed captures can publish by an
+atomic same-filesystem move. Reserve storage for SQLite and its WAL on the
+state filesystem. The capacity boundary is enforced by the filesystem and
+requires adequate backing storage on the host.
+
+Set `GITFERRY_DATA_MOUNT` to the transfer mount path inside the container.
+For example, mount your two prepared filesystems at `/gitferry-state` and
+`/gitferry-data` and set:
+
+```dotenv
+GITFERRY_STATE_DB=/gitferry-state/gitferry.sqlite3
+GITFERRY_DATA_MOUNT=/gitferry-data
+GITFERRY_PACKAGE_DIR=/gitferry-data/packages
+GITFERRY_WORK_DIR=/gitferry-data/work
+```
+
+Create the package and work directories on the mounted filesystem before the
+first start. The runtime account must own the directories and have private
+write access. With this profile, startup rejects missing or symlinked mounts,
+directories outside the data mount, and state and data on the same filesystem.
+Source capture and archive delivery recheck the layout before using their
+working paths. A missing mount must be restored before restarting an affected
+job.
+
+The managed export worker budgets three times the observed Git-size estimate,
+twice the known payload bytes, and 64 MiB for capture overhead. It checks this
+before cloning or downloading payloads. Earlier and return selections without
+inventory use the 64 MiB overhead estimate. Unknown sizes and growth after
+inventory can exceed the estimate. The bounded profile checks a separate 64 MiB
+state/WAL growth budget with the normal safety margin. The local source CLI
+uses the same preflight when the profile is enabled.
+
+A read-only, network-isolated Linux test checks this boundary with a real Git
+clone and an intentionally small transfer filesystem. Pass the local OCI image
+ID so the probe can use its Python and Git with the current checkout:
+
+```sh
+tests/integration/run-storage-mount-probe.sh sha256:LOCAL_IMAGE_ID
+```
+
+The test fills the transfer mount, verifies a real Git clone fails with
+`ENOSPC`, writes and checks the separate SQLite state while the data filesystem
+is full, and retries the clone after releasing its test allocation. It also
+checks that the runtime rejects a missing mount. The small test filesystem is
+for fault injection. Production data mounts need persistent storage sized for
+capture, archives, retry evidence and the expected retained packages.
+
+## Remove expired incomplete uploads
+
+In the desktop workspace, open **Manage expired upload cleanup** and confirm
+the cleanup. The local equivalent uses the configured state, package and work
+paths:
+
+```sh
+gitferry storage cleanup-expired-uploads --database /path/to/STATE.sqlite3 --confirm
+```
+
+Cleanup only considers uploads left in the receiving state for more than one
+day. It takes the same local writer lock used by uploads and checks the private
+part's ownership marker against the recorded upload and state file identity.
+Archives with verified or retained evidence, active uploads, and legacy parts
+without ownership evidence are preserved. Copying an SQLite database into
+another local state file does not transfer ownership of the original temporary
+parts. The report lists removed and protected candidates and reports failed
+checks without host paths. This command handles incomplete upload parts.
+Retaining and releasing complete archives is a separate lifecycle.
+
+The desktop control also shows available and occupied filesystem capacity,
+current upload limits, the sizing reserve and how many archive verification
+records are retained. The capacity view describes the filesystems, including
+space used by other processes, without revealing local paths or host device
+identifiers.

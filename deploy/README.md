@@ -67,6 +67,8 @@ the prerequisite check; they never trigger a fallback to another account.
 
 ## Persistent storage and replacement
 
+For larger captures, use the [bounded transfer mount and state isolation profile](../docs/storage.md#keep-transfer-growth-away-from-durable-state).
+
 The `gitferry-data` volume contains all three runtime areas:
 
 - `state/gitferry.sqlite3` plus SQLite `-wal` and `-shm` companion files;

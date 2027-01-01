@@ -115,3 +115,50 @@ test("late details cannot replace the current selection", async ({ page }) => {
   release(); await oldReply;
   await expect(page.getByRole("heading", { name: "upload-01234567-89ab-cdef-0123-456789abcdef", exact: true })).toBeVisible();
 });
+
+test("confirms retention cleanup by keyboard and reports protected uploads", async ({ page }) => {
+  let posts = 0;
+  await page.context().addCookies([{
+    name: "gitferry_csrf",
+    value: "synthetic-csrf",
+    url: "http://127.0.0.1:4173",
+  }]);
+  await page.route("**/api/v1/storage/retention/status", (route) => route.fulfill({ json: {
+    filesystems: [{
+      roles: ["packages", "state", "work"],
+      capacity_bytes: 10 * 1024 ** 3,
+      occupied_bytes: 2 * 1024 ** 3,
+      available_bytes: 8 * 1024 ** 3,
+    }],
+    isolated_data_mount: false,
+    maximum_upload_bytes: 64 * 1024 ** 3,
+    minimum_reserve_bytes: 256 * 1024 ** 2,
+    reserve_percent: 10,
+    archive_evidence_records: 4,
+  } }));
+  await page.route("**/api/v1/storage/retention/cleanup", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    expect(await route.request().headerValue("x-gitferry-csrf")).toBe("synthetic-csrf");
+    posts++;
+    await route.fulfill({ json: {
+      expired_candidates: 3,
+      removed: ["expired"],
+      protected: 1,
+      failures: [{ upload_id: "unproven", reason: "ownership-unproven" }],
+    } });
+  });
+  await open(page);
+  await page.getByRole("button", { name: "Manage expired upload cleanup" }).press("Enter");
+  await expect(page.getByRole("list", { name: "Filesystem capacity" })).toContainText("8 GiB available");
+  const cleanup = page.getByRole("button", { name: "Clean up expired uploads" });
+  page.once("dialog", async (dialog) => { await dialog.dismiss(); });
+  await cleanup.press("Enter");
+  expect(posts).toBe(0);
+  page.once("dialog", async (dialog) => { await dialog.accept(); });
+  await cleanup.press("Enter");
+  await expect(page.getByRole("status").filter({ hasText: "1 removed" })).toContainText(
+    "1 removed, 1 protected, 1 kept after safety checks.",
+  );
+  await expect(page.getByText("unproven — Ownership could not be verified")).toBeVisible();
+  expect(posts).toBe(1);
+});

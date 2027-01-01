@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
+import stat
 import tempfile
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -23,7 +25,7 @@ from gitferry.package_archive import (
     receive_package_archive,
 )
 from gitferry.package_trust import archive_policy, record_archive_evidence, verify_package_trust
-from gitferry.runtime import RuntimePaths
+from gitferry.runtime import RuntimePaths, validate_data_mount
 from gitferry.state_codec import canonical_json, now
 from gitferry.state_store import StateStore
 from gitferry.storage_capacity import (
@@ -75,6 +77,9 @@ class PackageUploads:
             raise KeyError("upload not found")
         result = dict(row)
         raw = result.pop("summary_json")
+        result.pop("staging_token", None)
+        result.pop("staging_db_device", None)
+        result.pop("staging_db_inode", None)
         result["summary"] = json.loads(raw) if raw and summary else None
         result["package_ref"] = upload_id if result["status"] == "ready" else None
         return result
@@ -114,6 +119,105 @@ class PackageUploads:
                 "WHERE upload_id=? AND status!='ready'",
                 (code, now(), upload_id),
             )
+
+    @staticmethod
+    def _decode_staging_marker(descriptor: int) -> tuple[str, int, int]:
+        with os.fdopen(descriptor, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != os.geteuid()
+                or metadata.st_mode & 0o077
+                or metadata.st_nlink != 1
+                or metadata.st_size > 128
+            ):
+                raise UploadConflict("upload staging ownership is unproven")
+            value = stream.read(129)
+        try:
+            version, device_text, inode_text, token, trailing = value.decode("ascii").split("\n")
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise UploadConflict("upload staging ownership is unproven") from exc
+        if (
+            version != "gitferry-upload-v1"
+            or trailing != ""
+            or not device_text.isdecimal()
+            or not inode_text.isdecimal()
+            or len(device_text) > 20
+            or len(inode_text) > 20
+            or len(token) != 64
+            or any(character not in "0123456789abcdef" for character in token)
+        ):
+            raise UploadConflict("upload staging ownership is unproven")
+        return token, int(device_text), int(inode_text)
+
+    @classmethod
+    def _read_staging_token(cls, path: Path) -> tuple[str, int, int] | None:
+        if not path.exists() and not path.is_symlink():
+            return None
+        try:
+            descriptor = os.open(
+                path,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            )
+            return cls._decode_staging_marker(descriptor)
+        except OSError as exc:
+            raise UploadConflict("upload staging ownership is unavailable") from exc
+
+    @classmethod
+    def _read_staging_marker_at(
+        cls, directory_fd: int
+    ) -> tuple[tuple[str, int, int], tuple[int, int]] | None:
+        try:
+            descriptor = os.open(
+                ".incoming.owner",
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=directory_fd,
+            )
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise UploadConflict("upload staging ownership is unavailable") from exc
+        try:
+            metadata = os.fstat(descriptor)
+            decoded = cls._decode_staging_marker(descriptor)
+            return decoded, (metadata.st_dev, metadata.st_ino)
+        except OSError as exc:
+            raise UploadConflict("upload staging ownership is unavailable") from exc
+
+    @classmethod
+    def _ensure_staging_token(cls, directory: Path, token: str, device: int, inode: int) -> None:
+        marker = directory / ".incoming.owner"
+        existing = cls._read_staging_token(marker)
+        if existing is not None:
+            if existing != (token, device, inode):
+                raise UploadConflict("upload staging belongs to another local receipt")
+            return
+        temporary = directory / f".incoming.owner.{uuid.uuid4().hex}.part"
+        try:
+            descriptor = os.open(
+                temporary,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(f"gitferry-upload-v1\n{device}\n{inode}\n{token}\n".encode("ascii"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                _publish_file(temporary, marker)
+            except PackageError:
+                if cls._read_staging_token(marker) != (token, device, inode):
+                    raise UploadConflict(
+                        "upload staging belongs to another local receipt"
+                    ) from None
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _database_identity(self) -> tuple[int, int]:
+        metadata = self.state.path.resolve(strict=True).stat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise UploadConflict("local state identity is unavailable")
+        return metadata.st_dev, metadata.st_ino
 
     def _check_capacity(self, demands: Sequence[CapacityDemand]) -> None:
         if self.capacity_check is None or not demands:
@@ -175,34 +279,143 @@ class PackageUploads:
         # One active application executor, including CLI, remains the supported
         # scope. HTTP body/disk work holds the file lock, never a SQLite transaction.
         with OperationExecutor(self.state, "upload-" + uuid.uuid4().hex) as executor:
+            validate_data_mount(self.paths)
             with self.state.read_connection() as connection:
                 row = connection.execute(
-                    "SELECT archive_size FROM package_uploads WHERE upload_id=?", (upload_id,)
+                    "SELECT archive_size,status,archive_sha256,package_digest,summary_json,"
+                    "staging_token,staging_db_device,staging_db_inode "
+                    "FROM package_uploads WHERE upload_id=?",
+                    (upload_id,),
                 ).fetchone()
-            if row is not None and row[0] != archive_size:
-                raise UploadConflict("upload ID already has a different declared size")
+            if row is not None:
+                if row["archive_size"] != archive_size:
+                    raise UploadConflict("upload ID already has a different declared size")
+                replay_confirmed = row["archive_sha256"] is not None and row["status"] in {
+                    "validating",
+                    "ready",
+                    "failed",
+                }
+                if not replay_confirmed and (
+                    row["status"] not in {"receiving", "failed"}
+                    or row["archive_sha256"] is not None
+                    or row["package_digest"] is not None
+                    or row["summary_json"] is not None
+                ):
+                    raise UploadConflict("confirmed upload data cannot be replaced")
+            else:
+                replay_confirmed = False
             try:
                 self._check_capacity(self._receiving_capacity_demands(upload_id, archive_size))
             except (CapacityPreflightError, CapacityShortfallError):
                 self.state.end_executor_session(executor.executor_id)
                 raise
-            with self.state.transaction() as connection:
-                row = connection.execute(
-                    "SELECT archive_size FROM package_uploads WHERE upload_id=?", (upload_id,)
-                ).fetchone()
-                if row is not None and row[0] != archive_size:
-                    raise UploadConflict("upload ID already has a different declared size")
-                if row is None:
-                    timestamp = now()
-                    connection.execute(
-                        "INSERT INTO package_uploads VALUES "
-                        "(?,?,'receiving',NULL,NULL,NULL,NULL,?,?)",
-                        (upload_id, archive_size, timestamp, timestamp),
-                    )
             directory = self._directory(upload_id)
+            validate_data_mount(self.paths, directory)
             staging = directory / "incoming.part"
+            marker = directory / ".incoming.owner"
+            confirmed_archive = directory / "archive.zip"
+            if (
+                confirmed_archive.exists() or confirmed_archive.is_symlink()
+            ) and not replay_confirmed:
+                raise UploadConflict("confirmed upload data cannot be replaced")
+            if row is None or row["staging_token"] is None:
+                if (
+                    staging.exists()
+                    or staging.is_symlink()
+                    or marker.exists()
+                    or marker.is_symlink()
+                ):
+                    raise UploadConflict("legacy upload staging ownership is unproven")
+            if row is None or row["staging_token"] is None:
+                staging_token = secrets.token_hex(32)
+                staging_db_device, staging_db_inode = self._database_identity()
+            else:
+                staging_token = row["staging_token"]
+                staging_db_device = row["staging_db_device"]
+                staging_db_inode = row["staging_db_inode"]
+                if staging_db_device is None or staging_db_inode is None:
+                    raise UploadConflict("legacy upload staging ownership is unproven")
+                if (staging_db_device, staging_db_inode) != self._database_identity():
+                    raise UploadConflict("upload staging belongs to another local state file")
+                existing_marker = self._read_staging_token(marker)
+                if existing_marker is not None and existing_marker != (
+                    staging_token,
+                    staging_db_device,
+                    staging_db_inode,
+                ):
+                    raise UploadConflict("upload staging belongs to another local receipt")
+                if existing_marker is None and (staging.exists() or staging.is_symlink()):
+                    raise UploadConflict("upload staging ownership is unproven")
             if staging.is_symlink() or (staging.exists() and not staging.is_file()):
                 raise UploadConflict("upload staging is not a regular file")
+            if staging.exists():
+                staging_metadata = staging.stat()
+                if staging_metadata.st_nlink != 1 or staging_metadata.st_mode & 0o077:
+                    raise UploadConflict("upload staging ownership is unproven")
+                if staging_metadata.st_uid != os.geteuid():
+                    raise UploadConflict("upload staging ownership is unproven")
+            with self.state.transaction() as connection:
+                current = connection.execute(
+                    "SELECT archive_size,status,archive_sha256,package_digest,summary_json,"
+                    "staging_token,staging_db_device,staging_db_inode "
+                    "FROM package_uploads WHERE upload_id=?",
+                    (upload_id,),
+                ).fetchone()
+                if row is None and current is None:
+                    timestamp = now()
+                    connection.execute(
+                        "INSERT INTO package_uploads "
+                        "(upload_id,archive_size,status,archive_sha256,package_digest,"
+                        "summary_json,error_code,created_at,updated_at,staging_token,"
+                        "staging_db_device,staging_db_inode) "
+                        "VALUES (?,?,'failed',NULL,NULL,NULL,'upload-not-confirmed',?,?,?,?,?)",
+                        (
+                            upload_id,
+                            archive_size,
+                            timestamp,
+                            timestamp,
+                            staging_token,
+                            staging_db_device,
+                            staging_db_inode,
+                        ),
+                    )
+                elif (
+                    row is None
+                    or current is None
+                    or (
+                        current["archive_size"] != archive_size
+                        or current["status"] != row["status"]
+                        or current["archive_sha256"] != row["archive_sha256"]
+                        or current["package_digest"] != row["package_digest"]
+                        or current["summary_json"] != row["summary_json"]
+                        or current["staging_token"] not in (None, staging_token)
+                        or current["staging_db_device"] not in (None, staging_db_device)
+                        or current["staging_db_inode"] not in (None, staging_db_inode)
+                    )
+                ):
+                    raise UploadConflict("upload changed while receiving was prepared")
+                else:
+                    connection.execute(
+                        "UPDATE package_uploads SET staging_token=?,staging_db_device=?,"
+                        "staging_db_inode=? WHERE upload_id=?",
+                        (staging_token, staging_db_device, staging_db_inode, upload_id),
+                    )
+            self._ensure_staging_token(
+                directory, staging_token, staging_db_device, staging_db_inode
+            )
+            if not replay_confirmed:
+                with self.state.transaction() as connection:
+                    changed = connection.execute(
+                        "UPDATE package_uploads SET status='receiving',error_code=NULL,"
+                        "updated_at=? "
+                        "WHERE upload_id=? AND status IN ('failed','receiving') "
+                        "AND archive_sha256 IS NULL AND package_digest IS NULL "
+                        "AND summary_json IS NULL AND staging_token=? "
+                        "AND staging_db_device=? AND staging_db_inode=?",
+                        (now(), upload_id, staging_token, staging_db_device, staging_db_inode),
+                    ).rowcount
+                    if changed != 1:
+                        raise UploadConflict("upload changed while receiving was prepared")
             staging.unlink(missing_ok=True)
             descriptor = os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             with os.fdopen(descriptor, "wb") as stream:
@@ -233,7 +446,9 @@ class PackageUploads:
         self, upload_id: str, *, after_publish_hook: Callable[[], None] | None = None
     ) -> dict[str, Any]:
         job = self.get(upload_id)
+        validate_data_mount(self.paths)
         directory = self._directory(upload_id)
+        validate_data_mount(self.paths, directory)
         archive = directory / "archive.zip"
         try:
             if job["archive_sha256"] is None:
@@ -254,6 +469,7 @@ class PackageUploads:
             root = self.paths.package_directory
             if root.is_symlink() or not root.is_dir():
                 raise UploadConflict("package storage is unavailable")
+            validate_data_mount(self.paths, root)
             destination = root / upload_id
 
             def remember(
