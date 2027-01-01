@@ -21,8 +21,9 @@ WRITE_ATTEMPTS = 0
 
 
 class BrowserPlanAdapter:
-    def __init__(self, *args: Any):
-        pass
+    def __init__(self, *args: Any, require_transport_trust: bool):
+        if not require_transport_trust:
+            raise ValueError("the managed test worker must use strict package trust")
 
     def __enter__(self) -> BrowserPlanAdapter:
         return self
