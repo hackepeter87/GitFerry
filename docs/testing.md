@@ -1193,3 +1193,18 @@ read-only replay, authorization, admission guards and migration of in-progress r
 to the lifecycle history schema. Each real checkpoint proves the
 specific stage and interruption described above. See the [operator guide](transfer-plans.md)
 for safe points and timeout boundaries.
+
+
+## Backup and restore qualification
+
+The Gitea application-plan probe restores a synthetic copy of the real plan database after
+confirmed and ambiguous operations. It compares retained operation, mapping, baseline and audit
+rows, verifies the activation hold, and checks that confirmed and ambiguous replay make no new
+remote writes. Corrupt backup evidence must fail before publication.
+
+For the installed CLI and default OCI layout, run `tests/integration/run-backup-restore-probe.sh
+sha256:LOCAL_IMAGE_ID` against an existing exact image ID. It uses disposable Linux volumes and
+no network, preserves the signed admitted package and journal on a fresh volume, checks the held
+runtime through `/readyz`, and rejects a corrupt digest and a real newer SQLite `user_version`.
+Unit tests exercise all prior schema baselines, transactional migration failure, WAL snapshots,
+unsafe inventory and filesystem paths, and recovery of confirmed archive publication bytes.
