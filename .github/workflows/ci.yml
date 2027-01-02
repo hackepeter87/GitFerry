@@ -73,6 +73,12 @@ jobs:
           retention-days: 14
       - name: Build container
         run: make container-build
+      - name: Run legacy host preflight on built image
+        timeout-minutes: 3
+        run: |
+          image_id=$(docker image inspect --format '{{.Id}}' gitferry:dev)
+          printf 'Built image ID: %s\n' "$image_id"
+          tests/legacy-host/preflight.sh "$image_id"
 
   gitea-integration:
     runs-on: ubuntu-24.04

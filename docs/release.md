@@ -147,3 +147,80 @@ The application version is independent of the inner manifest v1/v2, the v6 Git a
 return package and SQLite schema 21. Run the file-only desktop roundtrip, recovery and package
 rejection tests against the retained OCI image. Record the integrated source commit, platform,
 image and offline archive digests, package inventory and checks in Issue #26.
+
+### Opt-in image for a host without getrandom
+
+GitFerry's standard Alpine Git can fail to create temporary files on Linux kernels
+where `getrandom()` returns `ENOSYS`. An opt-in overlay builds the same upstream Git
+release with its `/dev/urandom` backend. It replaces Git and the associated HTTP(S)
+helper while retaining the base image's application version, paths and non-root
+runtime. The base must be an already identified and verified GitFerry OCI image
+with Alpine Git 2.56.1. Use a candidate archive and verify its recorded SHA-256
+before loading it. If the base comes from a registry, use its immutable digest.
+The overlay requires a Docker build frontend supporting `ADD --checksum`.
+
+From the repository root, build this on a current Linux Docker host for the NAS's
+architecture. The example uses a previously loaded, verified local ARM64 archive retagged as
+`gitferry:verified-local`.
+
+```sh
+docker build --platform linux/arm64 \
+  --build-arg GITFERRY_BASE_IMAGE=gitferry:verified-local \
+  -f containers/gitferry-legacy.Dockerfile -t gitferry:legacy-local .
+docker image save -o gitferry-legacy-local.tar gitferry:legacy-local
+```
+
+Record the new image and archive digests. The overlay has its own acceptance
+evidence. To check a pair of existing local images, run the disposable
+`tests/legacy-host/run.sh STOCK_IMAGE COMPATIBILITY_IMAGE` probe. It installs lab
+tools in temporary containers and uses synthetic repositories, loopback HTTPS and
+a temporary state store. Its injected syscall error and reported kernel version
+are a regression test. Actual hardware, DSM and container-engine compatibility
+require a test on the intended host. The local prototype record identifies the
+Linux/arm64 compatibility image, Git 2.56.1, the pinned source checksum, the
+reported simulated kernel `3.10.108`, injected `getrandom()` `ENOSYS`, successful
+`/dev/urandom` use, verified HTTPS, rejection of an untrusted certificate,
+application restart with persisted state, and the absence of a DSM hardware test.
+The probe also publishes a synthetic package into a new target under the host's
+supported kernel, preserves an occupied target, and injects `renameat2()`
+`ENOSYS` alongside `getrandom()` `ENOSYS`; on that simulated old kernel, receipt
+fails closed and its staging directory is removed.
+The recorded ENOSYS observation and its limits are tracked in [Issue #26](https://github.com/hackepeter87/GitFerry/issues/26).
+
+Package directory receipt uses Linux `renameat2(RENAME_NOREPLACE)`: on a host
+where that syscall returns `ENOSYS`, receipt fails closed, removes its staging
+directory, and leaves both an empty destination and any existing target data
+untouched. The disposable probe checks publication into an empty destination on
+a supported kernel, refusal to replace an occupied target, and this injected
+failure behavior. This is safe rejection evidence, not successful file-transfer
+qualification for a kernel missing `renameat2()`. Use a current Linux host or VM
+for package receipt when the NAS kernel lacks that syscall.
+
+Before selecting an image on an older host, run the preflight against the exact
+local image ID you intend to run:
+
+```sh
+IMAGE_ID=$(docker image inspect --format '{{.Id}}' gitferry:verified-local)
+tests/legacy-host/preflight.sh "$IMAGE_ID"
+```
+
+The script reports the image ID, version, and platform, then runs a no-network
+disposable container with a synthetic repository. The container and its temporary
+directory are removed on success or failure. It needs no Gitea access, credentials,
+or real repository. CI runs this same preflight against the image ID from its
+standard `gitferry:dev` build.
+
+If the command completes and prints both success lines, this image's Python-linked
+OpenSSL random source and Git temporary-file path worked on this host during the
+check. A Python/OpenSSL failure points to the runtime's random source; a Git
+failure, especially `unable to get random bytes for temporary file`, points to
+Git's random source. In either case, keep the standard image unchanged and run
+GitFerry on a current Linux host or VM with a supported kernel, while leaving an
+existing Gitea server on the NAS if needed. This is a local check, not hardware
+qualification. Injected `ENOSYS` tests model a kernel limitation and do not show
+that any DSM release or Synology model is supported. Use the compatibility image
+only after checking the actual intended host. Keep TLS verification enabled.
+Check the Gitea server separately if it also runs Git on the older NAS.
+
+The compatibility test uses a test-only interposer to deny Git access to `/dev/urandom` in the
+synthetic failure case. It requires an explicit error and an unchanged index.
