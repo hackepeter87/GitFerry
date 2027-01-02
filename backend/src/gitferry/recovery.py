@@ -699,7 +699,9 @@ def validate_restored_files(
             raise RecoveryError("restore activation inventory digest changed")
         required = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
         actual = {name: list(facts) for name, (_, facts) in inventory.files.items()}
-        if required != actual:
+        if not isinstance(required, dict) or any(
+            actual.get(name) != evidence for name, evidence in required.items()
+        ):
             raise RecoveryError("restored mount does not contain the accepted recovery evidence")
     for name, (source, expected) in inventory.files.items():
         if (

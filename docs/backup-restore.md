@@ -46,7 +46,8 @@ not started.
 
 Activation verifies the existing database, mounted runtime storage, required transfer evidence
 and local credential and CA files for enabled connection profiles before clearing the hold.
-Individual transfer plans still validate their own external prerequisites. It requires a
+Individual transfer plans still validate their own external prerequisites. Keep the recovered files
+until activation completes. Run retention only after the recovered installation is active. It requires a
 separate explicit confirmation. Restart the managed runtime after activation so background workers
 start against the restored state.
 
