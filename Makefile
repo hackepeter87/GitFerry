@@ -28,6 +28,7 @@ test:
 	PYTHONPATH=backend/src $(RUFF) format --check backend tests/integration scripts/check_container_candidates.py
 	PYTHONPATH=backend/src $(MYPY) backend/src
 	PYTHONPATH=backend/src $(PYTEST) backend/tests -q
+	node --test scripts/issue-claims.test.cjs
 	cd frontend && npm run build
 
 test-browser:
