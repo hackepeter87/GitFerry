@@ -35,6 +35,7 @@ from gitferry.package_uploads import PackageUploads
 from gitferry.plan_api import create_plan_router
 from gitferry.plan_runner import BackgroundPlanWorker, PlanRunner
 from gitferry.profile_api import create_profile_router, profile_error
+from gitferry.recovery_hold import restore_is_held
 from gitferry.runtime import RuntimeStatus, initialize_runtime
 from gitferry.source_export_api import create_source_export_router
 from gitferry.source_export_jobs import SourceExportJobs
@@ -66,6 +67,9 @@ def create_app(
         if managed:
             try:
                 application.state.runtime = initialize_runtime()
+                application.state.restore_held = restore_is_held(
+                    application.state.runtime.paths.state_database
+                )
                 if auth_service is None:
                     application.state.auth = AuthService(application.state.runtime.store)
                 service = PlanService(application.state.runtime.store)
@@ -97,7 +101,8 @@ def create_app(
                     run_export=application.state.export_jobs.run_next,
                     run_inventory=application.state.inventory_jobs.run_next,
                 )
-                application.state.plan_worker.start()
+                if not application.state.restore_held:
+                    application.state.plan_worker.start()
             except Exception as exc:
                 readiness.failed(exc)
                 raise
@@ -108,7 +113,7 @@ def create_app(
             yield
         finally:
             worker = getattr(application.state, "plan_worker", None)
-            if worker is not None:
+            if worker is not None and worker.thread.is_alive():
                 worker.stop()
             readiness.stopping()
 
@@ -170,6 +175,9 @@ def create_app(
         content = readiness.snapshot()
         worker = getattr(application.state, "plan_worker", None)
         if content.get("mode") == "managed" and content["status"] == "ready":
+            if getattr(application.state, "restore_held", False):
+                content["restoreHeld"] = True
+                return JSONResponse(status_code=200, content=content)
             if worker is None or not worker.thread.is_alive():
                 content.update(status="failed", workerError="worker_unavailable")
             elif worker.last_error is not None:

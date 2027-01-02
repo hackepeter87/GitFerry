@@ -1,0 +1,130 @@
+"""Persistent restore activation hold for recovered runtime databases."""
+
+from __future__ import annotations
+
+import os
+import stat
+from pathlib import Path
+
+from gitferry.operations import acquire_database_lock, release_writer_lock
+from gitferry.runtime import (
+    RuntimePaths,
+    _validate_existing_database,
+    initialize_runtime,
+)
+
+_HOLD_MAGIC = b"GITFERRY RESTORE HOLD v1\n"
+
+
+class RestoreHoldError(RuntimeError):
+    """A restore hold is unsafe, corrupt, or cannot be changed safely."""
+
+
+def _hold_path(database: Path) -> Path:
+    if not database.is_absolute() or ".." in database.parts:
+        raise RestoreHoldError("restore hold path is invalid")
+    if _has_symlink_component(database):
+        raise RestoreHoldError("restore hold path is unsafe")
+    hold = database.with_name(database.name + ".restore-hold")
+    if _has_symlink_component(hold):
+        raise RestoreHoldError("restore hold path is unsafe")
+    return hold
+
+
+def _has_symlink_component(path: Path) -> bool:
+    current = Path(path.anchor)
+    for component in path.parts[1:]:
+        current /= component
+        if current.is_symlink():
+            return True
+    return False
+
+
+def _sync_directory(path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(path, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def create_restore_hold(database: Path) -> None:
+    """Create a private marker that keeps automatic runtime work disabled."""
+    hold = _hold_path(database)
+    if not database.is_file():
+        raise RestoreHoldError("restored database is unavailable")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(hold, flags, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(_HOLD_MAGIC)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _sync_directory(hold.parent)
+    except FileExistsError:
+        if restore_is_held(database):
+            return
+        raise RestoreHoldError("restore hold cannot be created safely") from None
+    except OSError as exc:
+        raise RestoreHoldError("restore hold cannot be created safely") from exc
+
+
+def restore_is_held(database: Path) -> bool:
+    """Return whether the database has a valid persistent restore hold."""
+    hold = _hold_path(database)
+    try:
+        descriptor = os.open(
+            hold,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise RestoreHoldError("restore hold cannot be inspected safely") from exc
+    try:
+        details = os.fstat(descriptor)
+        if not stat.S_ISREG(details.st_mode) or stat.S_IMODE(details.st_mode) != 0o600:
+            raise RestoreHoldError("restore hold is corrupt")
+        if details.st_size != len(_HOLD_MAGIC):
+            raise RestoreHoldError("restore hold is corrupt")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            content = stream.read(len(_HOLD_MAGIC) + 1)
+        if content != _HOLD_MAGIC:
+            raise RestoreHoldError("restore hold is corrupt")
+    finally:
+        os.close(descriptor)
+    return True
+
+
+def activate_restored_runtime(database: Path) -> None:
+    """Validate the recovered runtime under its writer lock, then clear its hold."""
+    hold = _hold_path(database)
+    try:
+        _validate_existing_database(database)
+        descriptor = acquire_database_lock(database)
+    except Exception as exc:
+        raise RestoreHoldError("restored runtime validation failed") from exc
+    try:
+        if not restore_is_held(database):
+            raise RestoreHoldError("database is not held for restore activation")
+        environment_paths = RuntimePaths.from_environment()
+        root = database.parent.parent
+        paths = RuntimePaths(
+            database,
+            environment_paths.package_directory
+            if os.environ.get("GITFERRY_PACKAGE_DIR")
+            else root / "packages",
+            environment_paths.work_directory
+            if os.environ.get("GITFERRY_WORK_DIR")
+            else root / "work",
+        )
+        initialize_runtime(paths)
+        hold.unlink()
+        _sync_directory(hold.parent)
+    except RestoreHoldError:
+        raise
+    except Exception as exc:
+        raise RestoreHoldError("restored runtime validation failed") from exc
+    finally:
+        release_writer_lock(descriptor)

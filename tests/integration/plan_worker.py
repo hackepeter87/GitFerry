@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import socket
+import sqlite3
 import ssl
 import threading
 from contextlib import contextmanager
@@ -22,10 +24,12 @@ from gitferry.auth import AuthService
 from gitferry.connection_probe import LocalReferences, approve_connection, probe_connection
 from gitferry.connection_profiles import ConnectionProfile, ProfileService
 from gitferry.gitea_plan_adapter import GiteaPlanAdapter
-from gitferry.operations import RemoteWrite
+from gitferry.operations import OperationExecutor, RemoteWrite
 from gitferry.package_archive import receive_package_archive
 from gitferry.plan_application import prepare_transfer_plan
 from gitferry.plan_runner import PlanRunner, _PlanExecutor
+from gitferry.recovery import RecoveryError, create_backup, restore_backup
+from gitferry.recovery_hold import activate_restored_runtime, restore_is_held
 from gitferry.runtime import RuntimePaths
 from gitferry.source_catalog import browse_source
 from gitferry.state_store import OperationBlocked, OperationRecord, OriginKey, StateStore
@@ -271,6 +275,153 @@ def author(username: str) -> dict[str, str]:
     }
 
 
+def backup_restore_check() -> dict[str, Any]:
+    """Back up real plan evidence, restore it, then replay a confirmed plan safely."""
+    live = ROOT / "backup-live"
+    archive = ROOT / "backup-set"
+    restored = ROOT / "backup-restored"
+    for path in (live, archive, restored):
+        shutil.rmtree(path, ignore_errors=True)
+    state_dir = live / "state"
+    packages = live / "packages"
+    work = live / "work"
+    for path in (state_dir, packages, work):
+        path.mkdir(parents=True, mode=0o700)
+        path.chmod(0o700)
+    live_database = state_dir / "state.sqlite3"
+    with sqlite3.connect(DATABASE) as source, sqlite3.connect(live_database) as target:
+        source.backup(target)
+    shutil.copytree(ROOT / "packages", packages, dirs_exist_ok=True)
+    shutil.copytree(ROOT / "work", work, dirs_exist_ok=True)
+
+    preserved_tables = {
+        "operations": "SELECT * FROM operations",
+        "operation_events": "SELECT * FROM operation_events",
+        "object_origins": "SELECT * FROM object_origins",
+        "object_mappings": "SELECT * FROM object_mappings",
+        "baselines": "SELECT * FROM baselines",
+        "instances": "SELECT * FROM instances",
+        "transfer_plans": "SELECT * FROM transfer_plans",
+        "plan_steps": "SELECT * FROM plan_steps",
+        "plan_events": "SELECT * FROM plan_events",
+        "connection_profiles": "SELECT * FROM connection_profiles",
+        "connection_profile_events": "SELECT * FROM connection_profile_events",
+        "connection_checks": "SELECT * FROM connection_checks",
+        "auth_events": "SELECT * FROM auth_events",
+        "directory_configurations": "SELECT * FROM directory_configurations",
+        "directory_configuration_events": "SELECT * FROM directory_configuration_events",
+    }
+
+    def table_state(database: Path) -> dict[str, list[str]]:
+        with sqlite3.connect(database) as connection:
+            return {
+                table: sorted(
+                    json.dumps(tuple(row), sort_keys=True, default=str)
+                    for row in connection.execute(query)
+                )
+                for table, query in preserved_tables.items()
+            }
+
+    original_state = table_state(live_database)
+    backup_result = create_backup(RuntimePaths(live_database, packages, work), archive)
+    restored_result = restore_backup(archive, restored)
+    restored_database = restored / "state" / "state.sqlite3"
+    paths_exist = (
+        restored_database.is_file()
+        and (restored / "packages").is_dir()
+        and (restored / "work").is_dir()
+    )
+    held_before_activation = restore_is_held(restored_database)
+    held_ready_status = False
+    environment = {
+        "GITFERRY_RUNTIME_MANAGED": "1",
+        # This plan worker uses one synthetic filesystem volume, not the
+        # production split-mount contract. The dedicated mount probe covers that.
+        "GITFERRY_DATA_MOUNT": "",
+        "GITFERRY_STATE_DB": str(restored_database),
+        "GITFERRY_PACKAGE_DIR": str(restored / "packages"),
+        "GITFERRY_WORK_DIR": str(restored / "work"),
+        "GITFERRY_SECRET_DIR": str(ROOT / "secrets"),
+        "GITFERRY_CA_DIR": str(ROOT),
+    }
+    from unittest.mock import patch
+
+    before_held_status = (ROOT / "remote-events.jsonl").read_bytes()
+    with patch.dict(os.environ, environment):
+        with TestClient(create_app()) as app:
+            ready = app.get("/readyz")
+            held_ready_status = (
+                ready.status_code == 200
+                and ready.json().get("status") == "ready"
+                and ready.json().get("restoreHeld") is True
+            )
+            held_status_no_remote_writes = (
+                ROOT / "remote-events.jsonl"
+            ).read_bytes() == before_held_status
+        activate_restored_runtime(restored_database)
+
+    restored_state = StateStore(restored_database)
+    state_preserved = original_state == table_state(restored_database)
+    with restored_state.read_connection() as connection:
+        statuses = {
+            row[0]: row[1]
+            for row in connection.execute("SELECT status,count(*) FROM operations GROUP BY status")
+        }
+    plan_id = (ROOT / "initial-plan-id").read_text()
+    before_events = (ROOT / "remote-events.jsonl").read_bytes()
+    plan = PlanService(restored_state)
+    replayed = PlanRunner(
+        plan,
+        lambda _: GiteaPlanAdapter(
+            restored_state,
+            RuntimePaths(restored_database, restored / "packages", restored / "work"),
+            LocalReferences(ROOT / "secrets", ROOT),
+        ),
+    ).run(plan_id)
+    with restored_state.read_connection() as connection:
+        unknown = connection.execute(
+            "SELECT operation_id FROM operations WHERE status='outcome_unknown' "
+            "ORDER BY operation_id LIMIT 1"
+        ).fetchone()
+    unknown_replay_blocked = False
+
+    def no_write(_intent):
+        raise AssertionError("restored ambiguous write was sent to the adapter")
+
+    if unknown is not None:
+        with OperationExecutor(restored_state, "restore-unknown-check") as executor:
+            try:
+                executor.execute(unknown["operation_id"], no_write)
+            except OperationBlocked as exc:
+                unknown_replay_blocked = "reconciliation required" in str(exc)
+    no_remote_writes = (ROOT / "remote-events.jsonl").read_bytes() == before_events
+    corrupt_target = ROOT / "backup-corrupt-restore"
+    (archive / "backup.json.sha256").write_bytes(b"corrupt synthetic backup digest\n")
+    rejected_corruption = False
+    try:
+        restore_backup(archive, corrupt_target)
+    except RecoveryError:
+        rejected_corruption = not corrupt_target.exists()
+    return {
+        "status": "passed",
+        "unknown_replay_blocked": unknown_replay_blocked,
+        "corrupt_restore_refused_without_publication": rejected_corruption,
+        "backup_status": backup_result["status"],
+        "restore_status": restored_result["status"],
+        "activation_required": restored_result["activation_required"],
+        "paths_exist": paths_exist,
+        "held_before_activation": held_before_activation,
+        "held_ready_status": held_ready_status,
+        "held_status_no_remote_writes": held_status_no_remote_writes,
+        "state_preserved": state_preserved,
+        "confirmed_operations": statuses.get("confirmed", 0),
+        "outcome_unknown_operations": statuses.get("outcome_unknown", 0),
+        "same_id_replay_confirmed": replayed["status"] == "confirmed"
+        and replayed["plan_id"] == plan_id,
+        "remote_writes_unchanged": no_remote_writes,
+    }
+
+
 def initialize(state: StateStore) -> dict[str, Any]:
     for directory in (ROOT / "work", ROOT / "packages"):
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -484,6 +635,7 @@ def main() -> None:
             "repackage",
             "resolve",
             "browse",
+            "backup-restore-check",
         ),
     )
     parser.add_argument("--case", default="initial")
@@ -560,6 +712,9 @@ def main() -> None:
         if args.mode == "interrupt-parent":
             crash_operation = "create_issue"
     with proxy(lost_create_path=lost_create_path, preserve_origin=True):
+        if args.mode == "backup-restore-check":
+            print(json.dumps(backup_restore_check()))
+            return
         if args.mode == "browse":
             service = ProfileService(state)
             refs = LocalReferences(ROOT / "secrets", ROOT)

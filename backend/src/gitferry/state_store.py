@@ -113,8 +113,10 @@ SchemaSignature = tuple[
 ]
 
 
-def _apply_migrations(connection: sqlite3.Connection, current: int) -> None:
-    for version in range(current + 1, SCHEMA_VERSION + 1):
+def _apply_migrations(
+    connection: sqlite3.Connection, current: int, target: int = SCHEMA_VERSION
+) -> None:
+    for version in range(current + 1, target + 1):
         if version in (3, 4, 17, 18, 19):
             # Rebuilding a referenced table is the documented SQLite migration
             # pattern. Foreign keys must be disabled outside the transaction and
