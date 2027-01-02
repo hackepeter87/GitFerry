@@ -19,9 +19,15 @@ Start with [available issues](https://github.com/hackepeter87/GitFerry/issues?q=
 For a first contribution, look for [`good first issue`](https://github.com/hackepeter87/GitFerry/issues?q=is%3Aissue+is%3Aopen+is%3Aunlocked+label%3A%22help+wanted%22+label%3A%22good+first+issue%22+no%3Aassignee).
 A `help wanted` label means maintainers have selected a task with a clear scope and a way to test it.
 
-1. On an available issue, comment `/claim` on its own. Check that GitHub shows you under **Assignees** before starting. The assignment is public and anyone can see who is working on it.
-2. Post your draft PR or a short update in the issue so others can pick up the context. If you step away, comment `/release` on its own and leave a brief handoff with your branch, PR, or findings.
-3. If an issue already has an assignee, coordinate with them. Check the current assignment before retrying a failed command with a new comment. A maintainer can help if GitHub refuses the change or the workflow is unavailable.
+1. On an available issue, comment `/claim` on its own. Start when GitHub shows
+   you as the only assignee and the workflow has reported no claim conflict.
+   The assignment is public.
+2. Post your draft PR or a short issue update so others can pick up the context.
+   If you step away, comment `/release` on its own and leave a brief handoff.
+3. If an issue already has an assignee, coordinate with them. A maintainer can
+   reconcile assignments if the issue changes during a claim, GitHub refuses
+   the change, or the workflow is unavailable. Wait for that resolution before
+   starting work on a disputed claim.
 
 Report bugs through [the public issue forms](https://github.com/hackepeter87/GitFerry/issues/new/choose). Search the issues first and keep the report reproducible with synthetic data. Report security issues through [the private security route](SECURITY.md). Reviews should describe concrete effects and evidence and treat contributors with respect.
 

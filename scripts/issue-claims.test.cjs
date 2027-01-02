@@ -10,7 +10,7 @@ const { test } = require("node:test");
 const { handleIssueComment } = require("./issue-claims.cjs");
 
 const actor = { id: 33, login: "new-contributor", type: "User" };
-const owner = { login: "maintainer" };
+const owner = { id: 12, login: "maintainer" };
 
 function event(body, changes = {}) {
   return {
@@ -19,18 +19,20 @@ function event(body, changes = {}) {
   };
 }
 
-function fixture(changes = {}, refuse = false) {
+function fixture(changes = {}, refuse = false, account = actor) {
   const issue = { state: "open", labels: [{ name: "help wanted" }], assignees: [], ...changes };
   const calls = [];
   const request = async (method, path, body) => {
     calls.push({ method, path, body });
     if (path === "/issues/12" && method === "GET") return issue;
+    if (path === "/user/33" && method === "GET") return account;
     if (path === "/issues/12/comments" && method === "POST") return {};
     assert.equal(path, "/issues/12/assignees");
-    assert.deepEqual(body, { assignees: [actor.login] });
-    if (!refuse && method === "POST") issue.assignees.push(actor);
+    const expected = method === "POST" ? account : issue.assignees.find(({ id }) => id === actor.id);
+    assert.deepEqual(body, { assignees: [expected.login] });
+    if (!refuse && method === "POST") issue.assignees.push(account);
     if (!refuse && method === "DELETE") {
-      issue.assignees = issue.assignees.filter(({ login }) => login !== actor.login);
+      issue.assignees = issue.assignees.filter(({ id }) => id !== actor.id);
     }
     return issue;
   };
@@ -76,6 +78,29 @@ test("an assigned issue is not taken over and a release only removes the actor",
   assert.deepEqual(issue.assignees, [owner]);
 });
 
+test("matches durable assignee ID and resolves a renamed account before claim", async () => {
+  const renamed = { ...actor, login: "renamed-contributor" };
+  const reused = { ...actor, id: 44 };
+  const { issue, calls, request } = fixture({ assignees: [reused] }, false, renamed);
+  assert.equal(await handleIssueComment(event("/release"), request), "unchanged");
+  assert.deepEqual(issue.assignees, [reused]);
+  assert.equal(calls.some(({ method }) => method === "DELETE"), false);
+  issue.assignees = [];
+  assert.equal(await handleIssueComment(event("/claim"), request), "claimed");
+  assert.deepEqual(issue.assignees, [renamed]);
+  assert.equal(await handleIssueComment(event("/release"), request), "released");
+  assert.equal(await handleIssueComment(event("/release"), request), "unchanged");
+  assert.equal(calls.filter(({ method }) => method === "DELETE").length, 1);
+  assert.deepEqual(issue.assignees, []);
+});
+
+test("refuses an unverified current account without attempting assignment", async () => {
+  const { issue, calls, request } = fixture({}, false, { ...actor, id: 44 });
+  assert.equal(await handleIssueComment(event("/claim"), request), "account-unverified");
+  assert.deepEqual(issue.assignees, []);
+  assert.equal(calls.some(({ path }) => path.endsWith("/assignees")), false);
+});
+
 test("validates GitHub's mutation result and reports a refused assignment", async () => {
   const { issue, calls, request } = fixture({}, true);
   assert.equal(await handleIssueComment(event("/claim"), request), "assignment-refused");
@@ -117,6 +142,10 @@ test("the workflow entry point reads the event file and uses the scoped issue AP
     const body = Buffer.concat(chunks).toString();
     calls.push({ method: req.method, url: req.url, body, authenticated: req.headers.authorization === "Bearer synthetic" });
     res.setHeader("content-type", "application/json");
+    if (req.url === "/user/33") {
+      res.end(JSON.stringify(actor));
+      return;
+    }
     res.end(JSON.stringify({
       assignees: req.method === "GET" ? [] : [actor], labels: [{ name: "help wanted" }], state: "open",
     }));
@@ -141,6 +170,7 @@ test("the workflow entry point reads the event file and uses the scoped issue AP
   assert.match(output, /Issue assignment: claimed/);
   assert.deepEqual(calls, [
     { method: "GET", url: `/repos/${repository}/issues/12`, body: "", authenticated: true },
+    { method: "GET", url: "/user/33", body: "", authenticated: true },
     { method: "POST", url: `/repos/${repository}/issues/12/assignees`, body: '{"assignees":["new-contributor"]}', authenticated: true },
   ]);
 });

@@ -2,6 +2,8 @@
 
 const { readFileSync } = require("node:fs");
 
+const validLogin = (login) => typeof login === "string" && /^[a-z0-9][a-z0-9-]{0,38}$/i.test(login);
+
 function eligible(issue) {
   return issue.state === "open" && !issue.locked && !issue.pull_request &&
     issue.labels.some(({ name }) => name === "help wanted");
@@ -14,8 +16,8 @@ async function handleIssueComment(event, request) {
   if (
     event.action !== "created" || issue?.pull_request || issue?.state !== "open" ||
     !Number.isSafeInteger(issue?.number) || issue.number < 1 || sender?.type !== "User" ||
-    !Number.isSafeInteger(sender.id) || sender.id !== comment?.user?.id ||
-    !/^[a-z0-9][a-z0-9-]{0,38}$/i.test(login ?? "") ||
+    !Number.isSafeInteger(sender.id) || sender.id < 1 || sender.id !== comment?.user?.id ||
+    !validLogin(login) ||
     !["/claim", "/release"].includes(command)
   ) return "ignored";
 
@@ -23,16 +25,21 @@ async function handleIssueComment(event, request) {
   const current = await request("GET", path);
   if (!eligible(current)) return "ignored";
 
-  const assignedToActor = ({ login: assignee }) => assignee.toLowerCase() === login.toLowerCase();
-  const alreadyAssigned = current.assignees.some(assignedToActor);
+  const assignedToActor = ({ id }) => id === sender.id;
+  const actorAssignment = current.assignees.find(assignedToActor);
   const reply = (body) => request("POST", `${path}/comments`, { body });
   if (command === "/claim") {
-    if (alreadyAssigned) return "unchanged";
+    if (actorAssignment) return "unchanged";
     if (current.assignees.length > 0) {
       await reply("This issue is already assigned. Please coordinate with its assignee or choose another available issue.");
       return "occupied";
     }
-    const updated = await request("POST", `${path}/assignees`, { assignees: [login] });
+    const account = await request("GET", `/user/${sender.id}`);
+    if (account.id !== sender.id || account.type !== "User" || !validLogin(account.login)) {
+      await reply("GitHub could not verify the current account for this claim. A maintainer can help.");
+      return "account-unverified";
+    }
+    const updated = await request("POST", `${path}/assignees`, { assignees: [account.login] });
     if (!updated.assignees.some(assignedToActor)) {
       await reply("GitHub did not add the assignment. A maintainer can help with this claim.");
       return "assignment-refused";
@@ -44,8 +51,8 @@ async function handleIssueComment(event, request) {
     return "claimed";
   }
 
-  if (!alreadyAssigned) return "unchanged";
-  const updated = await request("DELETE", `${path}/assignees`, { assignees: [login] });
+  if (!actorAssignment || !validLogin(actorAssignment.login)) return "unchanged";
+  const updated = await request("DELETE", `${path}/assignees`, { assignees: [actorAssignment.login] });
   if (updated.assignees.some(assignedToActor)) {
     await reply("GitHub did not remove the assignment. A maintainer can help release it.");
     return "release-refused";
@@ -62,7 +69,8 @@ async function main() {
   const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
   if (event.repository?.full_name !== repository) throw new Error("Event repository differs from workflow repository");
   const outcome = await handleIssueComment(event, async (method, path, body) => {
-    const url = `${env.GITHUB_API_URL}/repos/${repository}${path}`;
+    const scope = path.startsWith("/user/") ? path : `/repos/${repository}${path}`;
+    const url = `${env.GITHUB_API_URL}${scope}`;
     const response = await fetch(url, {
       method,
       headers: {
