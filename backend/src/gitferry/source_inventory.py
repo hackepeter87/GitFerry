@@ -190,6 +190,7 @@ def collect_inventory(
     snapshot_id: str,
     created_at: str,
     transport: httpx.BaseTransport | None = None,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> InventoryDocument:
     reader = _InventoryReader(base_url, token, context, transport)
     try:
@@ -199,9 +200,13 @@ def collect_inventory(
             r"[0-9]+\.[0-9]+\.[0-9]+", observed_version
         ):
             raise InventoryCollectionError("source did not report a stable Gitea version")
-        repositories = [
-            _repository(reader, selection, requested_classes) for selection in selections
-        ]
+        repositories = []
+        for selection in selections:
+            if check_cancelled is not None:
+                check_cancelled()
+            repositories.append(
+                _repository(reader, selection, requested_classes, check_cancelled=check_cancelled)
+            )
         return InventoryDocument(
             schema_version=3,
             comparison_version=3,
@@ -221,7 +226,11 @@ def collect_inventory(
 
 
 def _repository(
-    reader: _InventoryReader, selection: dict[str, str], requested: list[str]
+    reader: _InventoryReader,
+    selection: dict[str, str],
+    requested: list[str],
+    *,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> RepositoryInventory:
     if set(selection) != {"repository", "global_id"}:
         raise InventoryCollectionError("invalid repository selection")
@@ -241,6 +250,8 @@ def _repository(
     observations: dict[str, ClassObservation] = {}
 
     def collect(key: str, call: Callable[[], ClassObservation]) -> None:
+        if check_cancelled is not None:
+            check_cancelled()
         observations[key] = _attempt(key, call)
 
     if repo.get("empty") is True:

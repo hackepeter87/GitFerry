@@ -110,8 +110,9 @@ paths:
 gitferry storage cleanup-expired-uploads --database /path/to/STATE.sqlite3 --confirm
 ```
 
-Cleanup only considers uploads left in the receiving state for more than one
-day. It takes the same local writer lock used by uploads and checks the private
+Cleanup considers incomplete uploads left receiving or cancelled for more than
+one day. It preserves cancelled receipts and records a staging-expiry event.
+Cleanup takes the same local writer lock used by uploads and checks the private
 part's ownership marker against the recorded upload and state file identity.
 Archives with verified or retained evidence, active uploads, and legacy parts
 without ownership evidence are preserved. Copying an SQLite database into

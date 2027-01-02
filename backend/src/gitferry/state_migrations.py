@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 27
 
 MIGRATIONS: dict[int, str] = {
     1: """
@@ -889,5 +889,103 @@ CREATE TABLE upload_archive_releases (
     requested_at TEXT NOT NULL,
     released_at TEXT
 );
+""",
+    25: """
+ALTER TABLE source_export_deliveries RENAME TO source_export_deliveries_v24;
+CREATE TABLE source_export_deliveries (
+    export_id TEXT PRIMARY KEY REFERENCES source_exports(export_id),
+    status TEXT NOT NULL CHECK (status IN ('queued','running','ready','failed','cancelled')),
+    candidate_digest TEXT CHECK (candidate_digest IS NULL OR length(candidate_digest) = 64),
+    archive_sha256 TEXT CHECK (archive_sha256 IS NULL OR length(archive_sha256) = 64),
+    archive_size INTEGER CHECK (archive_size >= 0),
+    error_code TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    signer_key_id TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0,1)),
+    publish_started INTEGER NOT NULL DEFAULT 0 CHECK (publish_started IN (0,1)),
+    CHECK (publish_started = 0 OR (status = 'running' AND cancel_requested = 0)),
+    CHECK ((status = 'ready') = (archive_sha256 IS NOT NULL)),
+    CHECK (status != 'ready' OR archive_size IS NOT NULL)
+);
+INSERT INTO source_export_deliveries (
+    export_id,status,candidate_digest,archive_sha256,archive_size,error_code,
+    created_at,updated_at,signer_key_id,publish_started
+)
+SELECT export_id,status,candidate_digest,archive_sha256,archive_size,error_code,
+       created_at,updated_at,signer_key_id,
+       CASE WHEN status='running' AND candidate_digest IS NOT NULL AND archive_size IS NOT NULL
+            THEN 1 ELSE 0 END
+FROM source_export_deliveries_v24;
+DROP TABLE source_export_deliveries_v24;
+
+CREATE TABLE source_export_events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    export_id TEXT NOT NULL REFERENCES source_exports(export_id),
+    action TEXT NOT NULL CHECK (action IN ('cancel_requested','cancelled','resumed')),
+    created_at TEXT NOT NULL
+);
+""",
+    26: """
+ALTER TABLE source_inventory_jobs RENAME TO source_inventory_jobs_v25;
+CREATE TABLE source_inventory_jobs (
+    inventory_id TEXT PRIMARY KEY,
+    source_instance_key TEXT NOT NULL REFERENCES instances(instance_key),
+    request_hash TEXT NOT NULL CHECK (length(request_hash) = 64),
+    request_json TEXT NOT NULL,
+    source_identity_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (
+        status IN ('queued','running','ready','blocked','failed','cancelled')
+    ),
+    document_json TEXT,
+    document_digest TEXT CHECK (document_digest IS NULL OR length(document_digest) = 64),
+    error_code TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0,1)),
+    CHECK ((document_json IS NULL) = (document_digest IS NULL)),
+    CHECK (status NOT IN ('ready','blocked') OR document_json IS NOT NULL),
+    CHECK (status NOT IN ('queued','running','cancelled') OR document_json IS NULL)
+);
+INSERT INTO source_inventory_jobs (
+    inventory_id,source_instance_key,request_hash,request_json,source_identity_json,
+    status,document_json,document_digest,error_code,created_at,updated_at
+)
+SELECT inventory_id,source_instance_key,request_hash,request_json,source_identity_json,
+       status,document_json,document_digest,error_code,created_at,updated_at
+FROM source_inventory_jobs_v25;
+DROP TABLE source_inventory_jobs_v25;
+CREATE INDEX source_inventory_jobs_status ON source_inventory_jobs(status, created_at);
+""",
+    27: """
+CREATE TABLE source_inventory_events (
+    event_id INTEGER PRIMARY KEY,
+    inventory_id TEXT NOT NULL REFERENCES source_inventory_jobs(inventory_id) ON DELETE CASCADE,
+    action TEXT NOT NULL,
+    from_status TEXT,
+    to_status TEXT NOT NULL,
+    occurred_at TEXT NOT NULL
+);
+CREATE INDEX source_inventory_events_subject ON source_inventory_events(inventory_id, event_id);
+
+CREATE TABLE package_upload_events (
+    event_id INTEGER PRIMARY KEY,
+    upload_id TEXT NOT NULL REFERENCES package_uploads(upload_id) ON DELETE CASCADE,
+    action TEXT NOT NULL,
+    from_status TEXT,
+    to_status TEXT NOT NULL,
+    occurred_at TEXT NOT NULL
+);
+CREATE INDEX package_upload_events_subject ON package_upload_events(upload_id, event_id);
+
+INSERT INTO source_inventory_events(inventory_id,action,to_status,occurred_at)
+SELECT inventory_id,'history_started',status,strftime('%Y-%m-%dT%H:%M:%fZ','now')
+FROM source_inventory_jobs ORDER BY inventory_id;
+INSERT INTO package_upload_events(upload_id,action,to_status,occurred_at)
+SELECT upload_id,'history_started',
+       CASE WHEN status='failed' AND error_code='upload-cancelled' THEN 'cancelled'
+            ELSE status END,
+       strftime('%Y-%m-%dT%H:%M:%fZ','now')
+FROM package_uploads ORDER BY upload_id;
 """,
 }

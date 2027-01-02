@@ -65,6 +65,10 @@ class SourceExportConflict(RuntimeError):
     """Local intent, source observation or immutable capture needs review."""
 
 
+class SourceExportCancelled(RuntimeError):
+    """The operator requested a stop at a safe source export boundary."""
+
+
 class _Selection(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     repository: Annotated[str, Field(min_length=3, max_length=256)]
@@ -197,10 +201,12 @@ class SourceExports:
         *,
         require_transport_trust: bool = False,
         capacity_check: CapacityCheck | None = None,
+        check_cancellation: Callable[[str], None] | None = None,
     ):
         self.state, self.paths = state, paths
         self.require_transport_trust = require_transport_trust
         self.capacity_check = capacity_check
+        self.check_cancellation = check_cancellation
         self.references = references or LocalReferences()
         self.profiles = ProfileService(state)
         try:
@@ -232,6 +238,10 @@ class SourceExports:
         report = self.capacity_check(demands, roots)
         if not report.fits:
             raise CapacityShortfallError(report)
+
+    def _check_cancellation(self, export_id: str) -> None:
+        if self.check_cancellation is not None:
+            self.check_cancellation(export_id)
 
     def get(self, export_id: str) -> dict[str, Any]:
         _identifier(export_id)
@@ -411,7 +421,9 @@ class SourceExports:
                     "error_code=NULL, updated_at=? WHERE export_id=?",
                     (now(), export_id),
                 )
+            self._check_cancellation(export_id)
             artifact = self._capture(job, work)
+            self._check_cancellation(export_id)
             self._check_local(export_id)
             validate_data_mount(self.paths, artifact.directory)
             with self.state.transaction() as connection:
@@ -429,11 +441,20 @@ class SourceExports:
             ):
                 _sync_directory(path)
             _sync_directory(artifact.directory)
+            self._check_cancellation(export_id)
             _rename_noreplace(artifact.directory, destination)
             _sync_directory(destination.parent)
             if after_publish_hook is not None:
                 after_publish_hook()
             record_source_capture(self.state, inspect_package(destination), export_id)
+        except SourceExportCancelled:
+            with self.state.transaction() as connection:
+                connection.execute(
+                    "UPDATE source_exports SET status='prepared',candidate_digest=NULL,"
+                    "error_code=NULL,updated_at=? WHERE export_id=? AND status='capturing'",
+                    (now(), export_id),
+                )
+            raise
         except Exception as error:
             code = "source-capture-not-confirmed"
             if isinstance(error, CapacityShortfallError):
@@ -459,8 +480,10 @@ class SourceExports:
         request = job["request"]
         inventory = self._inventory(request)
         self._check_capture_capacity(work, inventory)
+        export_id = job["export_id"]
         if inventory is not None:
             self._inventory(request, reobserve=True)
+            self._check_cancellation(export_id)
         source = request["source_instance_key"]
         profile = self.profiles.get(source)
         self.profiles._check_revision(profile, request["source_profile_revision"])
@@ -519,6 +542,7 @@ class SourceExports:
         ) as git:
             remaining_bytes = self.max_git_bytes
             for index, selected in enumerate(package["repositories"]):
+                self._check_cancellation(export_id)
                 native = selections[index]
                 bundle = git.export_bundle(
                     selected["repository"],
@@ -542,6 +566,7 @@ class SourceExports:
                 from gitferry.lfs_payloads import LFSPointer
 
                 for selected in package["repositories"]:
+                    self._check_cancellation(export_id)
                     reviewed = next(
                         r for r in inventory.repositories if r.repository == selected["repository"]
                     )
@@ -558,6 +583,7 @@ class SourceExports:
                             verify=context,
                         ) as lfs:
                             for item in classes["lfs"].objects:
+                                self._check_cancellation(export_id)
                                 if item.size_bytes is None:
                                     raise SourceExportConflict("LFS inventory has no verified size")
                                 pointer = LFSPointer(item.key, item.size_bytes)
@@ -617,6 +643,7 @@ class SourceExports:
                 )
                 with content_client:
                     for item in package["content"]:
+                        self._check_cancellation(export_id)
                         if item["kind"] not in ("attachment", "release_asset"):
                             continue
                         key = (item["repository"], item["kind"], item["source_native_id"])
@@ -630,6 +657,7 @@ class SourceExports:
             from gitferry.provisioning import BundleIntent
 
             for selected in package["repositories"]:
+                self._check_cancellation(export_id)
                 payload = selected["bundle"]
                 if payload:
                     observed_refs = git.check_remote(
@@ -651,7 +679,9 @@ class SourceExports:
         if inventory is not None:
             from gitferry.package_inventory import attach_inventory
 
+            self._check_cancellation(export_id)
             self._inventory(request, reobserve=True)
+            self._check_cancellation(export_id)
             attach_inventory(
                 directory,
                 package,
@@ -736,6 +766,7 @@ class SourceExports:
         with GiteaBundlePusher(directory, work, base_url, login, token, ca_file=ca) as git:
             remaining_bytes = self.max_git_bytes
             for index, selected in enumerate(request["repositories"]):
+                self._check_cancellation(job["export_id"])
                 scope = selected["repository"]
                 original = forward_by_scope.get(scope)
                 if original is None:

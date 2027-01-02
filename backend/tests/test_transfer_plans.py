@@ -195,6 +195,10 @@ def test_stale_profile_cancel_and_no_success_override(tmp_path: Path) -> None:
         service.finish(plan["plan_id"], "confirmed")
     cancelled = service.cancel(plan["plan_id"])
     assert cancelled["status"] == "running" and cancelled["cancel_requested"]
+    cancellation_event_count = len(cancelled["events"])
+    repeated_cancel = service.cancel(plan["plan_id"])
+    assert repeated_cancel["status"] == "running" and repeated_cancel["cancel_requested"]
+    assert len(repeated_cancel["events"]) == cancellation_event_count
     assert store.get_operation("op-1").status == "prepared"
     assert service.begin(plan["plan_id"])["status"] == "cancelled"
     ProfileService(store).retire("target", expected_revision=1)
@@ -302,7 +306,10 @@ def test_repackaging_retains_actual_dependency_halts_only(
         _plan(recovered, evidence, round_key="repackaged-before-recovering-original")
         if original_outcome == "interrupted-then-cancelled":
             recovered.cancel(original["plan_id"])
-            assert recovered.begin(original["plan_id"])["status"] == "cancelled"
+            cancelled = recovered.begin(original["plan_id"])
+            assert cancelled["status"] == "blocked"
+            assert cancelled["reason"] == "operation journal requires reconciliation"
+            assert reopened.get_operation("ref").status == "outcome_unknown"
             assert reopened.get_operation("op-1").status == "blocked_parent"
             with pytest.raises(OperationBlocked, match="previous plan dependency ref"):
                 reopened.unblock_operation_on_mappings("op-1", (repository.id,))

@@ -3,6 +3,7 @@ import InventoryPanel from "./InventoryPanel.vue";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   ApiError,
+  cancelSourceExport,
   createSourceExport,
   getSourceExport,
   listSourceExportRecipients,
@@ -164,10 +165,18 @@ function clearPending(): void {
 }
 
 async function start(job: SourceExportJob): Promise<void> {
-  if (saving.value || (job.status !== "prepared" && job.status !== "failed")) return;
+  if (saving.value || !["prepared", "failed", "cancelled"].includes(job.status)) return;
   saving.value = true; error.value = "";
   try { const queued = await queueSourceExport(job.export_id); upsert(queued); schedulePoll(queued); }
   catch (cause) { handleError(cause, "The source export could not be queued."); }
+  finally { saving.value = false; }
+}
+
+async function cancel(job: SourceExportJob): Promise<void> {
+  if (saving.value || (job.status !== "queued" && job.status !== "running") || job.cancel_requested) return;
+  saving.value = true; error.value = "";
+  try { const cancelled = await cancelSourceExport(job.export_id); upsert(cancelled); schedulePoll(cancelled); }
+  catch (cause) { handleError(cause, "The source export could not be cancelled."); }
   finally { saving.value = false; }
 }
 
@@ -266,6 +275,8 @@ function formatSize(size: number | null): string {
         <li v-for="job in jobs" :key="job.export_id">
           <div><strong>{{ job.export_id }}</strong><span class="export-status" :data-status="job.status">{{ job.status === "prepared" ? "prepared, not queued" : job.status }}</span></div>
           <p class="supporting">{{ job.request.repositories.length }} repositories · {{ job.request.source_instance_key }} → {{ job.request.recipient_instance_key }}</p>
+          <p v-if="job.status === 'running' && job.cancel_requested" class="status-line" role="status">Cancellation requested</p>
+          <p v-else-if="job.status === 'running' && job.publish_started" class="status-line" role="status">Publishing verified archive</p>
           <p v-if="job.error_code === 'export-signing-unavailable'" class="alert">Signing is unavailable. Configure the local signing key or create a new export to replace a legacy download.</p>
           <p v-else-if="job.error_code === 'export-storage-insufficient'" class="alert" role="alert">
             {{ job.capture_status === "captured"
@@ -276,7 +287,8 @@ function formatSize(size: number | null): string {
           <p v-else-if="job.error_code === 'export-storage-unavailable'" class="alert" role="alert">GitFerry could not check the export storage. Check that the work storage is mounted and writable, then retry this export.</p>
           <p v-else-if="job.error_code === 'export-git-storage-failed'" class="alert" role="alert">Git reported a storage capacity failure. Check the work storage and source Gitea before retrying.</p>
           <p v-else-if="job.error_code" class="alert">Export failed: {{ job.error_code }}</p>
-          <button v-if="job.status === 'prepared' || job.status === 'failed'" type="button" :disabled="saving" @click="start(job)">{{ job.status === "failed" ? "Retry this export" : "Start export" }}</button>
+          <button v-if="job.status === 'prepared' || job.status === 'failed' || job.status === 'cancelled'" type="button" :disabled="saving" @click="start(job)">{{ job.status === "failed" ? "Retry this export" : job.status === "cancelled" ? "Resume this export" : "Start export" }}</button>
+          <button v-else-if="(job.status === 'queued' || job.status === 'running') && !job.cancel_requested && !job.publish_started" type="button" :disabled="saving" @click="cancel(job)">Cancel export</button>
           <template v-if="job.status === 'ready'">
             <p class="supporting">SHA-256: <code>{{ job.archive_sha256 }}</code> · {{ formatSize(job.archive_size) }}</p>
             <p v-if="job.signer_key_id" class="supporting">Signer: <code>{{ job.signer_key_id }}</code></p>

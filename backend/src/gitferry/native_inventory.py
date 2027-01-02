@@ -20,6 +20,7 @@ def observe_native_payloads(
     wiki: GiteaWikiClient,
     *,
     max_bytes: int,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> InventoryDocument:
     """Augment only explicitly selected native classes; never mutate saved baselines.
 
@@ -32,17 +33,23 @@ def observe_native_payloads(
     result.schema_version = native_version
     result.comparison_version = native_version
     for repository in result.repositories:
+        if check_cancelled is not None:
+            check_cancelled()
         replacements: dict[str, ClassObservation] = {}
         if "lfs" in repository.requested_classes:
             try:
                 with git.source_mirror(
                     repository.repository, repository.native_id, max_bytes=max_bytes
                 ) as mirror:
+                    if check_cancelled is not None:
+                        check_cancelled()
                     pointers = inventory_lfs_pointers(mirror) if mirror is not None else ()
                     if sum(p.size for p in pointers) > max_bytes:
                         raise LFSPayloadError("selected LFS bytes exceed the inventory bound")
                     with lfs_client(repository.repository) as client:
                         for pointer in pointers:
+                            if check_cancelled is not None:
+                                check_cancelled()
                             client.inspect(pointer)
                     replacements["lfs"] = ClassObservation(
                         content_class="lfs",
@@ -71,11 +78,17 @@ def observe_native_payloads(
                 )
         if "wiki" in repository.requested_classes:
             try:
+                if check_cancelled is not None:
+                    check_cancelled()
                 # This checks native parent ID, enabled native wiki and no external wiki.
                 wiki._wiki_parent(repository.repository, int(repository.native_id))
+                if check_cancelled is not None:
+                    check_cancelled()
                 with git.source_mirror(
                     repository.repository, repository.native_id, max_bytes=max_bytes, wiki=True
                 ) as mirror:
+                    if check_cancelled is not None:
+                        check_cancelled()
                     refs = git._local_refs(mirror) if mirror is not None else {}
                     if len(refs) > 10000:
                         raise GiteaWikiError("wiki ref count exceeds the supported bound")

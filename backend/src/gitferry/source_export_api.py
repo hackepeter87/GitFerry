@@ -145,6 +145,16 @@ def create_source_export_router(settings: AuthCookieSettings) -> APIRouter:
         except Exception as error:
             raise _map_error(error) from None
 
+    @router.post("/{export_id}/cancel", dependencies=write, status_code=202)
+    async def cancel(export_id: str, request: Request) -> dict[str, Any]:
+        try:
+            _strict_empty(await _json_body(request))
+            return _service(request).cancel(export_id)
+        except AuthBoundaryError:
+            raise
+        except Exception as error:
+            raise _map_error(error) from None
+
     @router.get("/{export_id}/download")
     def download(export_id: str, request: Request) -> StreamingResponse:
         try:

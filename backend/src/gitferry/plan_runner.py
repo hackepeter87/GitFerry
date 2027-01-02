@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import threading
 import uuid
 from collections.abc import Callable
@@ -51,6 +52,19 @@ class _PlanExecutor(OperationExecutor):
             after_remote_hook=after_remote_hook,
         )
         self.service, self.plan_id, self.stop = service, plan_id, stop
+
+    def _claim_operation(self, operation_id: str) -> OperationRecord:
+        def require_running(connection: sqlite3.Connection) -> None:
+            if self.service._get_row(connection, self.plan_id)["cancel_requested"]:
+                raise PlanCancelled()
+            if self.stop.is_set():
+                raise PlanYielded()
+
+        # The durable cancellation flag and the journal claim share one SQLite
+        # writer boundary. No remote call runs inside that transaction.
+        return self.state.claim_operation(
+            operation_id, self.executor_id, before_claim=require_running
+        )
 
     def execute(self, operation_id: str, remote_write: RemoteWrite) -> OperationRecord:
         plan = self.service.get(self.plan_id)

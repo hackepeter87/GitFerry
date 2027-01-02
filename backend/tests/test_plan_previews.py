@@ -14,7 +14,7 @@ import pytest
 from gitferry.operations import ExecutorBusy, OperationExecutor
 from gitferry.plan_diagnostics import PreflightBlocked, PreflightCheck
 from gitferry.plan_runner import BackgroundPlanWorker, PlanRunner
-from gitferry.state_migrations import SCHEMA_VERSION
+from gitferry.state_migrations import MIGRATIONS, SCHEMA_VERSION
 from gitferry.state_store import StateStore
 from gitferry.transfer_plans import PlanConflict, PlanService
 from test_plan_boundaries import _client
@@ -188,15 +188,19 @@ def test_schema_11_upgrade_preserves_existing_plan_and_operation(tmp_path):
     store, service, plan, _ = setup(tmp_path)
     with store.transaction() as c:
         c.execute("DROP TABLE upload_archive_releases")
+        c.execute("DROP TABLE source_export_events")
+        c.execute("DROP TABLE source_export_deliveries")
+        c.execute(MIGRATIONS[10])
         c.execute("ALTER TABLE package_uploads DROP COLUMN staging_db_inode")
         c.execute("ALTER TABLE package_uploads DROP COLUMN staging_db_device")
         c.execute("ALTER TABLE package_uploads DROP COLUMN staging_token")
-        c.execute("ALTER TABLE source_export_deliveries DROP COLUMN signer_key_id")
         c.execute("DROP TABLE transport_archive_evidence")
         c.execute("DROP TABLE transport_legacy_events")
         c.execute("DROP TABLE transport_legacy_approvals")
         c.execute("DROP TABLE transport_trust_events")
         c.execute("DROP TABLE transport_trusted_signers")
+        c.execute("DROP TABLE source_inventory_events")
+        c.execute("DROP TABLE package_upload_events")
         c.execute("DROP TABLE source_inventory_jobs")
         c.execute("DROP TABLE git_import_observations")
         c.execute("DROP TABLE directory_configuration_events")

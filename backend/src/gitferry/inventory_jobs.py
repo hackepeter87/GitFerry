@@ -61,6 +61,10 @@ class _InventoryStageError(RuntimeError):
         super().__init__(self.error_code)
 
 
+class _InventoryCancelled(RuntimeError):
+    """Private control flow used when a durable cancellation reaches a checkpoint."""
+
+
 def parse_request(value: Mapping[str, Any]) -> dict[str, Any]:
     try:
         request = _Request.model_validate(value).model_dump()
@@ -98,9 +102,15 @@ class InventoryJobs:
     def get(self, inventory_id: str) -> dict[str, Any]:
         _identifier(inventory_id)
         with self.state.read_connection() as connection:
+            connection.execute("BEGIN")
             row = connection.execute(
                 "SELECT * FROM source_inventory_jobs WHERE inventory_id=?", (inventory_id,)
             ).fetchone()
+            events = connection.execute(
+                "SELECT event_id,action,from_status,to_status,occurred_at "
+                "FROM source_inventory_events WHERE inventory_id=? ORDER BY event_id",
+                (inventory_id,),
+            ).fetchall()
         if row is None:
             raise KeyError("inventory is unknown")
         document = (
@@ -112,21 +122,100 @@ class InventoryJobs:
             "inventory_id": inventory_id,
             "request": json.loads(row["request_json"]),
             "status": row["status"],
+            "cancel_requested": bool(row["cancel_requested"]),
             "document": document.model_dump(mode="json") if document else None,
             "document_digest": row["document_digest"],
             "summary": inventory_summary(document) if document else None,
             "error_code": row["error_code"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+            "events": [dict(event) for event in events],
         }
+
+    @staticmethod
+    def _record_event(
+        connection: Any,
+        inventory_id: str,
+        action: str,
+        from_status: str | None,
+        to_status: str,
+        occurred_at: str,
+    ) -> None:
+        connection.execute(
+            "INSERT INTO source_inventory_events "
+            "(inventory_id,action,from_status,to_status,occurred_at) VALUES (?,?,?,?,?)",
+            (inventory_id, action, from_status, to_status, occurred_at),
+        )
 
     def list(self) -> list[dict[str, Any]]:
         with self.state.read_connection() as connection:
             rows = connection.execute(
-                "SELECT inventory_id,status,document_digest,error_code,created_at,updated_at "
+                "SELECT inventory_id,status,cancel_requested,document_digest,error_code,"
+                "created_at,updated_at "
                 "FROM source_inventory_jobs ORDER BY created_at DESC LIMIT 100"
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [{**dict(row), "cancel_requested": bool(row["cancel_requested"])} for row in rows]
+
+    def _check_cancellation(self, inventory_id: str) -> None:
+        with self.state.read_connection() as connection:
+            row = connection.execute(
+                "SELECT cancel_requested FROM source_inventory_jobs WHERE inventory_id=?",
+                (inventory_id,),
+            ).fetchone()
+        if row is not None and row["cancel_requested"]:
+            raise _InventoryCancelled()
+
+    def cancel(self, inventory_id: str) -> dict[str, Any]:
+        _identifier(inventory_id)
+        with self.state.transaction() as connection:
+            row = connection.execute(
+                "SELECT status,cancel_requested FROM source_inventory_jobs WHERE inventory_id=?",
+                (inventory_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError("inventory is unknown")
+            if row["status"] == "queued":
+                timestamp = now()
+                connection.execute(
+                    "UPDATE source_inventory_jobs SET status='cancelled',cancel_requested=1,"
+                    "updated_at=? WHERE inventory_id=? AND status='queued'",
+                    (timestamp, inventory_id),
+                )
+                self._record_event(
+                    connection, inventory_id, "cancelled", "queued", "cancelled", timestamp
+                )
+            elif row["status"] == "running" and not row["cancel_requested"]:
+                timestamp = now()
+                connection.execute(
+                    "UPDATE source_inventory_jobs SET cancel_requested=1,updated_at=? "
+                    "WHERE inventory_id=? AND status='running'",
+                    (timestamp, inventory_id),
+                )
+                self._record_event(
+                    connection, inventory_id, "cancel_requested", "running", "running", timestamp
+                )
+        return self.get(inventory_id)
+
+    def resume(self, inventory_id: str) -> dict[str, Any]:
+        _identifier(inventory_id)
+        with self.state.transaction() as connection:
+            row = connection.execute(
+                "SELECT status FROM source_inventory_jobs WHERE inventory_id=?", (inventory_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError("inventory is unknown")
+            if row["status"] not in ("cancelled", "failed"):
+                raise InventoryError("only cancelled or failed inventories can be resumed")
+            timestamp = now()
+            connection.execute(
+                "UPDATE source_inventory_jobs SET status='queued',cancel_requested=0,"
+                "error_code=NULL,updated_at=? WHERE inventory_id=?",
+                (timestamp, inventory_id),
+            )
+            self._record_event(
+                connection, inventory_id, "resumed", row["status"], "queued", timestamp
+            )
+        return self.get(inventory_id)
 
     def create(self, inventory_id: str, value: Mapping[str, Any]) -> dict[str, Any]:
         _identifier(inventory_id)
@@ -153,8 +242,10 @@ class InventoryJobs:
                     raise InventoryError("approved source connection is required")
                 timestamp = now()
                 connection.execute(
-                    "INSERT INTO source_inventory_jobs VALUES "
-                    "(?,?,?,?,?,'queued',NULL,NULL,NULL,?,?)",
+                    "INSERT INTO source_inventory_jobs (inventory_id,source_instance_key,"
+                    "request_hash,request_json,source_identity_json,status,document_json,"
+                    "document_digest,error_code,created_at,updated_at) "
+                    "VALUES (?,?,?,?,?,'queued',NULL,NULL,NULL,?,?)",
                     (
                         inventory_id,
                         profile.instance_key,
@@ -165,6 +256,7 @@ class InventoryJobs:
                         timestamp,
                     ),
                 )
+                self._record_event(connection, inventory_id, "created", None, "queued", timestamp)
         return self.get(inventory_id)
 
     def _authority(self, job: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
@@ -218,15 +310,25 @@ class InventoryJobs:
                 installation_marker=profile.installation_marker,
                 snapshot_id=job["inventory_id"],
                 created_at=job["created_at"],
+                check_cancelled=lambda: self._check_cancellation(job["inventory_id"]),
             )
+        except _InventoryCancelled:
+            raise
         except Exception as exc:
             raise _InventoryStageError("metadata") from exc
         if {"lfs", "wiki"}.intersection(request["requested_classes"]):
             try:
                 document = self._native_payloads(
-                    document, profile, evidence["login"], token, context
+                    document,
+                    profile,
+                    evidence["login"],
+                    token,
+                    context,
+                    check_cancelled=lambda: self._check_cancellation(job["inventory_id"]),
                 )
             except (CapacityPreflightError, CapacityShortfallError, RuntimeStorageError):
+                raise
+            except _InventoryCancelled:
                 raise
             except Exception as exc:
                 raise _InventoryStageError("native_payloads") from exc
@@ -243,6 +345,8 @@ class InventoryJobs:
         login: str,
         token: str,
         context: ssl.SSLContext,
+        *,
+        check_cancelled: Callable[[], None] | None = None,
     ) -> InventoryDocument:
         from gitferry.gitea_bundles import GiteaBundlePusher
         from gitferry.gitea_lfs import GiteaLFSClient
@@ -291,6 +395,7 @@ class InventoryJobs:
                     ),
                     wiki,
                     max_bytes=maximum,
+                    check_cancelled=check_cancelled,
                 )
 
     def _validate_result(self, job: dict[str, Any], document: InventoryDocument) -> None:
@@ -328,36 +433,86 @@ class InventoryJobs:
         with OperationExecutor(self.state, "inventory-" + uuid.uuid4().hex):
             with self.state.transaction() as connection:
                 row = connection.execute(
-                    "SELECT inventory_id FROM source_inventory_jobs WHERE status IN "
+                    "SELECT inventory_id,status FROM source_inventory_jobs WHERE status IN "
                     "('queued','running') ORDER BY created_at,inventory_id LIMIT 1"
                 ).fetchone()
                 if row is None:
                     return None
-                identifier = row[0]
+                identifier = row["inventory_id"]
+                previous_status = row["status"]
+                timestamp = now()
                 connection.execute(
                     "UPDATE source_inventory_jobs SET status='running',updated_at=? "
                     "WHERE inventory_id=?",
-                    (now(), identifier),
+                    (timestamp, identifier),
+                )
+                self._record_event(
+                    connection,
+                    identifier,
+                    "started" if previous_status == "queued" else "recovered",
+                    previous_status,
+                    "running",
+                    timestamp,
                 )
             job = self.get(identifier)
             try:
+                self._check_cancellation(identifier)
                 document = (observe or self._observe)(job)
+                self._check_cancellation(identifier)
                 self._validate_result(job, document)
                 summary = inventory_summary(document)
                 status = "ready" if summary["transfer_ready"] else "blocked"
                 with self.state.transaction() as connection:
-                    connection.execute(
+                    timestamp = now()
+                    changed = connection.execute(
                         "UPDATE source_inventory_jobs SET "
                         "status=?,document_json=?,document_digest=?,updated_at=? WHERE "
-                        "inventory_id=? AND status='running'",
+                        "inventory_id=? AND status='running' AND cancel_requested=0",
                         (
                             status,
                             canonical_json(document.model_dump(mode="json")),
                             inventory_digest(document),
-                            now(),
+                            timestamp,
                             identifier,
                         ),
-                    )
+                    ).rowcount
+                    if changed:
+                        self._record_event(
+                            connection, identifier, status, "running", status, timestamp
+                        )
+                    if not changed:
+                        acknowledged_at = now()
+                        acknowledged = connection.execute(
+                            "UPDATE source_inventory_jobs SET status='cancelled',updated_at=? "
+                            "WHERE inventory_id=? AND status='running' AND cancel_requested=1",
+                            (acknowledged_at, identifier),
+                        ).rowcount
+                        if acknowledged:
+                            self._record_event(
+                                connection,
+                                identifier,
+                                "cancelled",
+                                "running",
+                                "cancelled",
+                                acknowledged_at,
+                            )
+            except _InventoryCancelled:
+                with self.state.transaction() as connection:
+                    acknowledged_at = now()
+                    acknowledged = connection.execute(
+                        "UPDATE source_inventory_jobs SET status='cancelled',updated_at=? "
+                        "WHERE inventory_id=? AND status='running' AND cancel_requested=1",
+                        (acknowledged_at, identifier),
+                    ).rowcount
+                    if acknowledged:
+                        self._record_event(
+                            connection,
+                            identifier,
+                            "cancelled",
+                            "running",
+                            "cancelled",
+                            acknowledged_at,
+                        )
             except Exception as exc:
                 # Never copy paths, tokens, remote bodies or exception messages into public state.
                 error_code = (
@@ -368,12 +523,27 @@ class InventoryJobs:
                 elif isinstance(exc, (CapacityPreflightError, RuntimeStorageError)):
                     error_code = "inventory_failed_storage_unavailable"
                 with self.state.transaction() as connection:
-                    connection.execute(
+                    completed_at = now()
+                    changed = connection.execute(
                         "UPDATE source_inventory_jobs SET "
-                        "status='failed',error_code=?,updated_at=? WHERE "
-                        "inventory_id=? AND status='running'",
-                        (error_code, now(), identifier),
-                    )
+                        "status=CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE 'failed' END,"
+                        "error_code=CASE WHEN cancel_requested=1 THEN NULL ELSE ? END,updated_at=? "
+                        "WHERE inventory_id=? AND status='running'",
+                        (error_code, completed_at, identifier),
+                    ).rowcount
+                    if changed:
+                        final_status = connection.execute(
+                            "SELECT status FROM source_inventory_jobs WHERE inventory_id=?",
+                            (identifier,),
+                        ).fetchone()[0]
+                        self._record_event(
+                            connection,
+                            identifier,
+                            final_status,
+                            "running",
+                            final_status,
+                            completed_at,
+                        )
             return self.get(identifier)
 
     def require_ready(

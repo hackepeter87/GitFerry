@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -21,12 +22,13 @@ from gitferry.auth import AuthService
 from gitferry.connection_probe import LocalReferences, approve_connection, probe_connection
 from gitferry.connection_profiles import ConnectionProfile, ProfileService
 from gitferry.gitea_plan_adapter import GiteaPlanAdapter
+from gitferry.operations import RemoteWrite
 from gitferry.package_archive import receive_package_archive
 from gitferry.plan_application import prepare_transfer_plan
-from gitferry.plan_runner import PlanRunner
+from gitferry.plan_runner import PlanRunner, _PlanExecutor
 from gitferry.runtime import RuntimePaths
 from gitferry.source_catalog import browse_source
-from gitferry.state_store import OperationBlocked, OriginKey, StateStore
+from gitferry.state_store import OperationBlocked, OperationRecord, OriginKey, StateStore
 from gitferry.transfer_plans import PlanService
 
 ROOT = Path("/state/application-plans")
@@ -36,6 +38,26 @@ HTTPS = "https://localhost:34443"
 ORG = "application-plan-lab"
 REPOSITORY = ORG + "/selected"
 ADMIN = "gitferry-admin"
+
+
+def await_container_stop(boundary: str, operation: OperationRecord, plan: dict[str, Any]) -> None:
+    marker = ROOT / (boundary.replace(":", "-") + ".boundary")
+    pending = marker.with_suffix(".pending")
+    pending.write_text(
+        json.dumps(
+            {
+                "operation_id": operation.operation_id,
+                "operation_type": operation.operation_type,
+                "status": operation.status,
+                "target_global_id": operation.target_global_id,
+                "plan_id": plan["plan_id"],
+                "plan_digest": plan["digest"],
+            }
+        )
+    )
+    pending.replace(marker)
+    threading.Event().wait(45)
+    raise RuntimeError("expected container termination was not observed")
 
 
 def remote(method: str, path: str, *, username: str = ADMIN, **kwargs: Any) -> Any:
@@ -123,6 +145,7 @@ def proxy(
     lost_create_path: str | None = None,
     preserve_origin: bool = False,
     lose_lfs_response: bool = False,
+    record_reads: bool = False,
 ):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args: Any) -> None:
@@ -167,7 +190,10 @@ def proxy(
                 and self.command == "POST"
                 and response.status_code == 201
             )
-            if self.command in ("POST", "PATCH", "PUT"):
+            if record_reads:
+                with (ROOT / "remote-request-count.log").open("a") as stream:
+                    stream.write(self.command + "\n")
+            if self.command in ("POST", "PATCH", "PUT", "DELETE"):
                 with (ROOT / "remote-events.jsonl").open("a") as stream:
                     stream.write(
                         json.dumps(
@@ -178,7 +204,7 @@ def proxy(
                                 **({"response_dropped": True} if drop_create_response else {}),
                                 **(
                                     {"lfs_operation": json.loads(body).get("operation")}
-                                    if self.path.endswith("/objects/batch")
+                                    if body and self.path.endswith("/objects/batch")
                                     else {}
                                 ),
                             }
@@ -439,6 +465,8 @@ def main() -> None:
         "mode",
         choices=(
             "initial",
+            "cancel-after-write",
+            "interrupt-parent",
             "replay",
             "confirmed-repackage",
             "crash",
@@ -461,6 +489,17 @@ def main() -> None:
     parser.add_argument("--case", default="initial")
     parser.add_argument("--target-object-id")
     parser.add_argument("--target-issue-index", type=int)
+    parser.add_argument("--cancel-after", choices=("create_organization", "create_issue"))
+    parser.add_argument(
+        "--pause-at",
+        choices=(
+            "before:create_repository",
+            "before:push_git_bundle",
+            "confirmed:push_git_bundle",
+            "before:create_issue",
+            "confirmed:create_comment",
+        ),
+    )
     args = parser.parse_args()
     state = StateStore(DATABASE)
     crash_operation = "create_comment" if args.mode == "crash" else None
@@ -478,6 +517,48 @@ def main() -> None:
             lost_create_path = path
         else:
             raise ValueError("unexpected interruption mode")
+    if args.mode in ("cancel-after-write", "interrupt-parent"):
+        request = json.loads((ROOT / "request.json").read_text())
+        suffix = "cancel" if args.mode == "cancel-after-write" else "interrupted"
+        issue_id, comment_id = (90, 91) if suffix == "cancel" else (92, 93)
+        issue_origin = state.register_origin(
+            OriginKey("source", REPOSITORY, "issue", str(issue_id), issue_id)
+        )
+        comment_origin = state.register_origin(
+            OriginKey(
+                "source",
+                REPOSITORY,
+                "comment",
+                str(comment_id),
+                parent_origin_id=issue_origin.id,
+            )
+        )
+        request["round_key"] = "plan-boundary-" + suffix
+        request["repositories"] = []
+        request["content"] = []
+        request["metadata"] = [
+            {
+                "origin_id": comment_origin.id,
+                "repository": REPOSITORY,
+                "author": author("comment-author"),
+                "values": {"body": "boundary-proof-" + suffix},
+            },
+            {
+                "origin_id": issue_origin.id,
+                "repository": REPOSITORY,
+                "author": author("issue-author"),
+                "values": {
+                    "title": "Boundary proof " + suffix,
+                    "body": "Synthetic parent for restart evidence",
+                    "state": "open",
+                    "labels": [],
+                },
+            },
+        ]
+        (ROOT / (args.case + "-request.json")).write_text(json.dumps(request))
+        selected_request = request
+        if args.mode == "interrupt-parent":
+            crash_operation = "create_issue"
     with proxy(lost_create_path=lost_create_path, preserve_origin=True):
         if args.mode == "browse":
             service = ProfileService(state)
@@ -506,9 +587,9 @@ def main() -> None:
             request["round_key"] = "confirmed-repackage"
             request["package_ref"] = "confirmed-repackage"
             plan = prepare_transfer_plan(state, request)
-        elif args.mode == "interrupt-create":
+        elif args.mode in ("interrupt-create", "cancel-after-write", "interrupt-parent"):
             if selected_request is None:
-                raise RuntimeError("interruption case has no prepared request")
+                raise RuntimeError("boundary case has no prepared request")
             (ROOT / f"{args.case}-request.json").write_text(json.dumps(selected_request))
             plan = prepare_transfer_plan(state, selected_request)
         elif args.mode == "asset-lost":
@@ -767,29 +848,74 @@ def main() -> None:
                     raise RuntimeError("target proof did not confirm the operation")
             plan = PlanService(state).get(plan["plan_id"])
         (ROOT / (args.case + "-plan-id")).write_text(plan["plan_id"])
-        service = PlanService(state)
+        plan_service = PlanService(state)
         if plan["status"] not in ("running", "preflighting", "confirmed"):
-            service.queue(plan["plan_id"], plan["digest"])
+            plan_service.queue(plan["plan_id"], plan["digest"])
+
+        cancel_requested = False
 
         def crash() -> None:
+            nonlocal cancel_requested
             with state.read_connection() as connection:
                 executing = connection.execute(
-                    "SELECT operation_type FROM operations WHERE status='executing'"
+                    "SELECT operation_id,operation_type FROM operations WHERE status='executing'"
                 ).fetchone()
-            if executing and executing["operation_type"] == crash_operation:
+            if (
+                crash_operation is not None
+                and executing
+                and executing["operation_type"] == crash_operation
+            ):
+                if args.mode == "interrupt-parent":
+                    await_container_stop(
+                        "interrupt-parent", state.get_operation(executing["operation_id"]), plan
+                    )
                 os._exit(91)
+            cancel_after = args.cancel_after or (
+                "create_issue" if args.mode == "cancel-after-write" else None
+            )
+            if not cancel_requested and executing and cancel_after == executing["operation_type"]:
+                plan_service.cancel(plan["plan_id"])
+                cancel_requested = True
 
         paths = RuntimePaths(DATABASE, ROOT / "packages", ROOT / "work")
         runner = PlanRunner(
-            service,
+            plan_service,
             lambda _: GiteaPlanAdapter(state, paths, LocalReferences(ROOT / "secrets", ROOT)),
-            after_remote_hook=crash if crash_operation is not None else None,
+            after_remote_hook=(
+                crash
+                if crash_operation is not None
+                or args.cancel_after
+                or args.mode == "cancel-after-write"
+                else None
+            ),
         )
-        result = runner.run(plan["plan_id"])
+        if args.pause_at:
+            original = _PlanExecutor.execute
+
+            def checkpoint(executor, operation_id: str, remote_write: RemoteWrite):
+                current = state.get_operation(operation_id)
+                if (
+                    current.status in {"prepared", "blocked_parent"}
+                    and args.pause_at == f"before:{current.operation_type}"
+                ):
+                    await_container_stop(args.pause_at, current, plan)
+                result = original(executor, operation_id, remote_write)
+                if (
+                    current.status != "confirmed"
+                    and result.status == "confirmed"
+                    and args.pause_at == f"confirmed:{result.operation_type}"
+                ):
+                    await_container_stop(args.pause_at, result, plan)
+                return result
+
+            with patch.object(_PlanExecutor, "execute", checkpoint):
+                plan_result = runner.run(plan["plan_id"])
+        else:
+            plan_result = runner.run(plan["plan_id"])
         print(
             json.dumps(
                 {
-                    "plan": result,
+                    "plan": plan_result,
                     "isolated": isolated(),
                     "package_digest": inspect_package(ROOT / "packages" / "initial").digest_sha256,
                 }

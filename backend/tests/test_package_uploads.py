@@ -14,7 +14,12 @@ from gitferry.application_package import PackageError, write_package
 from gitferry.auth import AuthService
 from gitferry.operations import ExecutorBusy, OperationExecutor
 from gitferry.package_archive import write_package_archive
-from gitferry.package_uploads import PackageUploads, UploadConflict, UploadLimit
+from gitferry.package_uploads import (
+    PackageUploads,
+    UploadCancelled,
+    UploadConflict,
+    UploadLimit,
+)
 from gitferry.runtime import RuntimeContext, RuntimePaths
 from gitferry.state_store import StateStore
 from gitferry.storage_capacity import (
@@ -84,6 +89,53 @@ def test_files_only_receipt_and_identical_replay_grant_no_authority(tmp_path) ->
     assert counts(service) == before == dict.fromkeys(before, 0)
 
 
+def test_upload_history_records_only_lifecycle_transitions_on_detail(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    result = receive(service, data)
+
+    events = result["events"]
+    assert [(event["action"], event["from_status"], event["to_status"]) for event in events] == [
+        ("created", None, "failed"),
+        ("receiving", "failed", "receiving"),
+        ("validating", "receiving", "validating"),
+        ("ready", "validating", "ready"),
+    ]
+    assert all(event["occurred_at"] for event in events)
+    assert "events" not in service.list()[0]
+    assert all(
+        set(event) == {"event_id", "action", "from_status", "to_status", "occurred_at"}
+        for event in events
+    )
+
+
+def test_upload_history_distinguishes_cancel_retry_and_worker_failure(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    with pytest.raises(UploadCancelled):
+        with service.receiving("history-cancel", len(data)) as sink:
+            sink.write(data[:7])
+            service.cancel("history-cancel")
+            sink.write(data[7:])
+
+    retry = receive(service, data, "history-cancel")
+    cancel_events = [event for event in retry["events"] if event["action"] == "cancel"]
+    assert len(cancel_events) == 1
+    assert cancel_events[0]["to_status"] == "cancelled"
+    assert ("retry", "cancelled", "failed") in [
+        (event["action"], event["from_status"], event["to_status"]) for event in retry["events"]
+    ]
+
+    invalid_id = "history-worker-failure"
+    with pytest.raises(PackageError):
+        with service.receiving(invalid_id, 3) as sink:
+            sink.write(b"bad")
+            sink.finish()
+    failed_events = service.get(invalid_id)["events"]
+    assert [(event["action"], event["to_status"]) for event in failed_events][-1] == (
+        "failure",
+        "failed",
+    )
+
+
 def test_conflicting_repetition_cannot_replace_confirmed_bytes(tmp_path) -> None:
     service, data = setup(tmp_path)
     original = receive(service, data)
@@ -94,6 +146,156 @@ def test_conflicting_repetition_cannot_replace_confirmed_bytes(tmp_path) -> None
         receive(service, data + b"extra")
     assert service.get("upload-test") == original
     assert not list(service.paths.work_directory.rglob("incoming.owned.part"))
+
+
+def test_cancel_during_body_is_durable_and_incomplete_upload_can_restart(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    with pytest.raises(UploadCancelled):
+        with service.receiving("cancel-body", len(data)) as sink:
+            sink.write(data[:7])
+            cancelled = service.cancel("cancel-body")
+            assert cancelled["error_code"] == "upload-cancelled"
+            sink.write(data[7:])
+    receipt = service.get("cancel-body")
+    assert receipt["status"] == "failed"
+    assert receipt["error_code"] == "upload-cancelled"
+    assert receipt["archive_sha256"] is None
+    assert not any(event["action"] == "retry_failed" for event in receipt["events"])
+    assert receive(service, data, "cancel-body")["status"] == "ready"
+
+
+@pytest.mark.parametrize("retry_cancelled", [False, True])
+def test_cancel_after_marker_creation_wins_over_prepared_upload(
+    tmp_path, monkeypatch, retry_cancelled
+) -> None:
+    service, data = setup(tmp_path)
+    if retry_cancelled:
+        with service.receiving("cancel-setup", len(data)) as sink:
+            sink.write(data[:7])
+            service.cancel("cancel-setup")
+    ensure = service._ensure_staging_token
+
+    def cancel_after_marker(directory, token, device, inode):
+        ensure(directory, token, device, inode)
+        service.cancel("cancel-setup")
+
+    monkeypatch.setattr(service, "_ensure_staging_token", cancel_after_marker)
+    with pytest.raises(UploadCancelled):
+        with service.receiving("cancel-setup", len(data)) as sink:
+            sink.write(data)
+    receipt = service.get("cancel-setup")
+    assert receipt["status"] == "failed"
+    assert receipt["error_code"] == "upload-cancelled"
+    assert receipt["archive_sha256"] is None
+
+
+def test_invalid_staging_marker_keeps_prior_cancellation(tmp_path, monkeypatch) -> None:
+    service, data = setup(tmp_path)
+    with service.receiving("cancel-marker", len(data)) as sink:
+        sink.write(data[:7])
+        service.cancel("cancel-marker")
+    previous = service.get("cancel-marker")
+
+    def reject_marker(*_args):
+        raise UploadConflict("synthetic unsafe staging marker")
+
+    monkeypatch.setattr(service, "_ensure_staging_token", reject_marker)
+    with pytest.raises(UploadConflict, match="unsafe staging marker"):
+        with service.receiving("cancel-marker", len(data)):
+            pytest.fail("body must wait for verified staging")
+    current = service.get("cancel-marker")
+    assert {key: value for key, value in current.items() if key != "events"} == {
+        key: value for key, value in previous.items() if key != "events"
+    }
+    assert current["events"][:-2] == previous["events"]
+    assert [event["action"] for event in current["events"][-2:]] == [
+        "retry",
+        "retry_failed",
+    ]
+    assert (current["events"][-1]["from_status"], current["events"][-1]["to_status"]) == (
+        "failed",
+        "cancelled",
+    )
+
+
+def test_cancel_after_archive_preserves_confirmed_bytes_and_resume_reuses_them(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    archive_path = service._directory("cancel-validation") / "archive.zip"
+    with service.receiving("cancel-validation", len(data)) as sink:
+        sink.write(data)
+        with pytest.raises(UploadCancelled):
+            sink.finish(after_archive_hook=lambda: service.cancel("cancel-validation"))
+    cancelled = service.get("cancel-validation")
+    digest = hashlib.sha256(data).hexdigest()
+    assert cancelled["status"] == "failed"
+    assert cancelled["error_code"] == "upload-cancelled"
+    assert cancelled["archive_sha256"] == digest
+    assert archive_path.read_bytes() == data
+    with pytest.raises(UploadConflict, match="resume validation"):
+        receive(service, data, "cancel-validation")
+    resumed = service.resume("cancel-validation")
+    assert resumed["status"] == "ready"
+    assert resumed["archive_sha256"] == digest
+    assert archive_path.read_bytes() == data
+    resume_event = resumed["events"][-2]
+    assert (resume_event["action"], resume_event["from_status"], resume_event["to_status"]) == (
+        "resume",
+        "cancelled",
+        "validating",
+    )
+
+
+def test_failed_archive_retry_is_visible_and_can_be_cancelled(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    upload_id = "failed-validation-retry"
+
+    def fail_verification() -> None:
+        raise OSError("synthetic verification interruption")
+
+    with pytest.raises(OSError, match="verification interruption"):
+        with service.receiving(upload_id, len(data)) as sink:
+            sink.write(data)
+            sink.finish(after_publish_hook=fail_verification)
+    receipt = service.get(upload_id)
+    assert receipt["status"] == "failed"
+    assert receipt["archive_sha256"] == hashlib.sha256(data).hexdigest()
+
+    def cancel_during_retry() -> None:
+        active = service.get(upload_id)
+        assert active["status"] == "validating"
+        event = active["events"][-1]
+        assert (event["action"], event["from_status"], event["to_status"]) == (
+            "resume",
+            "failed",
+            "validating",
+        )
+        service.cancel(upload_id)
+
+    with pytest.raises(UploadCancelled):
+        service.resume(upload_id, after_publish_hook=cancel_during_retry)
+    assert service.get(upload_id)["error_code"] == "upload-cancelled"
+    completed = service.resume(upload_id)
+    assert completed["status"] == "ready"
+    assert completed["archive_sha256"] == receipt["archive_sha256"]
+
+
+def test_cancel_after_digest_receipt_resumes_from_confirmed_staging_candidate(tmp_path) -> None:
+    service, data = setup(tmp_path)
+    directory = service._directory("cancel-before-publish")
+    staging = directory / "incoming.owned.part"
+    with service.receiving("cancel-before-publish", len(data)) as sink:
+        sink.write(data)
+        with pytest.raises(UploadCancelled):
+            sink.finish(after_receipt_hook=lambda: service.cancel("cancel-before-publish"))
+    cancelled = service.get("cancel-before-publish")
+    digest = hashlib.sha256(data).hexdigest()
+    assert cancelled["error_code"] == "upload-cancelled"
+    assert cancelled["archive_sha256"] == digest
+    assert staging.read_bytes() == data
+    assert not (directory / "archive.zip").exists()
+    resumed = service.resume("cancel-before-publish")
+    assert resumed["status"] == "ready"
+    assert (directory / "archive.zip").read_bytes() == data
 
 
 @pytest.mark.parametrize("fault", ["too-large", "truncated", "exception", "invalid-zip"])
@@ -591,13 +793,22 @@ def test_protected_api_upload_resume_and_saved_summary(tmp_path) -> None:
     uploaded = client.put(route, content=data, headers=headers)
     assert uploaded.status_code == 200, uploaded.text
     assert uploaded.json()["status"] == "ready"
-    assert client.get(route).json()["summary"]["metadata_present"]
+    detail = client.get(route).json()
+    assert detail["summary"]["metadata_present"]
+    assert detail["events"][-1]["action"] == "ready"
+    assert "events" not in client.get("/api/v1/package-uploads").json()[0]
     assert len(client.get("/api/v1/package-uploads").json()) == 1
     response = client.post(
         route + "/resume", json={}, headers={"x-gitferry-csrf": headers["x-gitferry-csrf"]}
     )
     assert response.status_code == 200
     assert response.json()["package_digest"] == uploaded.json()["package_digest"]
+    assert [event["action"] for event in client.get(route).json()["events"]] == [
+        "created",
+        "receiving",
+        "validating",
+        "ready",
+    ]
     client.cookies.clear()
     assert client.get(route).status_code == 401
     assert client.put(route, content=data, headers=headers).status_code == 401
@@ -651,6 +862,66 @@ def test_extraction_enospc_is_storage_error_and_archive_remains_resumable(
 
     monkeypatch.setattr(package_archive, "_extract_member", original)
     assert service.resume("enospc")["status"] == "ready"
+
+
+def test_cancel_api_requires_admin_csrf_and_same_id_can_restart(tmp_path) -> None:
+    client, service, data, headers = api(tmp_path)
+    route = "/api/v1/package-uploads/upload-cancel-http"
+    with service.receiving("upload-cancel-http", len(data)) as sink:
+        sink.write(data[:5])
+    anonymous = TestClient(client.app, base_url="https://testserver")
+    assert anonymous.post(route + "/cancel", json={}).status_code == 401
+    assert client.post(route + "/cancel", json={}).status_code == 403
+    cancelled = client.post(
+        route + "/cancel", json={}, headers={"x-gitferry-csrf": headers["x-gitferry-csrf"]}
+    )
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["error_code"] == "upload-cancelled"
+    restarted = client.put(route, content=data, headers=headers)
+    assert restarted.status_code == 200, restarted.text
+    assert restarted.json()["upload_id"] == "upload-cancel-http"
+    assert restarted.json()["status"] == "ready"
+
+
+def test_cancel_api_stops_a_stalled_request_body(tmp_path) -> None:
+    import asyncio
+
+    import httpx
+
+    client, service, data, headers = api(tmp_path)
+    body_started = asyncio.Event()
+
+    async def stalled_body():
+        yield data[:5]
+        body_started.set()
+        await asyncio.Event().wait()
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app),
+            base_url="https://testserver",
+            cookies=client.cookies,
+        ) as asynchronous:
+            upload = asyncio.create_task(
+                asynchronous.put(
+                    "/api/v1/package-uploads/upload-stalled-cancel",
+                    content=stalled_body(),
+                    headers=headers,
+                )
+            )
+            await asyncio.wait_for(body_started.wait(), timeout=2)
+            cancelled = await asynchronous.post(
+                "/api/v1/package-uploads/upload-stalled-cancel/cancel",
+                json={},
+                headers={"x-gitferry-csrf": headers["x-gitferry-csrf"]},
+            )
+            assert cancelled.status_code == 200, cancelled.text
+            return await asyncio.wait_for(upload, timeout=2)
+
+    response = asyncio.run(run())
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "upload_cancelled"
+    assert service.get("upload-stalled-cancel")["error_code"] == "upload-cancelled"
 
 
 def test_receive_timeout_releases_executor_and_preserves_failed_receipt(tmp_path, monkeypatch):

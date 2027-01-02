@@ -60,6 +60,10 @@ class _Jobs:
         self.calls.append(("queue", export_id))
         return {"export_id": export_id, "status": "queued"}
 
+    def cancel(self, export_id: str) -> dict[str, object]:
+        self.calls.append(("cancel", export_id))
+        return {"export_id": export_id, "status": "running", "cancel_requested": True}
+
     def open_download(self, export_id: str) -> tuple[_File, dict[str, object]]:
         self.file = _File(b"synthetic zip bytes")
         return self.file, {
@@ -106,9 +110,23 @@ def test_exports_require_authentication_and_csrf(tmp_path: Path) -> None:
         ("GET", "/x/download"),
         ("POST", ""),
         ("POST", "/x/queue"),
+        ("POST", "/x/cancel"),
     ):
         assert client.request(method, "/api/v1/exports" + path).status_code == 401
     assert len(jobs.calls) == 1
+
+
+def test_cancel_requires_csrf_even_if_the_worker_is_stopped(tmp_path: Path) -> None:
+    client, csrf, jobs = _client(tmp_path)
+    endpoint = "/api/v1/exports/exp-1/cancel"
+    client.app.state.plan_worker.thread.alive = False
+    assert client.post(endpoint, json={}).status_code == 403
+    headers = {"x-gitferry-csrf": csrf}
+    assert client.post(endpoint, headers=headers, json={"status": "ready"}).status_code == 400
+    pending = client.post(endpoint, headers=headers, json={})
+    assert pending.status_code == 202
+    assert pending.json() == {"export_id": "exp-1", "status": "running", "cancel_requested": True}
+    assert jobs.calls == [("cancel", "exp-1")]
 
 
 def test_api_preserves_the_bounded_git_return_request(tmp_path: Path) -> None:

@@ -8,11 +8,13 @@ import sys
 import threading
 from pathlib import Path
 
+import gitferry.source_export_jobs as export_jobs
 import pytest
 from gitferry.application_package import inspect_package
 from gitferry.operations import ExecutorBusy, OperationExecutor
 from gitferry.package_archive import estimate_package_archive_bytes, receive_package_archive
 from gitferry.plan_runner import BackgroundPlanWorker, PlanRunner
+from gitferry.runtime import RuntimePaths
 from gitferry.source_export_jobs import SourceExportJobs
 from gitferry.source_exports import SourceExportConflict
 from gitferry.state_migrations import MIGRATIONS, SCHEMA_VERSION
@@ -61,6 +63,201 @@ def test_changed_request_cannot_reuse_export_id(tmp_path, monkeypatch) -> None:
     assert service.get("stable")["request"]["include_metadata"] is True
 
 
+def test_queued_export_can_be_cancelled_idempotently_without_source_access(tmp_path, monkeypatch):
+    service = jobs(tmp_path, monkeypatch)
+    service.create("stopped", requested())
+    stopped = service.cancel("stopped")
+    assert stopped["status"] == "cancelled" and stopped["cancel_requested"]
+    assert service.cancel("stopped") == stopped
+    assert service.create("stopped", requested()) == stopped
+    assert service.run_next() is None
+    with service.state.read_connection() as connection:
+        events = connection.execute("SELECT action FROM source_export_events").fetchall()
+    assert [row["action"] for row in events] == ["cancelled"]
+    assert service.queue("stopped")["export_id"] == "stopped"
+    result = service.run_next()
+    assert result["status"] == "ready" and not result["cancel_requested"]
+
+
+def test_cancel_after_capture_can_resume_without_rereading_source(tmp_path, monkeypatch):
+    service = jobs(tmp_path, monkeypatch)
+    service.create("reuse-capture", requested())
+    capture = service.exports._run_owned
+
+    def request_stop(export_id, **kwargs):
+        source = capture(export_id, **kwargs)
+        pending = service.cancel(export_id)
+        assert pending["status"] == "running" and pending["cancel_requested"]
+        assert service.cancel(export_id) == pending
+        return source
+
+    with monkeypatch.context() as hook:
+        hook.setattr(service.exports, "_run_owned", request_stop)
+        stopped = service.run_next()
+    assert stopped["status"] == "cancelled" and stopped["capture_status"] == "captured"
+    with service.state.read_connection() as connection:
+        events = connection.execute("SELECT action FROM source_export_events ORDER BY event_id")
+        assert [row["action"] for row in events] == ["cancel_requested", "cancelled"]
+
+    reopened = SourceExportJobs(
+        StateStore(service.state.path), service.paths, service.exports.references
+    )
+    monkeypatch.setattr(
+        reopened.exports,
+        "_capture",
+        lambda *_args: pytest.fail("confirmed work was captured again"),
+    )
+    reopened.queue("reuse-capture")
+    result = reopened.run_next()
+    assert result["status"] == "ready"
+    assert result["package_digest"] == stopped["package_digest"]
+    assert reopened.run_next() is None
+
+
+def test_in_flight_error_cannot_override_a_cancel_request_or_allow_implicit_resume(
+    tmp_path, monkeypatch
+) -> None:
+    service = jobs(tmp_path, monkeypatch)
+    service.create("failed-while-stopping", requested())
+
+    def interrupted(*_args, **_kwargs):
+        assert service.cancel("failed-while-stopping")["cancel_requested"]
+        raise OSError("synthetic capture device failure")
+
+    monkeypatch.setattr(service.exports, "_capture", interrupted)
+    stopped = service.run_next()
+    assert stopped["status"] == "cancelled"
+    assert stopped["error_code"] == "export-delivery-not-confirmed"
+    assert service.create("failed-while-stopping", requested()) == stopped
+    assert service.run_next() is None
+    assert service.queue("failed-while-stopping")["status"] == "queued"
+
+
+def test_cancel_before_publication_claim_removes_staged_archive(tmp_path, monkeypatch) -> None:
+    service = jobs(tmp_path, monkeypatch)
+    service.create("staged", requested())
+    write = export_jobs.write_package_archive
+
+    def cancel_after_write(*args, **kwargs):
+        result = write(*args, **kwargs)
+        pending = service.cancel("staged")
+        assert pending["cancel_requested"] and not pending["publish_started"]
+        return result
+
+    monkeypatch.setattr(export_jobs, "write_package_archive", cancel_after_write)
+    stopped = service.run_next()
+    assert stopped["status"] == "cancelled" and stopped["capture_status"] == "captured"
+    assert list(service._directory("staged", create=False).iterdir()) == []
+
+
+def test_publication_claim_exposes_irreversible_boundary_before_file_publication(
+    tmp_path, monkeypatch
+) -> None:
+    service = jobs(tmp_path, monkeypatch)
+    service.create("publishing", requested())
+    publish = export_jobs._publish_file
+
+    def cancel_before_link(source, destination):
+        assert not destination.exists()
+        current = service.cancel("publishing")
+        assert current["publish_started"] and not current["cancel_requested"]
+        return publish(source, destination)
+
+    monkeypatch.setattr(export_jobs, "_publish_file", cancel_before_link)
+    ready = service.run_next()
+    assert ready["status"] == "ready" and not ready["publish_started"]
+
+
+def test_cancel_during_confirmation_of_prior_archive_keeps_archived_bytes(
+    tmp_path, monkeypatch
+) -> None:
+    service = jobs(tmp_path, monkeypatch)
+    service.create("verify-existing", requested())
+
+    def fail_confirmation():
+        raise OSError("synthetic stop after publishing the archive")
+
+    assert service.run_next(after_publish_hook=fail_confirmation)["status"] == "failed"
+    archive = service._directory("verify-existing", create=False) / "package.zip"
+    saved = archive.read_bytes()
+    verify = service._verify_archive_candidate
+
+    def cancel_during_verify(path, expected):
+        integrity = verify(path, expected)
+        pending = service.cancel("verify-existing")
+        assert pending["cancel_requested"] and not pending["publish_started"]
+        return integrity
+
+    service.queue("verify-existing")
+    with monkeypatch.context() as hook:
+        hook.setattr(service, "_verify_archive_candidate", cancel_during_verify)
+        assert service.run_next()["status"] == "cancelled"
+    assert archive.read_bytes() == saved
+    service.queue("verify-existing")
+    resumed = service.run_next()
+    assert resumed["status"] == "ready"
+    assert resumed["archive_sha256"] == hashlib.sha256(saved).hexdigest()
+
+
+def test_pending_cancellation_survives_process_exit_before_first_capture(tmp_path, monkeypatch):
+    service = jobs(tmp_path, monkeypatch)
+    service.create("interrupted-export", requested())
+    script = """
+import os
+import sys
+from pathlib import Path
+from gitferry.runtime import RuntimePaths
+from gitferry.source_export_jobs import SourceExportJobs
+from gitferry.state_store import StateStore
+paths = RuntimePaths(*(Path(value) for value in sys.argv[1:4]))
+jobs = SourceExportJobs(StateStore(paths.state_database), paths)
+if sys.argv[4] == 'crash':
+    def crash_before_capture(export_id, **kwargs):
+        with jobs.state.transaction() as connection:
+            connection.execute("UPDATE source_exports SET status='capturing' WHERE export_id=?",
+                               (export_id,))
+        assert jobs.cancel(export_id)['status'] == 'running'
+        os._exit(91)
+    jobs.exports._run_owned = crash_before_capture
+    jobs.run_next()
+else:
+    def unexpected_capture(*args, **kwargs):
+        raise AssertionError('cancelled source work was entered')
+    jobs.exports._run_owned = unexpected_capture
+    import json
+    print(json.dumps(jobs.run_next()))
+"""
+
+    def invoke(mode: str):
+        paths = RuntimePaths(
+            service.state.path, service.paths.package_directory, service.paths.work_directory
+        )
+        return subprocess.run(  # noqa: S603 -- fixed synthetic restart program
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(paths.state_database),
+                str(paths.package_directory),
+                str(paths.work_directory),
+                mode,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    assert invoke("crash").returncode == 91
+    assert service.get("interrupted-export")["cancel_requested"]
+    assert service.get("interrupted-export")["capture_status"] == "capturing"
+    result = invoke("resume")
+    assert result.returncode == 0, result.stderr
+    recovered = json.loads(result.stdout)
+    assert recovered["status"] == "cancelled"
+    assert recovered["capture_status"] == "prepared"
+    assert not (service.paths.package_directory / "interrupted-export").exists()
+
+
 def test_recipients_are_local_registrations_without_remote_approval(tmp_path, monkeypatch) -> None:
     service = jobs(tmp_path, monkeypatch)
     recipients = service.recipients()
@@ -104,6 +301,143 @@ def test_version_nine_upgrade_preserves_capture_and_does_not_queue_it(tmp_path) 
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+def test_version_24_upgrade_preserves_confirmed_signed_delivery(tmp_path) -> None:
+    database = tmp_path / "signed.sqlite3"
+    with sqlite3.connect(database) as connection:
+        for version in range(1, 25):
+            connection.executescript(MIGRATIONS[version])
+            connection.execute("INSERT INTO schema_migrations VALUES (?,?)", (version, "synthetic"))
+        connection.execute("PRAGMA user_version=24")
+        connection.execute(
+            "INSERT INTO source_exports VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                "existing",
+                "a" * 64,
+                json.dumps(requested()),
+                "{}",
+                "captured",
+                "b" * 64,
+                "b" * 64,
+                None,
+                "synthetic",
+                "synthetic",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO source_export_deliveries VALUES (?,?,?,?,?,?,?,?,?)",
+            ("existing", "ready", "c" * 64, "c" * 64, 15, None, "synthetic", "synthetic", "signer"),
+        )
+        before = connection.execute("SELECT * FROM source_export_deliveries").fetchone()
+    with StateStore(database).read_connection() as connection:
+        row = connection.execute("SELECT * FROM source_export_deliveries").fetchone()
+        assert tuple(row) == (*before, 0, 0)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+@pytest.mark.parametrize("phase", ["staged", "published"])
+def test_schema_24_candidate_migrates_past_cancel_barrier_and_recovers(
+    tmp_path, monkeypatch, phase: str
+) -> None:
+    import shutil
+
+    import gitferry.package_archive as archive_module
+
+    current_root = tmp_path / "current"
+    current_root.mkdir()
+    service = jobs(current_root, monkeypatch)
+    export_id = f"migration-{phase}"
+    service.create(export_id, requested())
+    service.exports.run(export_id)
+    package = service.paths.package_directory / export_id
+    with service.state.read_connection() as connection:
+        capture_row = tuple(
+            connection.execute(
+                "SELECT * FROM source_exports WHERE export_id=?", (export_id,)
+            ).fetchone()
+        )
+
+    database = tmp_path / f"schema-24-{phase}.sqlite3"
+    package_root = tmp_path / f"packages-{phase}"
+    work_root = tmp_path / f"work-{phase}"
+    package_root.mkdir()
+    work_root.mkdir()
+    shutil.copytree(package, package_root / export_id)
+    delivery = work_root / ".downloads" / export_id
+    delivery.mkdir(parents=True)
+    archive_path = delivery / ("package.zip" if phase == "published" else "candidate.zip")
+    archive_module.write_package_archive(
+        package_root / export_id,
+        archive_path,
+        artifact=inspect_package(package_root / export_id),
+    )
+    digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    size = archive_path.stat().st_size
+
+    with sqlite3.connect(database) as connection:
+        for version in range(1, 25):
+            connection.executescript(MIGRATIONS[version])
+            connection.execute("INSERT INTO schema_migrations VALUES (?,?)", (version, "synthetic"))
+        connection.execute("PRAGMA user_version=24")
+        connection.execute("INSERT INTO source_exports VALUES (?,?,?,?,?,?,?,?,?,?)", capture_row)
+        connection.execute(
+            "INSERT INTO source_export_deliveries(export_id,status,candidate_digest,"
+            "archive_sha256,archive_size,error_code,created_at,updated_at,signer_key_id) "
+            "VALUES (?,'running',?,NULL,?,NULL,?,?,NULL)",
+            (export_id, digest, size, capture_row[8], capture_row[9]),
+        )
+
+    paths = RuntimePaths(database, package_root, work_root)
+    recovered = SourceExportJobs(StateStore(database), paths)
+    pending = recovered.cancel(export_id)
+    assert pending["status"] == "running"
+    assert not pending["cancel_requested"] and pending["publish_started"]
+
+    ready = recovered.run_next()
+    assert ready is not None and ready["status"] == "ready"
+    assert ready["archive_sha256"] == digest and ready["archive_size"] == size
+    with recovered.open_download(export_id)[0] as stream:
+        assert hashlib.sha256(stream.read()).hexdigest() == digest
+
+
+def test_schema_24_unpaired_candidate_does_not_claim_publish_barrier(tmp_path) -> None:
+    database = tmp_path / "schema-24-unpaired.sqlite3"
+    with sqlite3.connect(database) as connection:
+        for version in range(1, 25):
+            connection.executescript(MIGRATIONS[version])
+            connection.execute("INSERT INTO schema_migrations VALUES (?,?)", (version, "synthetic"))
+        connection.execute("PRAGMA user_version=24")
+        connection.execute(
+            "INSERT INTO source_exports VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                "unpaired",
+                "a" * 64,
+                "{}",
+                "{}",
+                "captured",
+                "b" * 64,
+                "c" * 64,
+                None,
+                "synthetic",
+                "synthetic",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO source_export_deliveries(export_id,status,candidate_digest,"
+            "archive_size,created_at,updated_at) VALUES ('unpaired','running',?,NULL,?,?)",
+            ("d" * 64, "synthetic", "synthetic"),
+        )
+
+    package_root, work_root = tmp_path / "packages", tmp_path / "work"
+    package_root.mkdir()
+    work_root.mkdir()
+    recovered = SourceExportJobs(
+        StateStore(database), RuntimePaths(database, package_root, work_root)
+    )
+    pending = recovered.cancel("unpaired")
+    assert pending["status"] == "running" and pending["cancel_requested"]
+    assert not pending["publish_started"]
+
+
 def test_existing_executor_excludes_export_job(tmp_path, monkeypatch) -> None:
     service = jobs(tmp_path, monkeypatch)
     service.create("exclusive", requested())
@@ -129,6 +463,7 @@ def test_failure_is_visible_and_needs_explicit_retry(tmp_path, monkeypatch) -> N
     assert result["status"] == "failed"
     assert "synthetic-private" not in json.dumps(result)
     assert service.run_next() is None
+    assert service.create("failure", requested())["status"] == "failed"
     assert service.queue("failure")["status"] == "queued"
     assert service.run_next()["status"] == "ready"
 
@@ -242,9 +577,9 @@ def test_unproven_published_archive_is_not_recovered(tmp_path, monkeypatch) -> N
     assert (directory / "package.zip").read_bytes() == b"unproven bytes"
 
 
-@pytest.mark.parametrize("crash", [False, True])
+@pytest.mark.parametrize("phase", ["normal", "before-link", "after-link"])
 def test_real_process_restart_recovers_only_confirmed_archive_evidence(
-    tmp_path, monkeypatch, crash: bool
+    tmp_path, monkeypatch, phase: str
 ) -> None:
     service = jobs(tmp_path, monkeypatch)
     service.create("restart", requested())
@@ -254,6 +589,7 @@ def test_real_process_restart_recovers_only_confirmed_archive_evidence(
     program = """
 import os, sys, json
 from pathlib import Path
+import gitferry.source_export_jobs as export_jobs
 from gitferry.runtime import RuntimePaths
 from gitferry.source_export_jobs import SourceExportJobs
 from gitferry.state_store import StateStore
@@ -262,21 +598,26 @@ db=root/'state.sqlite3'
 service=SourceExportJobs(StateStore(db),RuntimePaths(db,root/'packages',root/'work'))
 def offline(*args,**kwargs): raise AssertionError('capture attempted during offline restart')
 service.exports._capture=offline
-hook=(lambda: os._exit(91)) if sys.argv[2]=='crash' else None
+def interrupt(*args): os._exit(91)
+if sys.argv[2] == 'before-link':
+    export_jobs._publish_file = interrupt
+hook=interrupt if sys.argv[2]=='after-link' else None
 service.run_next(after_publish_hook=hook)
 print(json.dumps(service.get('restart')))
 """
     args = [sys.executable, "-c", program, str(tmp_path)]
     first = subprocess.run(  # noqa: S603
-        [*args, "crash" if crash else "normal"],
+        [*args, phase],
         capture_output=True,
         text=True,
         check=False,
         timeout=20,
     )
-    assert first.returncode == (91 if crash else 0), first.stderr
-    if crash:
-        assert service.get("restart")["status"] == "running"
+    assert first.returncode == (0 if phase == "normal" else 91), first.stderr
+    if phase != "normal":
+        pending = service.cancel("restart")
+        assert pending["status"] == "running" and pending["publish_started"]
+        assert not pending["cancel_requested"]
     second = subprocess.run(  # noqa: S603
         [*args, "normal"], capture_output=True, text=True, check=True, timeout=20
     )

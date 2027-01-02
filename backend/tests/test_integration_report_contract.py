@@ -390,6 +390,46 @@ def complete_probe_report() -> dict[str, object]:
             },
             "status": "passed",
             "source_browser": {"inventory_request_version": 3, "inventory_reviewed": True},
+            "archive": {"sha256": "a" * 64},
+            "local_transfer_cancellation": {
+                "export_stopped": {"package_digest": "b" * 64},
+                "hard_stops": {
+                    kind: {
+                        "before": {"pid": 1001},
+                        "killed": {"pid": 1001, "status": "killed"},
+                        "after": {"pid": 1002},
+                        "id_before": kind + "-id",
+                        "id_at_boundary": kind + "-id",
+                        "id_after": kind + "-id",
+                        "status_after": "ready",
+                        **details,
+                    }
+                    for kind, details in {
+                        "inventory": {
+                            "observed_repositories": 2,
+                            "events": ["created", "started", "recovered", "ready"],
+                            "cooperative_events": [
+                                "cancel_requested",
+                                "cancelled",
+                                "resumed",
+                                "ready",
+                            ],
+                        },
+                        "export": {
+                            "capture_status": "captured",
+                            "package_digest": "b" * 64,
+                            "published_archive_sha256": "a" * 64,
+                            "download_header_sha256": "a" * 64,
+                            "downloaded_archive_sha256": "a" * 64,
+                        },
+                        "intake": {
+                            "archive_sha256": "a" * 64,
+                            "events": ["cancel", "resume", "resume", "ready"],
+                            "additional_puts": 0,
+                        },
+                    }.items()
+                },
+            },
             "native_payloads": {
                 "status": "passed",
                 "lfs": {"a" * 64: 128, "b" * 64: 256},
@@ -448,6 +488,12 @@ def complete_probe_report() -> dict[str, object]:
                     "api_restart_replay_no_source_access",
                     "target_upload_files_only_before_local_setup",
                     "target_upload_replay_persistent_identity",
+                    "inventory_cancel_restart_same_selection",
+                    "export_cancel_restart_confirmed_capture_reused",
+                    "upload_cancel_restart_same_archive_no_admission",
+                    "inventory_process_crash_restart_same_selection",
+                    "export_process_crash_restart_same_capture_archive",
+                    "intake_process_crash_restart_same_archive_no_duplicate_admission",
                     "guided_browser_first_import",
                     "guided_browser_source_export",
                     "guided_browser_inventory_bound_export",
@@ -504,6 +550,29 @@ def complete_probe_report() -> dict[str, object]:
         "application_plans": {
             "status": "passed",
             "interruptions": {
+                "target_stage_resumed_plan": {"plan_id": "original", "digest": "reviewed"},
+                "target_stage_stops": {
+                    boundary: {
+                        "application_restarted": True,
+                        "gitea_kept_running": True,
+                        "process_exit_code": 137,
+                        "path": path,
+                        "checkpoint": {
+                            "operation_id": operation_type,
+                            "operation_type": operation_type,
+                            "status": "confirmed" if stage == "confirmed" else "prepared",
+                            "target_global_id": "42" if stage == "confirmed" else None,
+                            "plan_id": "original",
+                            "plan_digest": "reviewed",
+                        },
+                        "requests_at_stop": int(stage == "confirmed"),
+                        "status_after_resume": "confirmed",
+                        "target_global_id_after_resume": "42",
+                        "requests_after_resume": 1,
+                    }
+                    for boundary, path in report_contract().TARGET_STAGE_BOUNDARIES.items()
+                    for stage, operation_type in [boundary.split(":")]
+                },
                 "metadata_create_matrix": {
                     case: {
                         "worker_exit": 91 if case.endswith("-crash") else 0,
@@ -549,6 +618,10 @@ def complete_probe_report() -> dict[str, object]:
             "assertions": dict.fromkeys(
                 (
                     "confirmed_restart_no_duplicates",
+                    "cancel_structure_resume_same_plan_and_push_bundle_once",
+                    "target_stage_hard_stops_reuse_confirmed_operations",
+                    "cancel_after_confirmed_write_restart_resume_no_repeat",
+                    "interrupted_write_unknown_parent_blocks_child_without_duplicate",
                     "confirmed_repackage_no_duplicates",
                     "control_repository_unchanged",
                     "crash_no_second_post",
@@ -1076,6 +1149,7 @@ def test_workflow_cleanup_failure_keeps_report_failed(tmp_path: Path) -> None:
         "source_catalog_lists_real_organization_and_repository_without_writes",
         "application_package_bundle_received_and_used",
         "structure_bundle_and_metadata_confirmed",
+        "target_stage_hard_stops_reuse_confirmed_operations",
     ],
 )
 def test_application_plan_assertion_is_required(tmp_path: Path, assertion: str) -> None:
@@ -1084,6 +1158,46 @@ def test_application_plan_assertion_is_required(tmp_path: Path, assertion: str) 
     del report["application_plans"]["assertions"][assertion]
     results = prepare_results(tmp_path, report)
     assert not module.probe_contract_is_complete(results)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("process_exit_code", 0),
+        ("gitea_kept_running", False),
+        ("requests_after_resume", 2),
+        ("status_after_resume", "outcome_unknown"),
+    ],
+)
+def test_target_stage_stop_requires_concrete_recovery_evidence(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    report = complete_probe_report()
+    report["application_plans"]["interruptions"]["target_stage_stops"]["confirmed:push_git_bundle"][
+        field
+    ] = value
+    assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
+
+
+@pytest.mark.parametrize(
+    ("stage", "field", "value"),
+    [
+        ("inventory", "id_after", "different-job"),
+        ("inventory", "events", ["created", "ready"]),
+        ("inventory", "cooperative_events", ["resumed", "cancelled", "cancel_requested", "ready"]),
+        ("export", "downloaded_archive_sha256", "d" * 64),
+        ("export", "package_digest", "e" * 64),
+        ("intake", "additional_puts", 1),
+        ("intake", "events", ["cancel", "resume", "ready"]),
+        ("intake", "events", ["resume", "resume", "cancel", "ready"]),
+    ],
+)
+def test_source_and_intake_stop_require_concrete_recovery_evidence(
+    tmp_path: Path, stage: str, field: str, value: object
+) -> None:
+    report = complete_probe_report()
+    report["source_exports"]["local_transfer_cancellation"]["hard_stops"][stage][field] = value
+    assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
 
 
 @pytest.mark.parametrize("mutated_field", ["path", "response_dropped"])
@@ -1124,6 +1238,12 @@ def test_create_recovery_requires_matching_endpoint_and_lost_response_marker(
         "api_restart_replay_no_source_access",
         "target_upload_files_only_before_local_setup",
         "target_upload_replay_persistent_identity",
+        "inventory_cancel_restart_same_selection",
+        "export_cancel_restart_confirmed_capture_reused",
+        "upload_cancel_restart_same_archive_no_admission",
+        "inventory_process_crash_restart_same_selection",
+        "export_process_crash_restart_same_capture_archive",
+        "intake_process_crash_restart_same_archive_no_duplicate_admission",
         "guided_browser_first_import",
         "guided_browser_source_export",
         "guided_browser_target_collision",

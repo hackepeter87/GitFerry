@@ -19,7 +19,7 @@ from gitferry.storage_capacity import get_transfer_storage_limit
 
 def configure(parser: argparse.ArgumentParser, database_default: str | None) -> None:
     actions = parser.add_subparsers(dest="inventory_action", required=True)
-    for name in ("create", "list", "show", "document", "run-next"):
+    for name in ("create", "list", "show", "document", "run-next", "cancel", "resume"):
         action = actions.add_parser(name)
         action.add_argument(
             "--database", type=Path, default=database_default, required=database_default is None
@@ -38,7 +38,7 @@ def configure(parser: argparse.ArgumentParser, database_default: str | None) -> 
             action.add_argument(
                 "--class", dest="classes", action="append", required=True, choices=CONTENT_CLASSES
             )
-        elif name in ("show", "document"):
+        elif name in ("show", "document", "cancel", "resume"):
             action.add_argument("--inventory-id", required=True)
 
 
@@ -63,6 +63,10 @@ def execute(args: argparse.Namespace) -> int:
             result = jobs.list()
         elif args.inventory_action == "run-next":
             result = jobs.run_next() or {"status": "idle"}
+        elif args.inventory_action == "cancel":
+            result = jobs.cancel(args.inventory_id)
+        elif args.inventory_action == "resume":
+            result = jobs.resume(args.inventory_id)
         else:
             result = jobs.get(args.inventory_id)
             if args.inventory_action == "document":

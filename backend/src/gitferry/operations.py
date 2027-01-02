@@ -116,6 +116,9 @@ class OperationExecutor:
         self._lock_fd = None
         release_writer_lock(descriptor)
 
+    def _claim_operation(self, operation_id: str) -> OperationRecord:
+        return self.state.claim_operation(operation_id, self.executor_id)
+
     def execute(self, operation_id: str, remote_write: RemoteWrite) -> OperationRecord:
         current = self.state.get_operation(operation_id)
         if current.status == "confirmed":
@@ -124,7 +127,7 @@ class OperationExecutor:
             raise OperationBlocked(
                 f"operation {operation_id} has an unknown outcome; reconciliation required"
             )
-        operation = self.state.claim_operation(operation_id, self.executor_id)
+        operation = self._claim_operation(operation_id)
         if operation.status == "confirmed":
             return operation
         try:
@@ -149,7 +152,19 @@ class OperationExecutor:
             ) from exc
         if self.after_remote_hook is not None:
             self.after_remote_hook()
-        return self.state.confirm_operation(operation_id, target)
+        try:
+            return self.state.confirm_operation(operation_id, target)
+        except Exception as exc:
+            current = self.state.get_operation(operation_id)
+            if current.status == "confirmed":
+                return current
+            if current.status == "executing":
+                self.state.mark_outcome_unknown(
+                    operation_id, "local confirmation failed after the remote operation"
+                )
+            raise OperationBlocked(
+                f"operation {operation_id} requires local reconciliation"
+            ) from exc
 
 
 __all__ = [

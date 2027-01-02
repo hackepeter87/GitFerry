@@ -181,7 +181,12 @@ class StorageRetention:
                         "WHERE e.package_ref=package_uploads.upload_id) AS has_evidence,"
                         "EXISTS(SELECT 1 FROM package_receipts r "
                         "WHERE r.package_ref=package_uploads.upload_id) AS has_receipt "
-                        "FROM package_uploads WHERE status='receiving' AND updated_at < ? "
+                        "FROM package_uploads WHERE updated_at < ? AND (status='receiving' OR "
+                        "(status='failed' AND error_code='upload-cancelled' AND NOT EXISTS ("
+                        "SELECT 1 FROM package_upload_events ev "
+                        "WHERE ev.upload_id=package_uploads.upload_id "
+                        "AND ev.action='staging_expired' "
+                        "AND ev.occurred_at=package_uploads.updated_at))) "
                         "ORDER BY upload_id",
                         (cutoff,),
                     )
@@ -245,22 +250,49 @@ class StorageRetention:
                         ):
                             failures.append({"upload_id": upload_id, "reason": "part-unavailable"})
                             continue
-                        if part_metadata is not None:
-                            os.unlink(INCOMING_PART_NAME, dir_fd=directory_fd)
-                        os.fsync(directory_fd)
                         with service.state.transaction() as connection:
-                            changed = connection.execute(
-                                "UPDATE package_uploads SET status='failed',"
-                                "error_code='upload-staging-expired',updated_at=? "
-                                "WHERE upload_id=? AND status='receiving' AND staging_token=? "
-                                "AND staging_db_device=? AND staging_db_inode=? "
-                                "AND archive_sha256 IS NULL AND package_digest IS NULL "
-                                "AND summary_json IS NULL",
-                                (now(), upload_id, token, *stored_identity),
-                            ).rowcount
-                        if changed != 1:
-                            failures.append({"upload_id": upload_id, "reason": "state-changed"})
-                            continue
+                            current = connection.execute(
+                                "SELECT status,error_code,updated_at,archive_sha256,package_digest,"
+                                "summary_json FROM package_uploads WHERE upload_id=? "
+                                "AND staging_token=? AND staging_db_device=? "
+                                "AND staging_db_inode=?",
+                                (upload_id, token, *stored_identity),
+                            ).fetchone()
+                            if (
+                                current is None
+                                or current["updated_at"] >= cutoff
+                                or current["archive_sha256"] is not None
+                                or current["package_digest"] is not None
+                                or current["summary_json"] is not None
+                                or (
+                                    current["status"] != "receiving"
+                                    and current["error_code"] != "upload-cancelled"
+                                )
+                            ):
+                                failures.append({"upload_id": upload_id, "reason": "state-changed"})
+                                continue
+                            if part_metadata is not None:
+                                os.unlink(INCOMING_PART_NAME, dir_fd=directory_fd)
+                            os.fsync(directory_fd)
+                            expired_at = now()
+                            cancelled = current["error_code"] == "upload-cancelled"
+                            connection.execute(
+                                "UPDATE package_uploads SET status='failed',error_code=?,"
+                                "updated_at=? WHERE upload_id=?",
+                                (
+                                    "upload-cancelled" if cancelled else "upload-staging-expired",
+                                    expired_at,
+                                    upload_id,
+                                ),
+                            )
+                            service._record_event(
+                                connection,
+                                upload_id,
+                                "staging_expired",
+                                "cancelled" if cancelled else "receiving",
+                                "cancelled" if cancelled else "failed",
+                                expired_at,
+                            )
                         marker_metadata = self._stat_at(directory_fd, ".incoming.owner")
                         if (
                             marker_metadata is not None

@@ -19,7 +19,7 @@ function inventoryJob(inventoryId: string, status: "queued" | "running" | "ready
   return { inventory_id: inventoryId, request: { source_instance_key: source.instance_key, source_profile_revision: source.revision, repositories: [{ repository: "synthetic-org/first", global_id: "101" }], requested_classes: requestedClasses }, status, document, document_digest: document ? "d".repeat(64) : null, summary: document ? { inventory_complete: true, transfer_ready: true, full_transfer: false, blockers: [], excluded_classes: [], known_payload_bytes: 0, objects_without_size: 0, temporary_space_assumption: "Synthetic test estimate" } : null, error_code: status === "failed" ? "inventory_failed" : null, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" };
 }
 
-function job(export_id: string, status: "prepared" | "queued" | "running" | "ready" | "failed" = "prepared") {
+function job(export_id: string, status: "prepared" | "queued" | "running" | "ready" | "failed" | "cancelled" = "prepared") {
   return {
     export_id,
     request: { version: 2, inventory_id: "inventory-saved", inventory_digest: "d".repeat(64), source_instance_key: source.instance_key, source_profile_revision: source.revision, recipient_instance_key: recipient.instance_key,
@@ -197,6 +197,49 @@ test("only explicitly queues prepared and failed jobs", async ({ page }) => {
   await expect(retry).toBeEnabled();
   await retry.press("Enter");
   await expect.poll(() => queued).toEqual(["export-prepared", "export-failed"]);
+});
+
+test("cancels a queued export and resumes the same saved ID by keyboard", async ({ page }) => {
+  const saved = job("export-cancel-resume", "prepared");
+  let current = saved;
+  let cancellations = 0;
+  const resumed: string[] = [];
+  await page.route("**/api/v1/exports/export-cancel-resume", async (route) => {
+    await route.fulfill({ json: current });
+  });
+  await page.route("**/api/v1/exports/export-cancel-resume/cancel", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().postDataJSON()).toEqual({});
+    cancellations += 1;
+    current = { ...saved, status: "cancelled", cancel_requested: false };
+    await route.fulfill({ json: current });
+  });
+  await page.route("**/api/v1/exports/export-cancel-resume/queue", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().postDataJSON()).toEqual({});
+    resumed.push(route.request().url().split("/").at(-2) ?? "");
+    current = { ...saved, status: "queued", cancel_requested: false };
+    await route.fulfill({ json: current });
+  });
+  await openWorkspace(page, [saved]);
+
+  const start = page.getByRole("button", { name: "Start export" });
+  await start.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByText("queued", { exact: true })).toBeVisible();
+
+  const cancel = page.getByRole("button", { name: "Cancel export" });
+  await cancel.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByText("cancelled", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Cancel export" })).toHaveCount(0);
+  expect(cancellations).toBe(1);
+
+  const resume = page.getByRole("button", { name: "Resume this export" });
+  await resume.focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => resumed).toEqual(["export-cancel-resume", "export-cancel-resume"]);
+  expect(cancellations).toBe(1);
 });
 
 test("returns to sign-in when recipient loading expires the session", async ({ page }) => {

@@ -36,6 +36,12 @@ def _error(error: Exception) -> AuthBoundaryError:
     return AuthBoundaryError(500, "inventory_failed", "Inventory could not be processed")
 
 
+async def _empty_body(request: Request) -> None:
+    body = await _json_body(request)
+    if body:
+        raise AuthBoundaryError(400, "invalid_request", "Invalid inventory request")
+
+
 def create_inventory_router(settings: AuthCookieSettings) -> APIRouter:
     router = APIRouter(prefix="/api/v1/inventories", tags=["inventory"])
     read = _admin_read(settings)
@@ -60,6 +66,28 @@ def create_inventory_router(settings: AuthCookieSettings) -> APIRouter:
         worker = _worker(request)
         try:
             result = _jobs(request).create(body["inventory_id"], body["request"])
+            worker.wake.set()
+            return result
+        except Exception as error:
+            raise _error(error) from None
+
+    @router.post("/{inventory_id}/cancel", dependencies=[Depends(write)], status_code=202)
+    async def cancel(inventory_id: str, request: Request) -> dict[str, Any]:
+        await _empty_body(request)
+        worker = _worker(request)
+        try:
+            result = _jobs(request).cancel(inventory_id)
+            worker.wake.set()
+            return result
+        except Exception as error:
+            raise _error(error) from None
+
+    @router.post("/{inventory_id}/resume", dependencies=[Depends(write)], status_code=202)
+    async def resume(inventory_id: str, request: Request) -> dict[str, Any]:
+        await _empty_body(request)
+        worker = _worker(request)
+        try:
+            result = _jobs(request).resume(inventory_id)
             worker.wake.set()
             return result
         except Exception as error:

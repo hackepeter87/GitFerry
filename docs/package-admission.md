@@ -67,10 +67,23 @@ for transaction and trust boundaries.
 Choose a generated ZIP in **Upload a migration package**, then select **Send package**. The
 saved receipt shows the intended recipient, selected repositories, metadata presence, limitations
 and byte digests. Refreshing or reopening the screen only reads receipts; it does not submit a
-migration. If a reply is lost, reselect the same file and retry with the saved upload ID. For a
-complete file left in validation after a process interruption, select **Resume validation**.
-An incomplete body requires resending the complete file. Selecting a different file starts a
-new receipt; existing receipts remain inspectable.
+migration. **Cancel upload** records the stop on the existing receipt. If the archive hash and
+byte count have been saved, use **Restart validation** to finish with the same bytes and receipt
+after a cancellation or process restart. If the body is incomplete, reselect the same file and
+resend it under the saved upload ID. Selecting a different file starts a new receipt.
+
+The REST cancel and resume endpoints are `POST /api/v1/package-uploads/{id}/cancel` and
+`POST /api/v1/package-uploads/{id}/resume`. Both require an administrator session, CSRF token
+and an empty JSON object. Existing clients see a cancelled receipt as `failed` with
+`error_code: upload-cancelled`. A package is eligible for review and admission only when
+its managed receipt is ready, even if verified files already exist on disk.
+
+Open a saved upload and find **Upload history** to inspect the recorded receipt, body, validation,
+cancellation and restart transitions. The detail endpoint `GET /api/v1/package-uploads/{id}`
+and `gitferry intake upload-history --upload-id ID` expose the same ordered events.
+The history belongs to that receipt. Retention of the receipt governs retention of its events,
+and package or blueprint exports do not include them. Upgraded receipts begin with a snapshot
+of the saved status.
 
 A ready upload makes its `package_ref` available to the admission workflow above. It does not
 approve identities or a target connection, admit transport facts, or write to Gitea.

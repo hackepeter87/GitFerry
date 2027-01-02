@@ -714,6 +714,122 @@ def _all_required_true(report: dict[str, Any], prefix: str, required_names: froz
     )
 
 
+TARGET_STAGE_BOUNDARIES = {
+    "before:create_repository": "/api/v1/orgs/application-plan-lab/repos",
+    "before:push_git_bundle": "/application-plan-lab/selected.git/git-receive-pack",
+    "confirmed:push_git_bundle": "/application-plan-lab/selected.git/git-receive-pack",
+    "before:create_issue": "/api/v1/repos/application-plan-lab/selected/issues",
+    "confirmed:create_comment": "/api/v1/repos/application-plan-lab/selected/issues/1/comments",
+}
+
+
+def _source_stage_recovery_evidence(report: dict[str, Any]) -> bool:
+    stops = _value(report, "source_exports.local_transfer_cancellation.hard_stops")
+    if not isinstance(stops, dict) or set(stops) != {"inventory", "export", "intake"}:
+        return False
+    for stop in stops.values():
+        if not isinstance(stop, dict) or stop.get("status_after") != "ready":
+            return False
+        job_id = stop.get("id_before")
+        before, killed, after = (stop.get(key) for key in ("before", "killed", "after"))
+        if (
+            not isinstance(job_id, str)
+            or not job_id
+            or job_id != stop.get("id_at_boundary")
+            or job_id != stop.get("id_after")
+            or not all(isinstance(item, dict) for item in (before, killed, after))
+            or killed.get("status") != "killed"
+            or type(before.get("pid")) is not int
+            or type(after.get("pid")) is not int
+            or before["pid"] != killed.get("pid")
+            or before["pid"] == after["pid"]
+        ):
+            return False
+    inventory, export, intake = (stops[key] for key in ("inventory", "export", "intake"))
+    archive_digest = export.get("published_archive_sha256")
+    package_digest = export.get("package_digest")
+    cooperative = inventory.get("cooperative_events")
+    upload_events = intake.get("events")
+    inventory_transitions = ["cancel_requested", "cancelled", "resumed", "ready"]
+    upload_transitions = ["cancel", "resume", "resume", "ready"]
+    return (
+        inventory.get("observed_repositories") == 2
+        and inventory.get("events") == ["created", "started", "recovered", "ready"]
+        and isinstance(cooperative, list)
+        and [action for action in cooperative if action in inventory_transitions]
+        == inventory_transitions
+        and export.get("capture_status") == "captured"
+        and isinstance(package_digest, str)
+        and re.fullmatch(r"[a-f0-9]{64}", package_digest) is not None
+        and package_digest
+        == _value(
+            report, "source_exports.local_transfer_cancellation.export_stopped.package_digest"
+        )
+        and isinstance(archive_digest, str)
+        and re.fullmatch(r"[a-f0-9]{64}", archive_digest) is not None
+        and archive_digest
+        == export.get("download_header_sha256")
+        == export.get("downloaded_archive_sha256")
+        == intake.get("archive_sha256")
+        == _value(report, "source_exports.archive.sha256")
+        and intake.get("additional_puts") == 0
+        and isinstance(upload_events, list)
+        and [action for action in upload_events if action in upload_transitions]
+        == upload_transitions
+    )
+
+
+def _target_stage_recovery_evidence(report: dict[str, Any]) -> bool:
+    stops = _value(report, "application_plans.interruptions.target_stage_stops")
+    plan = _value(report, "application_plans.interruptions.target_stage_resumed_plan")
+    if (
+        not isinstance(stops, dict)
+        or set(stops) != set(TARGET_STAGE_BOUNDARIES)
+        or not isinstance(plan, dict)
+        or not all(isinstance(plan.get(key), str) and plan[key] for key in ("plan_id", "digest"))
+    ):
+        return False
+    for boundary, path in TARGET_STAGE_BOUNDARIES.items():
+        stage, operation = boundary.split(":")
+        proof = stops[boundary]
+        if not isinstance(proof, dict):
+            return False
+        checkpoint = proof.get("checkpoint")
+        expected_statuses = (
+            {"confirmed"} if stage == "confirmed" else {"prepared", "blocked_parent"}
+        )
+        if (
+            proof.get("path") != path
+            or proof.get("application_restarted") is not True
+            or proof.get("gitea_kept_running") is not True
+            or proof.get("process_exit_code") != 137
+            or proof.get("requests_at_stop") != int(stage == "confirmed")
+            or proof.get("requests_after_resume") != 1
+            or proof.get("status_after_resume") != "confirmed"
+            or not isinstance(checkpoint, dict)
+            or checkpoint.get("operation_type") != operation
+            or not isinstance(checkpoint.get("status"), str)
+            or checkpoint.get("status") not in expected_statuses
+            or not isinstance(checkpoint.get("operation_id"), str)
+            or not checkpoint["operation_id"]
+            or checkpoint.get("plan_id") != plan["plan_id"]
+            or checkpoint.get("plan_digest") != plan["digest"]
+            or (
+                stage == "confirmed"
+                and (
+                    not isinstance(checkpoint.get("target_global_id"), str)
+                    or not checkpoint["target_global_id"]
+                    or checkpoint["target_global_id"] != proof.get("target_global_id_after_resume")
+                )
+            )
+        ):
+            return False
+    return (
+        stops["before:push_git_bundle"]["checkpoint"]["operation_id"]
+        == stops["confirmed:push_git_bundle"]["checkpoint"]["operation_id"]
+    )
+
+
 def _metadata_create_recovery_evidence(report: dict[str, Any]) -> bool:
     matrix = _value(report, "application_plans.interruptions.metadata_create_matrix")
     expected = {
@@ -1140,6 +1256,12 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                         "signed_archive_trust_a_to_b",
                         "signed_archive_trust_b_to_a",
                         "signed_archive_rejections_before_domain_facts",
+                        "inventory_cancel_restart_same_selection",
+                        "export_cancel_restart_confirmed_capture_reused",
+                        "upload_cancel_restart_same_archive_no_admission",
+                        "inventory_process_crash_restart_same_selection",
+                        "export_process_crash_restart_same_capture_archive",
+                        "intake_process_crash_restart_same_archive_no_duplicate_admission",
                         "source_and_target_databases_independent",
                         "package_admission_apply_confirmed",
                         "native_authors_parent_and_git_refs",
@@ -1202,6 +1324,7 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                     }
                 ),
             )
+            and _source_stage_recovery_evidence(report)
             and _desktop_return_recovery_evidence(report)
             and _managed_archive_rejection_evidence(
                 _value(report, "source_exports.managed_archive_rejections")
@@ -1246,6 +1369,10 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                         "parent_mapping_confirmed",
                         "target_only_context",
                         "confirmed_restart_no_duplicates",
+                        "cancel_structure_resume_same_plan_and_push_bundle_once",
+                        "target_stage_hard_stops_reuse_confirmed_operations",
+                        "cancel_after_confirmed_write_restart_resume_no_repeat",
+                        "interrupted_write_unknown_parent_blocks_child_without_duplicate",
                         "crash_remote_post_accepted",
                         "crash_restart_outcome_unknown",
                         "crash_no_second_post",
@@ -1277,7 +1404,8 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                     }
                 ),
             )
-            and _metadata_create_recovery_evidence(report),
+            and _metadata_create_recovery_evidence(report)
+            and _target_stage_recovery_evidence(report),
             "tests/integration/application_plan_probe.py",
             "application_plans.assertions",
         ),

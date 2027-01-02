@@ -241,6 +241,62 @@ def test_unknown_newer_schema_is_rejected_without_replacing_database(tmp_path: P
     connection.close()
 
 
+def test_v27_starts_history_without_inventing_past_transitions(tmp_path: Path) -> None:
+    database = tmp_path / "active-transfer-v26.sqlite3"
+    timestamp = "2026-11-20T00:00:00Z"
+    with sqlite3.connect(database) as connection:
+        for version in range(1, 27):
+            connection.executescript(MIGRATIONS[version])
+            connection.execute("INSERT INTO schema_migrations VALUES (?,?)", (version, timestamp))
+        connection.execute("PRAGMA user_version=26")
+        connection.execute(
+            "INSERT INTO instances VALUES (?,?,?,?,?)",
+            ("source", "Source", "https://source.invalid", "synthetic-install", timestamp),
+        )
+        connection.execute(
+            "INSERT INTO source_inventory_jobs(inventory_id,source_instance_key,request_hash,"
+            "request_json,source_identity_json,status,created_at,updated_at,cancel_requested) "
+            "VALUES ('inv','source',?,'{}','{}','running',?,?,1)",
+            ("a" * 64, timestamp, timestamp),
+        )
+        connection.execute(
+            "INSERT INTO package_uploads(upload_id,archive_size,status,error_code,"
+            "created_at,updated_at,archive_sha256) "
+            "VALUES ('receipt',10,'failed','upload-cancelled',?,?,?)",
+            (timestamp, timestamp, "b" * 64),
+        )
+
+    migrated = StateStore(database)
+    resumed = StateStore(database)
+    with resumed.read_connection() as connection:
+        assert tuple(connection.execute("PRAGMA user_version").fetchone()) == (27,)
+        assert [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT action,from_status,to_status FROM source_inventory_events"
+            )
+        ] == [("history_started", None, "running")]
+        assert [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT action,from_status,to_status FROM package_upload_events"
+            )
+        ] == [("history_started", None, "cancelled")]
+        assert tuple(
+            connection.execute(
+                "SELECT cancel_requested,updated_at FROM source_inventory_jobs"
+            ).fetchone()
+        ) == (1, timestamp)
+        assert tuple(
+            connection.execute(
+                "SELECT archive_sha256,error_code,updated_at FROM package_uploads"
+            ).fetchone()
+        ) == ("b" * 64, "upload-cancelled", timestamp)
+    with migrated.transaction() as connection:
+        connection.execute("DELETE FROM package_uploads WHERE upload_id='receipt'")
+        assert connection.execute("SELECT COUNT(*) FROM package_upload_events").fetchone()[0] == 0
+
+
 def test_version_one_database_migrates_without_losing_existing_state(tmp_path: Path) -> None:
     database = tmp_path / "version-one.sqlite3"
     connection = sqlite3.connect(database)

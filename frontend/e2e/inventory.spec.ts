@@ -35,10 +35,20 @@ async function open(page: Page, nativeReady = false): Promise<{
     jobs.set(body.inventory_id, value);
     return route.fulfill({ status: 202, json: value });
   });
-  await page.route("**/api/v1/inventories/inventory-*", (route) => {
-    const id = route.request().url().split("/").at(-1) ?? "inventory-test";
+  await page.route(/\/api\/v1\/inventories\/inventory-[^/]+(?:\/(?:cancel|resume))?$/, (route) => {
+    const parts = route.request().url().split("/");
+    const action = parts.at(-1);
+    const id = action === "cancel" || action === "resume" ? parts.at(-2) ?? "inventory-test" : action ?? "inventory-test";
     const saved = jobs.get(id);
-    const value = saved?.status === "blocked" ? saved : makeJob(id, "ready", saved?.request.requested_classes ?? lastRequest?.requested_classes ?? supported);
+    if (route.request().method() === "POST" && (action === "cancel" || action === "resume")) {
+      const current = saved ?? makeJob(id, "queued", lastRequest?.requested_classes ?? supported);
+      const from = current.status;
+      const to = action === "cancel" ? "cancelled" : "queued";
+      const value = { ...current, status: to, cancel_requested: action === "cancel", events: [...current.events, { event_id: current.events.length + 1, action: action === "cancel" ? "cancelled" : "resumed", from_status: from, to_status: to, occurred_at: "2026-01-01T00:01:00Z" }] };
+      jobs.set(id, value as ReturnType<typeof makeJob>);
+      return route.fulfill({ status: 202, json: value });
+    }
+    const value = saved?.status === "blocked" || saved?.status === "cancelled" ? saved : makeJob(id, "ready", saved?.request.requested_classes ?? lastRequest?.requested_classes ?? supported);
     jobs.set(id, value);
     return route.fulfill({ json: value });
   });
@@ -63,11 +73,27 @@ function makeExport(exportId: string, request: Record<string, unknown>) {
   return { export_id: exportId, request, capture_status: "prepared", status: "prepared", archive_sha256: null, archive_size: null, error_code: null, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" };
 }
 
-function makeJob(id: string, status: "queued" | "ready" | "blocked", requested: string[]) {
+function makeJob(id: string, status: "queued" | "ready" | "blocked" | "cancelled", requested: string[]) {
   const blocked = status === "blocked";
   const document = documentFor(id, requested, blocked);
-  return { inventory_id: id, request: { source_instance_key: source.instance_key, source_profile_revision: source.revision, repositories: [{ repository: "synthetic-org/first", global_id: "101" }], requested_classes: requested }, status, document: status === "queued" ? null : document, document_digest: status === "queued" ? null : "d".repeat(64), summary: status === "queued" ? null : { inventory_complete: !blocked, transfer_ready: !blocked, full_transfer: false, blockers: blocked ? [{ repository: "synthetic-org/first", content_class: "lfs", reason: "Transfer for this class is not implemented" }] : [], excluded_classes: [], known_payload_bytes: 0, objects_without_size: 0, temporary_space_assumption: "Synthetic estimate" }, error_code: null, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" };
+  return { inventory_id: id, request: { source_instance_key: source.instance_key, source_profile_revision: source.revision, repositories: [{ repository: "synthetic-org/first", global_id: "101" }], requested_classes: requested }, status, cancel_requested: false, document: status === "queued" || status === "cancelled" ? null : document, document_digest: status === "queued" || status === "cancelled" ? null : "d".repeat(64), summary: status === "queued" || status === "cancelled" ? null : { inventory_complete: !blocked, transfer_ready: !blocked, full_transfer: false, blockers: blocked ? [{ repository: "synthetic-org/first", content_class: "lfs", reason: "Transfer for this class is not implemented" }] : [], excluded_classes: [], known_payload_bytes: 0, objects_without_size: 0, temporary_space_assumption: "Synthetic estimate" }, error_code: null, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z", events: [{ event_id: 1, action: "created", from_status: null, to_status: "queued", occurred_at: "2026-01-01T00:00:00Z" }] };
 }
+
+test("cancels a queued inventory and resumes the same saved selection", async ({ page }) => {
+  await open(page);
+  await page.getByRole("button", { name: "Inspect selected content" }).click();
+  await expect(page.getByRole("heading", { name: "History" })).toBeVisible();
+  await expect(page.getByText("created (Queued)")).toBeVisible();
+  const row = page.locator(".inventory-row");
+  const id = await row.locator("strong").innerText();
+  await page.getByRole("button", { name: "Cancel inventory" }).click();
+  await expect(row.locator(".inventory-status")).toHaveText("Cancelled");
+  await expect(page.getByRole("button", { name: "Resume inventory" })).toBeVisible();
+  await page.getByRole("button", { name: "Resume inventory" }).click();
+  await expect(page.getByText("Inventory resumed with the same saved selection.")).toBeVisible();
+  await expect(page.getByText("Status: Queued")).toBeVisible();
+  await expect(row.locator("strong")).toHaveText(id);
+});
 
 test("invalidates approval when the selected classes or options change", async ({ page }) => {
   await open(page);

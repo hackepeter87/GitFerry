@@ -12,6 +12,7 @@ from gitferry.connection_probe import ConnectionUnavailable
 from gitferry.connection_profiles import ProfileConflict
 from gitferry.gitea_provisioning import ProvisioningTargetConflict
 from gitferry.runtime import RuntimePaths, RuntimeStorageError, validate_data_mount
+from gitferry.source_export_jobs import SourceExportJobs
 from gitferry.source_exports import (
     GiteaBundleError,
     SourceExportConflict,
@@ -79,6 +80,10 @@ def configure(parser: argparse.ArgumentParser, database_default: str | None) -> 
     run = actions.add_parser("run")
     database(run)
     run.add_argument("--export-id", required=True)
+    for action in ("cancel", "resume"):
+        command = actions.add_parser(action)
+        database(command)
+        command.add_argument("--export-id", required=True)
 
 
 def _paths(database: Path) -> RuntimePaths:
@@ -100,6 +105,14 @@ def _selection(value: str) -> dict[str, str]:
 def execute(args: argparse.Namespace) -> int:
     try:
         paths = _paths(args.database)
+        action = args.export_action
+        if action in ("cancel", "resume"):
+            if paths.state_database.is_symlink() or not paths.state_database.is_file():
+                raise RuntimeStorageError("existing local state database required")
+            jobs = SourceExportJobs(StateStore(args.database), paths, require_signing=True)
+            job = jobs.cancel(args.export_id) if action == "cancel" else jobs.queue(args.export_id)
+            print(json.dumps(job, sort_keys=True))
+            return 0
         enforce_capacity = paths.data_mount is not None or get_transfer_storage_limit() is not None
         service = SourceExports(
             StateStore(args.database),
@@ -107,7 +120,6 @@ def execute(args: argparse.Namespace) -> int:
             require_transport_trust=True,
             capacity_check=preflight_capacity if enforce_capacity else None,
         )
-        action = args.export_action
         result: dict[str, Any] | list[dict[str, Any]]
         if action == "prepare":
             if args.mode == "return":

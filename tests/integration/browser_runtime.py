@@ -4,10 +4,43 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import gitferry
 from gitferry.server import main
+
+
+def wait_for_cancellation(
+    root: Path, phase: str, facts: dict[str, object], requested: Callable[[], bool]
+) -> None:
+    """Keep the real worker at a known boundary until SQLite records the operator's stop."""
+    (root / f"{phase}-boundary.json").write_text(json.dumps(facts))
+    deadline = time.monotonic() + 50
+    while time.monotonic() < deadline:
+        if requested():
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"cancellation was never recorded at the {phase} boundary")
+
+
+def read_cancellation_boundary(root: Path, phase: str) -> dict[str, object]:
+    path = root / f"{phase}-boundary.json"
+    deadline = time.monotonic() + 85
+    while time.monotonic() < deadline:
+        try:
+            return json.loads(path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            time.sleep(0.1)
+    raise RuntimeError(f"worker did not reach the {phase} boundary")
+
+
+def hold_at_interruption_boundary(root: Path, phase: str, facts: dict[str, object]) -> None:
+    """Expose a deterministic post-read boundary while the parent kills this process."""
+    (root / f"{phase}-boundary.json").write_text(json.dumps(facts))
+    time.sleep(45)
+    raise RuntimeError(f"process interruption was not delivered at the {phase} boundary")
 
 
 def serve(root: Path) -> None:
