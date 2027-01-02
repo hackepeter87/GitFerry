@@ -28,10 +28,11 @@ compat)
   su -s /bin/sh -c 'cd /tmp; git init -q compat; touch compat/a; \
       LD_PRELOAD=/tmp/legacy-uname.so strace -f -qq -e trace=getrandom,openat \
       -e inject=getrandom:error=ENOSYS -o /tmp/git-add-trace.log git -C compat add a' gitferry
-  grep -q '"/dev/urandom"' /tmp/git-add-trace.log
-  su -s /bin/sh -c 'GITFERRY_LEGACY_PROBE=injected LD_PRELOAD=/tmp/legacy-uname.so       strace -f -qq -e trace=getrandom,openat -e inject=getrandom:error=ENOSYS       -o /tmp/native-trace.log /bin/sh /lab/smoke.sh' gitferry
-  grep -q -E 'getrandom.*ENOSYS.*INJECTED' /tmp/native-trace.log
-  grep -q '"/dev/urandom"' /tmp/native-trace.log
+  grep -m1 '"/dev/urandom"' /tmp/git-add-trace.log
+  su -s /bin/sh -c 'GITFERRY_LEGACY_PROBE=injected LD_PRELOAD=/tmp/legacy-uname.so       strace -f -qq -e trace=getrandom,openat,renameat2       -e inject=getrandom:error=ENOSYS -e inject=renameat2:error=ENOSYS       -o /tmp/native-trace.log /bin/sh /lab/smoke.sh' gitferry
+  grep -m1 -E 'getrandom.*ENOSYS.*INJECTED' /tmp/native-trace.log
+  grep -m1 '"/dev/urandom"' /tmp/native-trace.log
+  grep -m1 -E 'renameat2.*ENOSYS.*INJECTED' /tmp/native-trace.log
   ;;
 *) exit 2 ;;
 esac
