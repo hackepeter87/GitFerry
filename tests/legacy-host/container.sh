@@ -33,6 +33,25 @@ compat)
   grep -m1 -E 'getrandom.*ENOSYS.*INJECTED' /tmp/native-trace.log
   grep -m1 '"/dev/urandom"' /tmp/native-trace.log
   grep -m1 -E 'renameat2.*ENOSYS.*INJECTED' /tmp/native-trace.log
+  su -s /bin/sh -c '
+    set -eu
+    cd /tmp
+    timeout 10 git init -q entropy-test
+    printf "synthetic content\n" > entropy-test/probe
+    if GITFERRY_LEGACY_ENTROPY_DENIED=1 LD_PRELOAD=/tmp/legacy-uname.so \
+       timeout 10 git -C entropy-test add probe > /tmp/entropy.log 2>&1; then
+      echo "Git accepted denied entropy" >&2
+      exit 1
+    else
+      result=$?
+      test "$result" -ne 124
+      test "$result" -ne 137
+    fi
+    grep -q "unable to get random bytes for temporary file.*Permission denied" /tmp/entropy.log
+    entries=$(git -C entropy-test ls-files)
+    test -z "$entries"
+    printf "%s\n" "Git refused unavailable entropy without indexing the file"
+  ' gitferry
   ;;
 *) exit 2 ;;
 esac

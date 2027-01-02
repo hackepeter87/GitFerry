@@ -222,5 +222,5 @@ that any DSM release or Synology model is supported. Use the compatibility image
 only after checking the actual intended host. Keep TLS verification enabled.
 Check the Gitea server separately if it also runs Git on the older NAS.
 
-The simulated compatibility probe also replaces the disposable container's entropy device with
-an unreadable fixture and requires an explicit Git failure before indexing its synthetic file.
+The compatibility test uses a test-only interposer to deny Git access to `/dev/urandom` in the
+synthetic failure case. It requires an explicit error and an unchanged index.
