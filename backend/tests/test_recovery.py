@@ -182,6 +182,11 @@ def test_signed_package_and_redundant_zip_are_restored_with_local_ownership(tmp_
     )
     assert ownership and ownership[1:] == uploads._database_identity()
     assert uploads.resume("managed")["package_digest"] == receipt["package_digest"]
+    from gitferry.recovery_hold import activate_restored_runtime
+
+    assert _upload(uploads, archive, "additional-verified")["status"] == "ready"
+    activate_restored_runtime(restored.state_database)
+    assert not restore_is_held(restored.state_database)
     with restored_state.transaction() as connection:
         connection.execute("UPDATE package_uploads SET updated_at='2000-01-01T00:00:00Z'")
     assert StorageRetention(uploads).release_ready_archive("managed")["status"] == "released"
