@@ -36,13 +36,20 @@ def test_ci_keeps_stable_required_check_contexts() -> None:
         "make test",
         "make test-browser",
         "make container-build",
+        "image_id=$(docker image inspect --format '{{.Id}}' gitferry:dev)\n"
+        "printf 'Built image ID: %s\\n' \"$image_id\"\n"
+        'tests/legacy-host/preflight.sh "$image_id"\n',
     ]
 
     steps = jobs["quality"]["steps"]
     by_name = {step["name"]: step for step in steps}
     browser = by_name["Run browser authentication tests"]
     diagnostics = by_name["Upload browser diagnostics"]
+    preflight = by_name["Run legacy host preflight on built image"]
     assert browser["timeout-minutes"] == 10
+    assert preflight["timeout-minutes"] == 3
+    assert "if" not in preflight
+    assert "continue-on-error" not in preflight
     assert diagnostics["if"] == "failure()"
     assert diagnostics["with"]["path"] == "frontend/test-results/"
     assert diagnostics["with"]["retention-days"] == 14
