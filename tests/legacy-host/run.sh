@@ -33,8 +33,13 @@ docker run --rm --pull never --network none --read-only --cap-drop ALL \
     if timeout 10 git -C /tmp/entropy-test add probe > /tmp/entropy.log 2>&1; then
       echo "Git accepted unavailable entropy" >&2
       exit 1
+    else
+      result=$?
+      test "$result" -ne 124
+      test "$result" -ne 137
     fi
     grep -q "unable to get random bytes for temporary file" /tmp/entropy.log
-    test -z "$(git -C /tmp/entropy-test ls-files)"
+    entries=$(git -C /tmp/entropy-test ls-files)
+    test -z "$entries"
     printf "%s\n" "Git refused unavailable entropy without indexing the file"
   '
