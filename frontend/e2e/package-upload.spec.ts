@@ -51,15 +51,17 @@ test("reloads with GET only and shows ready files-only scope", async ({ page }) 
 
 test("resumes failed validation with the same ID and displays server conflict", async ({ page }) => {
   const failed = { ...ready, upload_id: "upload-failed", status: "failed", summary: null, error_code: "archive-conflict" };
-  let resumed = false;
-  await page.route("**/api/v1/package-uploads/upload-failed", async (route) => { await route.fulfill({ json: resumed ? { ...ready, upload_id: "upload-failed" } : failed }); });
-  await page.route("**/api/v1/package-uploads/upload-failed/resume", async (route) => { resumed = true; await route.fulfill({ status: 409, json: { error: { code: "upload_conflict", message: "archive-conflict" } } }); });
+  const message = "Upload conflicts with saved evidence or is incomplete";
+  await page.route("**/api/v1/package-uploads/upload-failed", (route) => route.fulfill({ json: failed }));
+  await page.route("**/api/v1/package-uploads/upload-failed/resume", (route) => {
+    expect(route.request().method()).toBe("POST");
+    return route.fulfill({ status: 409, json: { error: { code: "upload_conflict", message } } });
+  });
   await open(page, [failed]);
   await page.getByRole("button", { name: /upload-failed/ }).click();
-  await expect(page.getByRole("alert").first()).toContainText("archive-conflict");
+  await expect(page.getByRole("alert").filter({ hasText: "archive-conflict" })).toBeVisible();
   await page.getByRole("button", { name: "Restart validation" }).click();
-  await expect(page.getByRole("alert").first()).toContainText("archive-conflict");
-  expect(resumed).toBe(true);
+  await expect(page.getByRole("alert").filter({ hasText: message })).toBeVisible();
 });
 
 test("shows cancellation and restarts validation from the retained archive", async ({ page }) => {
