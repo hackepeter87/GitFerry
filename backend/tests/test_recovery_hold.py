@@ -159,22 +159,36 @@ def test_activation_missing_runtime_volume_fails_without_creating_it(tmp_path: P
 
 
 def test_corrupt_database_cli_failure_is_generic_json(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from gitferry.cli import main
 
-    database = _paths(tmp_path).state_database
-    database.parent.mkdir(mode=0o700)
+    paths = _paths(tmp_path)
+    initialize_runtime(paths)
+    database = paths.state_database
     database.write_bytes(b"not a sqlite database")
-    database.chmod(0o600)
-
-    assert main(["recovery", "activate", "--database", str(database), "--confirm"]) == 2
+    monkeypatch.setenv("GITFERRY_PACKAGE_DIR", str(paths.package_directory))
+    monkeypatch.setenv("GITFERRY_WORK_DIR", str(paths.work_directory))
+    monkeypatch.delenv("GITFERRY_DATA_MOUNT", raising=False)
+    output_path = tmp_path / "backup"
+    assert (
+        main(
+            [
+                "recovery",
+                "backup",
+                "--database",
+                str(database),
+                "--output",
+                str(output_path),
+                "--confirm",
+            ]
+        )
+        == 2
+    )
     output = capsys.readouterr().out
-    assert json.loads(output) == {
-        "status": "failed",
-        "error": "recovery operation failed",
-    }
+    assert json.loads(output) == {"status": "failed", "error": "recovery operation failed"}
     assert str(tmp_path) not in output
+    assert not output_path.exists()
 
 
 def test_activation_keeps_hold_until_enabled_profile_reference_is_available(tmp_path, monkeypatch):
@@ -202,3 +216,18 @@ def test_activation_keeps_hold_until_enabled_profile_reference_is_available(tmp_
     token.chmod(0o600)
     activate_restored_runtime(database)
     assert not restore_is_held(database)
+
+
+def test_activation_keeps_hold_on_unsafe_existing_storage_mode(tmp_path, monkeypatch):
+    root = tmp_path / "restored"
+    database = root / "state/gitferry.sqlite3"
+    paths = RuntimePaths(database, root / "packages", root / "work")
+    initialize_runtime(paths)
+    create_restore_hold(database)
+    paths.work_directory.chmod(0o755)
+    monkeypatch.setenv("GITFERRY_PACKAGE_DIR", str(paths.package_directory))
+    monkeypatch.setenv("GITFERRY_WORK_DIR", str(paths.work_directory))
+    monkeypatch.delenv("GITFERRY_DATA_MOUNT", raising=False)
+    with pytest.raises(RestoreHoldError, match="validation failed"):
+        activate_restored_runtime(database)
+    assert restore_is_held(database)

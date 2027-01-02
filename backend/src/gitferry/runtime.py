@@ -231,10 +231,14 @@ def _ensure_private_writable_directory(path: Path) -> None:
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError as exc:
         raise RuntimeStorageError("required storage directory cannot be created") from exc
-    if not path.is_dir():
-        raise RuntimeStorageError("required storage path is not a directory")
     if not existed:
         path.chmod(0o700)
+    _check_private_writable_directory(path)
+
+
+def _check_private_writable_directory(path: Path) -> None:
+    if not path.is_dir():
+        raise RuntimeStorageError("required storage path is not a directory")
     mode = stat.S_IMODE(path.stat().st_mode)
     if mode & 0o077:
         raise RuntimeStorageError("required storage directory permissions must be 0700")

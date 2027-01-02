@@ -390,7 +390,9 @@ def test_backup_keeps_owned_archive_after_link_publication_interrupt(tmp_path: P
     assert staged.samefile(published)
 
 
-def test_published_export_zip_is_preserved_when_delivery_is_failed(tmp_path: Path) -> None:
+def test_published_export_zip_is_preserved_and_required_until_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from gitferry.application_package import write_package
     from test_application_package import with_metadata
 
@@ -420,4 +422,18 @@ def test_published_export_zip_is_preserved_when_delivery_is_failed(tmp_path: Pat
     backup = tmp_path / "backup"
     create_backup(paths, backup)
     restore_backup(backup, tmp_path / "restored")
-    assert (tmp_path / "restored/work/.downloads/failed-export/package.zip").read_bytes() == raw
+    from gitferry.recovery_hold import RestoreHoldError, activate_restored_runtime
+
+    restored = _paths(tmp_path / "restored")
+    receipt = restored.work_directory / ".downloads/failed-export/package.zip"
+    assert receipt.read_bytes() == raw
+    receipt.unlink()
+    monkeypatch.setenv("GITFERRY_PACKAGE_DIR", str(restored.package_directory))
+    monkeypatch.setenv("GITFERRY_WORK_DIR", str(restored.work_directory))
+    monkeypatch.delenv("GITFERRY_DATA_MOUNT", raising=False)
+    with pytest.raises(RestoreHoldError, match="validation failed"):
+        activate_restored_runtime(restored.state_database)
+    assert restore_is_held(restored.state_database)
+    receipt.write_bytes(raw)
+    activate_restored_runtime(restored.state_database)
+    assert not restore_is_held(restored.state_database)

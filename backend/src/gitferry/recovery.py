@@ -683,10 +683,24 @@ def _rebind_local_upload_ownership(
         )
 
 
-def validate_restored_files(state: StateStore, paths: RuntimePaths) -> None:
+def _activation_inventory_path(database: Path) -> Path:
+    return database.with_name(database.name + ".restore-inventory.json")
+
+
+def validate_restored_files(
+    state: StateStore, paths: RuntimePaths, *, inventory_digest: str | None = None
+) -> None:
     """Check the operator's restored mounts without writing missing recovery evidence."""
     inventory = _Inventory()
     inventory.load(state, paths)
+    if inventory_digest is not None:
+        raw = _file_bytes(_activation_inventory_path(paths.state_database), _MAX_MANIFEST)
+        if hashlib.sha256(raw).hexdigest() != inventory_digest:
+            raise RecoveryError("restore activation inventory digest changed")
+        required = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
+        actual = {name: list(facts) for name, (_, facts) in inventory.files.items()}
+        if required != actual:
+            raise RecoveryError("restored mount does not contain the accepted recovery evidence")
     for name, (source, expected) in inventory.files.items():
         if (
             name.startswith("work/")
@@ -716,7 +730,13 @@ def restore_backup(backup: Path, output: Path) -> dict[str, Any]:
         }:
             raise RecoveryError("backup inventory does not match the saved state")
         _rebind_local_upload_ownership(state, paths, inventory.uploads)
-        create_restore_hold(paths.state_database)
+        activation_inventory = canonical_json(
+            {name: facts for name, facts in files.items() if name != _DATABASE}
+        ).encode("utf-8")
+        _write_control(_activation_inventory_path(paths.state_database), activation_inventory)
+        create_restore_hold(
+            paths.state_database, inventory_digest=hashlib.sha256(activation_inventory).hexdigest()
+        )
         result = _report(document, state, "restored")
         _seal_database(paths.state_database)
         return {**result, "activation_required": True}

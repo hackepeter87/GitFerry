@@ -24,7 +24,8 @@ gitferry recovery backup --output /secure/location/gitferry-backup --confirm
 ## Restore into a fresh root
 
 Restore to a new, empty root. The resulting layout is `state/gitferry.sqlite3`,
-`state/gitferry.sqlite3.restore-hold`, `packages/`, and `work/` under that root. The persistent hold
+the restore hold and its inventory alongside the database, and sibling `packages/` and `work/`
+under that root. The persistent hold
 prevents automatic background work from starting before an operator reviews the restored runtime.
 
 ```sh
@@ -66,27 +67,37 @@ does not merge state, change the database schema direction, or start runtime wor
 ## OCI deployment and rollback
 
 Use the accepted image by digest. Stop the service and run the backup command in a disposable,
-network-disabled container with the same state, package, and work mounts and a separate writable
-backup mount. Keep the service UID's existing storage permissions. For example, with the three
-named volumes from the installation and a bind mount owned by UID 10001:
+network-disabled container. Reference Compose uses one named volume at `/var/lib/gitferry`.
+Find that volume from the stopped service container. The separate backup bind directory must
+be writable by the runtime UID (10001 in the reference image).
 
 ```sh
-docker run --rm --network none \
-  --mount type=volume,source=gitferry-state,target=/var/lib/gitferry/state \
-  --mount type=volume,source=gitferry-packages,target=/var/lib/gitferry/packages \
-  --mount type=volume,source=gitferry-work,target=/var/lib/gitferry/work \
+docker compose -f deploy/compose.yaml stop gitferry
+service_id=$(docker compose -f deploy/compose.yaml ps -aq gitferry)
+data_volume=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/gitferry"}}{{.Name}}{{end}}{{end}}' "$service_id")
+test -n "$data_volume" && docker run --rm --network none \
+  --mount "type=volume,source=$data_volume,target=/var/lib/gitferry" \
   --mount type=bind,source=/srv/gitferry-backups,target=/backup \
   --entrypoint gitferry "$IMAGE" recovery backup --output /backup/before-upgrade --confirm
 ```
 
-Restore with the intended new image and `--network none`. Mount the verified backup directory
-read-only, and mount a fresh writable parent at `/restore`. Run `recovery restore --backup /backup
---output /restore/runtime --confirm`, using the actual backup mount. Mount the resulting three
-sibling directories at the respective application paths. The restored database and its hold use
-the standard Compose filename `gitferry.sqlite3`. When selecting a different database path, set
-`GITFERRY_STATE_DB` explicitly and keep the hold beside the database with the same basename. Apply the local deployment configuration,
-credential references, CA and signer mounts independently. Check `/readyz`, then activate and
-restart only after reviewing the retained operations and external prerequisites.
+Restore with the intended new image. Mount the backup set read-only and an existing writable
+scratch parent at `/restore`. Keep the old Compose volume intact.
+
+```sh
+docker run --rm --network none \
+  --mount type=bind,source=/srv/gitferry-backups/before-upgrade,target=/backup,readonly \
+  --mount type=bind,source=/srv/gitferry-restore,target=/restore \
+  --entrypoint gitferry "$NEW_IMAGE" recovery restore \
+  --backup /backup --output /restore/runtime --confirm
+```
+
+Mount `/srv/gitferry-restore/runtime` at `/var/lib/gitferry` in the candidate deployment.
+For reference Compose, override the service mount with a bind at the same container path, using
+a separate candidate project and an available loopback port. The restored database uses the
+standard filename `gitferry.sqlite3`. If you change `GITFERRY_STATE_DB`, keep the database and
+its restore sidecars together under the same basename. Apply credential, CA and signer mounts
+independently. Check `/readyz`, then activate and restart after reviewing retained operations.
 
 Failed migration or validation leaves the old deployment and its volumes available. Roll back by
 stopping the candidate and returning to the preserved old image and volumes, after checking any
