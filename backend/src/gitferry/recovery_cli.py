@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from gitferry.recovery import RecoveryError, create_backup, restore_backup
+from gitferry.recovery import create_backup, restore_backup
 from gitferry.recovery_hold import (
-    RestoreHoldError,
     activate_restored_runtime,
     restore_is_held,
 )
-from gitferry.runtime import RuntimePaths
+from gitferry.runtime import RuntimePaths, _validate_existing_database
 
 
 def configure(parser: argparse.ArgumentParser) -> None:
@@ -52,9 +52,10 @@ def execute(args: argparse.Namespace) -> int:
             activate_restored_runtime(args.database)
             _result({"status": "activated"})
         else:
+            _validate_existing_database(args.database)
             _result({"status": "ok", "restoreHeld": restore_is_held(args.database)})
         return 0
-    except (OSError, ValueError, RecoveryError, RestoreHoldError, RuntimeError):
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
         return _failure()
 
 

@@ -142,7 +142,7 @@ def _schema_signature(connection: sqlite3.Connection) -> SchemaSignature:
         str(row[0])
         for row in connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' "
-            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            "AND name NOT GLOB 'sqlite_*' ORDER BY name"
         )
     )
     signature: list[
@@ -232,7 +232,7 @@ class StateStore:
                     str(row[0])
                     for row in connection.execute(
                         "SELECT name FROM sqlite_master WHERE type = 'table' "
-                        "AND name NOT LIKE 'sqlite_%'"
+                        "AND name NOT GLOB 'sqlite_*'"
                     )
                 }
                 if existing:

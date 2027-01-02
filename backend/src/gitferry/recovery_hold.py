@@ -6,12 +6,15 @@ import os
 import stat
 from pathlib import Path
 
+from gitferry.connection_probe import LocalReferences
 from gitferry.operations import acquire_database_lock, release_writer_lock
 from gitferry.runtime import (
     RuntimePaths,
     _validate_existing_database,
-    initialize_runtime,
+    _validate_path_contract,
+    validate_data_mount,
 )
+from gitferry.state_store import StateStore
 
 _HOLD_MAGIC = b"GITFERRY RESTORE HOLD v1\n"
 
@@ -118,8 +121,31 @@ def activate_restored_runtime(database: Path) -> None:
             environment_paths.work_directory
             if os.environ.get("GITFERRY_WORK_DIR")
             else root / "work",
+            environment_paths.data_mount,
         )
-        initialize_runtime(paths)
+        _validate_path_contract(paths)
+        validate_data_mount(paths)
+        if not all(
+            directory.is_dir()
+            for directory in (
+                paths.state_database.parent,
+                paths.package_directory,
+                paths.work_directory,
+            )
+        ):
+            raise RestoreHoldError("restored runtime storage is unavailable")
+        state = StateStore(database)
+        state.validate_integrity()
+        from gitferry.recovery import validate_restored_files
+
+        validate_restored_files(state, paths)
+        references = LocalReferences()
+        with state.read_connection() as connection:
+            for token, ca in connection.execute(
+                "SELECT DISTINCT credential_ref,ca_ref FROM connection_profiles WHERE enabled=1"
+            ):
+                references.token(token)
+                references.tls(ca)
         hold.unlink()
         _sync_directory(hold.parent)
     except RestoreHoldError:

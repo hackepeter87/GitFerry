@@ -288,7 +288,7 @@ def backup_restore_check() -> dict[str, Any]:
     for path in (state_dir, packages, work):
         path.mkdir(parents=True, mode=0o700)
         path.chmod(0o700)
-    live_database = state_dir / "state.sqlite3"
+    live_database = state_dir / "gitferry.sqlite3"
     with sqlite3.connect(DATABASE) as source, sqlite3.connect(live_database) as target:
         source.backup(target)
     shutil.copytree(ROOT / "packages", packages, dirs_exist_ok=True)
@@ -325,7 +325,7 @@ def backup_restore_check() -> dict[str, Any]:
     original_state = table_state(live_database)
     backup_result = create_backup(RuntimePaths(live_database, packages, work), archive)
     restored_result = restore_backup(archive, restored)
-    restored_database = restored / "state" / "state.sqlite3"
+    restored_database = restored / "state" / "gitferry.sqlite3"
     paths_exist = (
         restored_database.is_file()
         and (restored / "packages").is_dir()

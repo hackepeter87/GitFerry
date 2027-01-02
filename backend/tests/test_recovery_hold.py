@@ -15,14 +15,14 @@ from gitferry.state_migrations import SCHEMA_VERSION
 
 
 def _paths(root: Path) -> RuntimePaths:
-    return RuntimePaths(root / "state" / "state.sqlite3", root / "packages", root / "work")
+    return RuntimePaths(root / "state" / "gitferry.sqlite3", root / "packages", root / "work")
 
 
 def test_restore_hold_is_private_persistent_and_corruption_fails_closed(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     initialize_runtime(paths)
     create_restore_hold(paths.state_database)
-    hold = paths.state_database.with_name("state.sqlite3.restore-hold")
+    hold = paths.state_database.with_name("gitferry.sqlite3.restore-hold")
 
     assert restore_is_held(paths.state_database)
     assert hold.stat().st_mode & 0o777 == 0o600
@@ -142,4 +142,63 @@ def test_recovery_cli_backup_and_restore_holds_fresh_runtime(
     restore_report = json.loads(capsys.readouterr().out)
     assert restore_report["status"] == "restored"
     assert restore_report["activation_required"] is True
-    assert restore_is_held(restored / "state" / "state.sqlite3")
+    assert restore_is_held(restored / "state" / "gitferry.sqlite3")
+
+
+def test_activation_missing_runtime_volume_fails_without_creating_it(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    initialize_runtime(paths)
+    create_restore_hold(paths.state_database)
+    paths.work_directory.rmdir()
+
+    with pytest.raises(RestoreHoldError):
+        activate_restored_runtime(paths.state_database)
+
+    assert not paths.work_directory.exists()
+    assert restore_is_held(paths.state_database)
+
+
+def test_corrupt_database_cli_failure_is_generic_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from gitferry.cli import main
+
+    database = _paths(tmp_path).state_database
+    database.parent.mkdir(mode=0o700)
+    database.write_bytes(b"not a sqlite database")
+    database.chmod(0o600)
+
+    assert main(["recovery", "activate", "--database", str(database), "--confirm"]) == 2
+    output = capsys.readouterr().out
+    assert json.loads(output) == {
+        "status": "failed",
+        "error": "recovery operation failed",
+    }
+    assert str(tmp_path) not in output
+
+
+def test_activation_keeps_hold_until_enabled_profile_reference_is_available(tmp_path, monkeypatch):
+    from gitferry.connection_profiles import ConnectionProfile, ProfileService
+
+    root = tmp_path / "restored"
+    database = root / "state/gitferry.sqlite3"
+    paths = RuntimePaths(database, root / "packages", root / "work")
+    state = initialize_runtime(paths).store
+    create_restore_hold(database)
+    ProfileService(state).create(
+        ConnectionProfile("gitea", "Gitea", "https://gitea.invalid", "install", "synthetic-token")
+    )
+    credentials = tmp_path / "secrets"
+    credentials.mkdir(mode=0o700)
+    monkeypatch.setenv("GITFERRY_SECRET_DIR", str(credentials))
+    monkeypatch.setenv("GITFERRY_PACKAGE_DIR", str(paths.package_directory))
+    monkeypatch.setenv("GITFERRY_WORK_DIR", str(paths.work_directory))
+    monkeypatch.delenv("GITFERRY_DATA_MOUNT", raising=False)
+    with pytest.raises(RestoreHoldError, match="validation failed"):
+        activate_restored_runtime(database)
+    assert restore_is_held(database)
+    token = credentials / "synthetic-token"
+    token.write_text("synthetic-test-token\n")
+    token.chmod(0o600)
+    activate_restored_runtime(database)
+    assert not restore_is_held(database)

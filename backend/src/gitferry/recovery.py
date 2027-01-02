@@ -38,7 +38,7 @@ from gitferry.state_migrations import SCHEMA_VERSION
 from gitferry.state_store import StateStore, _apply_migrations, _schema_signature
 
 _FORMAT = "gitferry.local-backup"
-_DATABASE = "state/state.sqlite3"
+_DATABASE = "state/gitferry.sqlite3"
 _ROOTS = ("state", "packages", "work")
 _MANIFEST = "backup.json"
 _DIGEST = "backup.json.sha256"
@@ -46,6 +46,7 @@ _MAX_MANIFEST = 32 * 1024**2
 _MAX_FILES = 100_000
 _MARGIN = 256 * 1024**2
 _CHUNK = 1024**2
+_APP_VERSION = re.compile(r"(\d{1,8})\.(\d{1,8})\.(\d{1,8})(?:rc(\d{1,8}))?\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _OPEN_READ = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
@@ -82,7 +83,7 @@ def _structure(connection: sqlite3.Connection) -> tuple[Any, ...]:
         tuple(row)
         for row in connection.execute(
             "SELECT type,name,tbl_name,sql FROM sqlite_schema "
-            "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+            "WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name"
         )
     )
     return objects, _schema_signature(connection)
@@ -120,10 +121,10 @@ def _seal_database(database: Path) -> None:
         os.fsync(stream.fileno())
 
 
-def _regular_file(path: Path) -> os.stat_result:
+def _regular_file(path: Path, *, links: int = 1) -> os.stat_result:
     _reject_symlink_components(path)
     result = path.lstat()
-    if not stat.S_ISREG(result.st_mode) or result.st_nlink != 1:
+    if not stat.S_ISREG(result.st_mode) or result.st_nlink != links:
         raise RecoveryError("backup member is not an independent regular file")
     return result
 
@@ -139,8 +140,10 @@ def _file_bytes(path: Path, limit: int) -> bytes:
     return data
 
 
-def _transfer_file(source: Path, target: Path | None, expected_size: int) -> tuple[int, str]:
-    prior = _regular_file(source)
+def _transfer_file(
+    source: Path, target: Path | None, expected_size: int, *, alias: Path | None = None
+) -> tuple[int, str]:
+    prior = _archive_file_stat(source, alias)
     if prior.st_size != expected_size:
         raise RecoveryError("backup file size changed")
     if target is not None:
@@ -211,20 +214,40 @@ def _fresh_tree(output: Path) -> Iterator[Path]:
         _sync_directory(output.parent)
 
 
+def _archive_file_stat(path: Path, alias: Path | None) -> os.stat_result:
+    if alias is None:
+        return _regular_file(path)
+    observed = _regular_file(path, links=2)
+    paired = _regular_file(alias, links=2)
+    if (observed.st_dev, observed.st_ino) != (paired.st_dev, paired.st_ino):
+        raise RecoveryError("known archive publication aliases do not match")
+    return observed
+
+
 def _confirmed_archive(
-    directory: Path, candidates: tuple[str, ...], expected_size: int, digest: str
-) -> tuple[Path, tuple[int, str]]:
+    directory: Path,
+    names: tuple[str, ...],
+    expected_size: int,
+    digest: str,
+    *,
+    allowed_alias: str | None,
+) -> tuple[Path, Path | None]:
     selected = next(
         (
             directory / name
-            for name in candidates
+            for name in names
             if (directory / name).exists() or (directory / name).is_symlink()
         ),
         None,
     )
-    if selected is None or _regular_file(selected).st_size != expected_size:
+    if selected is None or not isinstance(digest, str) or _SHA256.fullmatch(digest) is None:
         raise RecoveryError("registered recovery archive is missing or changed")
-    return selected, (expected_size, digest)
+    alias = None
+    if allowed_alias is not None and selected.name == names[0] and selected.lstat().st_nlink == 2:
+        alias = directory / allowed_alias
+    if _archive_file_stat(selected, alias).st_size != expected_size:
+        raise RecoveryError("registered recovery archive is missing or changed")
+    return selected, alias
 
 
 class _Inventory:
@@ -232,6 +255,24 @@ class _Inventory:
         self.files: dict[str, tuple[Path, tuple[int, str]]] = {}
         self.packages: dict[str, str] = {}
         self.uploads: set[str] = set()
+        self.aliases: dict[str, Path] = {}
+
+    def archive(
+        self,
+        member: str,
+        directory: Path,
+        names: tuple[str, ...],
+        size: int,
+        digest: str,
+        *,
+        allowed_alias: str | None,
+    ) -> None:
+        source, alias = _confirmed_archive(
+            directory, names, size, digest, allowed_alias=allowed_alias
+        )
+        self.files[member] = source, (size, digest)
+        if alias is not None:
+            self.aliases[member] = alias
 
     def package(self, reference: str, digest: str) -> None:
         _identifier(reference)
@@ -283,24 +324,36 @@ class _Inventory:
                 elif canonical.exists() or canonical.is_symlink():
                     self.package(reference, row["candidate_digest"])
             for row in connection.execute(
-                "SELECT export_id,status,candidate_digest,archive_sha256,archive_size "
-                "FROM source_export_deliveries WHERE status='ready' OR publish_started=1"
+                "SELECT export_id,status,publish_started,candidate_digest,"
+                "archive_sha256,archive_size "
+                "FROM source_export_deliveries WHERE status='ready' OR publish_started=1 "
+                "OR (candidate_digest IS NOT NULL AND archive_size IS NOT NULL)"
             ):
                 reference = row["export_id"]
                 _identifier(reference)
+                directory = paths.work_directory / ".downloads" / reference
+                final_archive = directory / "package.zip"
+                if (
+                    row["status"] != "ready"
+                    and not row["publish_started"]
+                    and not final_archive.exists()
+                    and not final_archive.is_symlink()
+                ):
+                    continue
                 names = (
-                    ("package.zip",)
-                    if row["status"] == "ready"
-                    else ("package.zip", "candidate.zip")
+                    ("package.zip", "candidate.zip") if row["publish_started"] else ("package.zip",)
                 )
-                self.files[f"work/.downloads/{reference}/package.zip"] = _confirmed_archive(
-                    paths.work_directory / ".downloads" / reference,
+                self.archive(
+                    f"work/.downloads/{reference}/package.zip",
+                    directory,
                     names,
                     row["archive_size"],
                     row["archive_sha256"] or row["candidate_digest"],
+                    allowed_alias="candidate.zip",
                 )
             for row in connection.execute(
                 "SELECT u.upload_id,u.archive_size,u.archive_sha256,u.status,"
+                "u.staging_token,u.staging_db_device,u.staging_db_inode,"
                 "r.archive_sha256 AS release_digest FROM package_uploads u "
                 "LEFT JOIN upload_archive_releases r ON r.upload_id=u.upload_id "
                 "WHERE u.archive_sha256 IS NOT NULL"
@@ -314,11 +367,26 @@ class _Inventory:
                     archive = directory / "archive.zip"
                     if not archive.exists() and not archive.is_symlink():
                         continue
-                self.files[f"work/.uploads/{reference}/archive.zip"] = _confirmed_archive(
+                alias = None
+                archive = directory / "archive.zip"
+                if archive.exists() and archive.lstat().st_nlink == 2:
+                    _reject_symlink_components(directory)
+                    database_info = _regular_file(paths.state_database)
+                    owner = (row["staging_token"], database_info.st_dev, database_info.st_ino)
+                    if (
+                        owner[0] is not None
+                        and owner[1:] == (row["staging_db_device"], row["staging_db_inode"])
+                        and PackageUploads._read_staging_token(directory / ".incoming.owner")
+                        == owner
+                    ):
+                        alias = INCOMING_PART_NAME
+                self.archive(
+                    f"work/.uploads/{reference}/archive.zip",
                     directory,
                     ("archive.zip", INCOMING_PART_NAME, LEGACY_INCOMING_PART_NAME),
                     row["archive_size"],
                     row["archive_sha256"],
+                    allowed_alias=alias,
                 )
                 self.uploads.add(reference)
         for reference, digest in self.packages.items():
@@ -379,6 +447,14 @@ def _member_names(files: Mapping[str, tuple[int, str]]) -> set[str]:
     return directories
 
 
+def _version_order(value: str) -> tuple[int, int, int, bool, int]:
+    match = _APP_VERSION.fullmatch(value)
+    if match is None:
+        raise RecoveryError("unsupported backup application version")
+    major, minor, patch, candidate = match.groups()
+    return int(major), int(minor), int(patch), candidate is None, int(candidate or 0)
+
+
 def _read_manifest(root: Path) -> tuple[dict[str, Any], dict[str, tuple[int, str]]]:
     _reject_symlink_components(root)
     if not root.is_dir():
@@ -417,6 +493,8 @@ def _read_manifest(root: Path) -> tuple[dict[str, Any], dict[str, tuple[int, str
         or not isinstance(document["files"], dict)
     ):
         raise RecoveryError("unsupported backup manifest or database schema")
+    if _version_order(document["gitferry_version"]) > _version_order(__version__):
+        raise RecoveryError("backup requires a newer application version")
     files: dict[str, tuple[int, str]] = {}
     for name, evidence in document["files"].items():
         if (
@@ -548,7 +626,12 @@ def create_backup(paths: RuntimePaths, output: Path) -> dict[str, Any]:
             _member_names(files)
             _check_capacity(stage, sum(facts[0] for _, facts in inventory.files.values()))
             for name, (source, facts) in sorted(inventory.files.items()):
-                if _transfer_file(source, stage / name, facts[0]) != facts:
+                if (
+                    _transfer_file(
+                        source, stage / name, facts[0], alias=inventory.aliases.get(name)
+                    )
+                    != facts
+                ):
                     raise RecoveryError("registered backup bytes failed digest verification")
             document = {
                 "format": _FORMAT,
@@ -598,6 +681,19 @@ def _rebind_local_upload_ownership(
         connection.execute(
             "UPDATE auth_sessions SET revoked_at=? WHERE revoked_at IS NULL", (now(),)
         )
+
+
+def validate_restored_files(state: StateStore, paths: RuntimePaths) -> None:
+    """Check the operator's restored mounts without writing missing recovery evidence."""
+    inventory = _Inventory()
+    inventory.load(state, paths)
+    for name, (source, expected) in inventory.files.items():
+        if (
+            name.startswith("work/")
+            and _transfer_file(source, None, expected[0], alias=inventory.aliases.get(name))
+            != expected
+        ):
+            raise RecoveryError("restored archive digest does not match the saved receipt")
 
 
 def restore_backup(backup: Path, output: Path) -> dict[str, Any]:

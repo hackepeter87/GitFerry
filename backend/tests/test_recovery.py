@@ -26,7 +26,7 @@ from test_state_store import register_instances
 
 
 def _paths(root: Path) -> RuntimePaths:
-    return RuntimePaths(root / "state/state.sqlite3", root / "packages", root / "work")
+    return RuntimePaths(root / "state/gitferry.sqlite3", root / "packages", root / "work")
 
 
 def _qualified_state(tmp_path: Path):
@@ -115,11 +115,13 @@ def test_wal_snapshot_restores_domain_state_and_halts_unknown_replay(tmp_path: P
         keep_wal.execute("BEGIN")
         keep_wal.execute("SELECT 1 FROM realms").fetchall()
         live.register_realm("wal-realm", "Committed from WAL", "wal-commit")
-        assert paths.state_database.with_name("state.sqlite3-wal").stat().st_size > 0
+        assert paths.state_database.with_name("gitferry.sqlite3-wal").stat().st_size > 0
         result = create_backup(paths, snapshot)
     assert result["operation_counts"] == {"confirmed": 1, "outcome_unknown": 1}
-    assert sorted(p.name for p in (snapshot / "state").iterdir()) == ["state.sqlite3"]
-    assert b"outside-backup-synthetic-secret" not in (snapshot / "state/state.sqlite3").read_bytes()
+    assert sorted(p.name for p in (snapshot / "state").iterdir()) == ["gitferry.sqlite3"]
+    assert (
+        b"outside-backup-synthetic-secret" not in (snapshot / "state/gitferry.sqlite3").read_bytes()
+    )
     report = restore_backup(snapshot, restored)
     assert report["activation_required"] and report["backup_id"] == result["backup_id"]
     target = _paths(restored)
@@ -216,6 +218,7 @@ def _rewrite_manifest(snapshot: Path, transform) -> None:
         "hardlink",
         "traversal",
         "future",
+        "newer-app",
         "duplicate",
         "occupied",
         "no-space",
@@ -226,7 +229,7 @@ def test_corrupt_or_unsafe_backup_never_publishes_restored_state(tmp_path, monke
     initialize_runtime(paths)
     snapshot, output = tmp_path / "snapshot", tmp_path / "output"
     create_backup(paths, snapshot)
-    database = snapshot / "state/state.sqlite3"
+    database = snapshot / "state/gitferry.sqlite3"
     if fault == "digest":
         (snapshot / "backup.json.sha256").write_text("bad")
     elif fault == "changed":
@@ -247,6 +250,8 @@ def test_corrupt_or_unsafe_backup_never_publishes_restored_state(tmp_path, monke
         )
     elif fault == "future":
         _rewrite_manifest(snapshot, lambda doc: doc.update(database_schema=SCHEMA_VERSION + 1))
+    elif fault == "newer-app":
+        _rewrite_manifest(snapshot, lambda doc: doc.update(gitferry_version="9.0.0"))
     elif fault == "duplicate":
         path = snapshot / "backup.json"
         raw = path.read_bytes().strip()[:-1] + b', "version": 1}'
@@ -306,14 +311,14 @@ def test_self_consistent_manifest_cannot_replace_known_database_schema(tmp_path:
     initialize_runtime(paths)
     backup, output = tmp_path / "snapshot", tmp_path / "output"
     create_backup(paths, backup)
-    database = backup / "state/state.sqlite3"
+    database = backup / "state/gitferry.sqlite3"
     with closing(sqlite3.connect(database, isolation_level=None)) as connection:
-        connection.execute("CREATE TABLE unexpected_extension (item TEXT)")
+        connection.execute("CREATE TABLE sqliteextension (item TEXT)")
     contents = database.read_bytes()
     _rewrite_manifest(
         backup,
         lambda manifest: manifest["files"].update(
-            {"state/state.sqlite3": [len(contents), hashlib.sha256(contents).hexdigest()]}
+            {"state/gitferry.sqlite3": [len(contents), hashlib.sha256(contents).hexdigest()]}
         ),
     )
     with pytest.raises(RecoveryError, match="supported schema"):
@@ -340,3 +345,79 @@ def test_failed_clone_migration_leaves_original_database_and_backup_name_unused(
     assert not destination.exists()
     assert paths.state_database.read_bytes() == original
     assert not list(tmp_path.glob(".gitferry-recovery-*"))
+
+
+def test_backup_keeps_owned_archive_after_link_publication_interrupt(tmp_path: Path) -> None:
+    from gitferry.application_package import write_package
+    from gitferry.package_uploads import INCOMING_PART_NAME
+    from test_application_package import with_metadata
+
+    paths = _paths(tmp_path / "live")
+    runtime = initialize_runtime(paths)
+    source = tmp_path / "source"
+    descriptor, _ = with_metadata(source, 2)
+    write_package(source, descriptor)
+    archive = tmp_path / "legacy.zip"
+    write_package_archive(source, archive)
+    data = archive.read_bytes()
+    uploads = PackageUploads(runtime.store, paths)
+    upload_dir = paths.work_directory / ".uploads/interrupted"
+    staged, published = upload_dir / INCOMING_PART_NAME, upload_dir / "archive.zip"
+
+    def interrupted_publication() -> None:
+        os.link(staged, published)
+        raise OSError("synthetic stop after publishing the archive link")
+
+    with pytest.raises(OSError, match="after publishing"):
+        with uploads.receiving("interrupted", len(data)) as sink:
+            sink.write(data)
+            sink.finish(after_receipt_hook=interrupted_publication)
+    assert staged.samefile(published)
+    backup = tmp_path / "backup"
+    create_backup(paths, backup)
+    restored = tmp_path / "restored"
+    restore_backup(backup, restored)
+    new_paths = _paths(restored)
+    target = new_paths.work_directory / ".uploads/interrupted/archive.zip"
+    assert target.read_bytes() == data and target.stat().st_nlink == 1
+    assert not (target.parent / INCOMING_PART_NAME).exists()
+    assert (
+        PackageUploads(initialize_runtime(new_paths).store, new_paths).resume("interrupted")[
+            "status"
+        ]
+        == "ready"
+    )
+    assert staged.samefile(published)
+
+
+def test_published_export_zip_is_preserved_when_delivery_is_failed(tmp_path: Path) -> None:
+    from gitferry.application_package import write_package
+    from test_application_package import with_metadata
+
+    paths = _paths(tmp_path / "live")
+    runtime = initialize_runtime(paths)
+    source = paths.package_directory / "failed-export"
+    descriptor, _ = with_metadata(source, 2)
+    artifact = write_package(source, descriptor)
+    archive = paths.work_directory / ".downloads/failed-export/package.zip"
+    archive.parent.mkdir(parents=True, mode=0o700)
+    write_package_archive(source, archive)
+    raw = archive.read_bytes()
+    with runtime.store.transaction() as connection:
+        connection.execute(
+            "INSERT INTO source_exports "
+            "(export_id,request_hash,request_json,source_identity_json,status,package_digest,"
+            "created_at,updated_at) VALUES ('failed-export','synthetic','{}','{}','captured',?,"
+            "'2026-01-01','2026-01-01')",
+            (artifact.digest_sha256,),
+        )
+        connection.execute(
+            "INSERT INTO source_export_deliveries "
+            "(export_id,status,candidate_digest,archive_size,created_at,updated_at) "
+            "VALUES ('failed-export','failed',?,?,'2026-01-01','2026-01-01')",
+            (hashlib.sha256(raw).hexdigest(), len(raw)),
+        )
+    backup = tmp_path / "backup"
+    create_backup(paths, backup)
+    restore_backup(backup, tmp_path / "restored")
+    assert (tmp_path / "restored/work/.downloads/failed-export/package.zip").read_bytes() == raw

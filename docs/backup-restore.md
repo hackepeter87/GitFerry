@@ -23,35 +23,39 @@ gitferry recovery backup --output /secure/location/gitferry-backup --confirm
 
 ## Restore into a fresh root
 
-Restore to a new, empty root. The resulting layout is `state/state.sqlite3`,
-`state/state.sqlite3.restore-hold`, `packages/`, and `work/` under that root. The persistent hold
+Restore to a new, empty root. The resulting layout is `state/gitferry.sqlite3`,
+`state/gitferry.sqlite3.restore-hold`, `packages/`, and `work/` under that root. The persistent hold
 prevents automatic background work from starting before an operator reviews the restored runtime.
 
 ```sh
 gitferry recovery restore --backup /secure/location/gitferry-backup \
   --output /var/lib/gitferry-restored --confirm
-gitferry recovery status --database /var/lib/gitferry-restored/state/state.sqlite3
+gitferry recovery status --database /var/lib/gitferry-restored/state/gitferry.sqlite3
 ```
 
 Before activation, ensure referenced credentials, CA certificates, and signing keys are available
 at their configured locations and are valid for this runtime. Backup sets do not replace these
-external references. Users must sign in again after restore. A held runtime reports `restoreHeld: true` from `recovery status` and in the
+external references. Local package signer public keys and trust records are restored from SQLite.
+Deployment CA files and private signing keys remain separate mounts. Users must sign in again
+after restore. A held runtime reports `restoreHeld: true` from `recovery status` and in the
 managed `/readyz` response; it remains ready for administration but its background plan worker is
 not started.
 
 ## Activate
 
-Activation validates the existing database and runtime storage, then clears the hold. It requires a
+Activation verifies the existing database, mounted runtime storage, required transfer evidence
+and local credential and CA files for enabled connection profiles before clearing the hold.
+Individual transfer plans still validate their own external prerequisites. It requires a
 separate explicit confirmation. Restart the managed runtime after activation so background workers
 start against the restored state.
 
 ```sh
 gitferry recovery activate \
-  --database /var/lib/gitferry-restored/state/state.sqlite3 --confirm
+  --database /var/lib/gitferry-restored/state/gitferry.sqlite3 --confirm
 ```
 
 Activation refuses a missing or invalid hold. Managed startup refuses a corrupt or unsafe hold. Backup and restore reject invalid backup
-structure, checksum mismatches, unsafe paths, and an incompatible database before publication;
+structure, checksum mismatches, unsafe paths, and an incompatible database or newer producer version before publication;
 the success report includes schema versions, file and byte counts, saved operation counts, and
 external prerequisite counts. Verification covers control checksums, safe member paths and
 file types, exact inventory against the restored database, supported schema structure, database
@@ -78,7 +82,9 @@ docker run --rm --network none \
 Restore with the intended new image and `--network none`. Mount the verified backup directory
 read-only, and mount a fresh writable parent at `/restore`. Run `recovery restore --backup /backup
 --output /restore/runtime --confirm`, using the actual backup mount. Mount the resulting three
-sibling directories at the respective application paths. Apply the local deployment configuration,
+sibling directories at the respective application paths. The restored database and its hold use
+the standard Compose filename `gitferry.sqlite3`. When selecting a different database path, set
+`GITFERRY_STATE_DB` explicitly and keep the hold beside the database with the same basename. Apply the local deployment configuration,
 credential references, CA and signer mounts independently. Check `/readyz`, then activate and
 restart only after reviewing the retained operations and external prerequisites.
 
