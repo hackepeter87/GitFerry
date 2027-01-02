@@ -73,6 +73,7 @@ ASSERTIONS = frozenset(
         "control_repository_unchanged",
         "credentials_absent_from_state_and_report",
         "source_catalog_lists_real_organization_and_repository_without_writes",
+        "backup_restore_preserves_real_plan_state_and_replay_has_no_writes",
     }
 )
 
@@ -1188,6 +1189,25 @@ raise SystemExit(0 if clean else 1)
     assertions["credentials_absent_from_state_and_report"] = (
         docker_service_exec("gitferry-b", ["python", "-c", scan], check=False).returncode == 0
     )
+    backup_restore = worker("backup-restore-check")
+    assertions["backup_restore_preserves_real_plan_state_and_replay_has_no_writes"] = (
+        backup_restore.get("status") == "passed"
+        and backup_restore.get("backup_status") == "backed_up"
+        and backup_restore.get("restore_status") == "restored"
+        and backup_restore.get("activation_required") is True
+        and backup_restore.get("paths_exist") is True
+        and backup_restore.get("held_before_activation") is True
+        and backup_restore.get("held_ready_status") is True
+        and backup_restore.get("held_status_no_remote_writes") is True
+        and backup_restore.get("state_preserved") is True
+        and backup_restore.get("confirmed_operations", 0) > 0
+        and backup_restore.get("outcome_unknown_operations", 0) > 0
+        and backup_restore.get("same_id_replay_confirmed") is True
+        and backup_restore.get("remote_writes_unchanged") is True
+        and backup_restore.get("unknown_replay_blocked") is True
+        and backup_restore.get("corrupt_restore_refused_without_publication") is True
+    )
+    details["backup_restore"] = backup_restore
     if set(assertions) != ASSERTIONS or not all(assertions.values()):
         raise ProbeFailure(
             f"Application plan assertions failed: {assertions}; "

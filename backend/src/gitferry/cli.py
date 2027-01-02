@@ -23,6 +23,7 @@ from gitferry import (
     package_cli,
     plan_cli,
     profile_cli,
+    recovery_cli,
     source_export_cli,
     storage_retention_cli,
 )
@@ -128,6 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     identity_cli.configure(subparsers.add_parser("identities"), database_default)
     directory_cli.configure(subparsers.add_parser("directories"), database_default)
     storage_retention_cli.configure(subparsers.add_parser("storage"), database_default)
+    recovery_cli.configure(subparsers.add_parser("recovery"))
     validate = subparsers.add_parser("validate-blueprint")
     validate.add_argument("path", type=Path)
 
@@ -284,6 +286,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return identity_cli.execute(args)
     if args.command == "storage":
         return storage_retention_cli.execute(args)
+    if args.command == "recovery":
+        return recovery_cli.execute(args)
     if args.command == "intake":
         return package_admission_cli.execute(args)
     if args.command == "admin":

@@ -168,8 +168,8 @@ def validate_data_mount(paths: RuntimePaths, *locations: Path) -> None:
 _MOUNT_ESCAPE = re.compile(rb"\\(040|011|012|134)")
 
 
-def refuse_mounted_subtree(directory: Path) -> None:
-    """Keep recursive cleanup on the owned filesystem, including Linux bind mounts."""
+def refuse_mounted_subtree(directory: Path, *, allow_root: bool = False) -> None:
+    """Keep tree traversal on one filesystem, including with Linux bind mounts."""
     try:
         directory = directory.resolve(strict=True)
         if sys.platform == "linux":
@@ -178,7 +178,7 @@ def refuse_mounted_subtree(directory: Path) -> None:
                     name = entry.split(b" ", 5)[4]
                     name = _MOUNT_ESCAPE.sub(lambda match: bytes((int(match[1], 8),)), name)
                     point = Path(os.fsdecode(name))
-                    if point == directory or directory in point.parents:
+                    if directory in point.parents or (point == directory and not allow_root):
                         raise RuntimeStorageError("refusing to clean transfer work with a mount")
         else:
 
@@ -186,7 +186,8 @@ def refuse_mounted_subtree(directory: Path) -> None:
                 raise error
 
             for path, _folders, _files in os.walk(directory, onerror=inaccessible):
-                if Path(path).is_mount():
+                candidate = Path(path)
+                if candidate.is_mount() and (candidate != directory or not allow_root):
                     raise RuntimeStorageError("refusing to clean transfer work with a mount")
     except (OSError, IndexError) as exc:
         raise RuntimeStorageError("transfer work mount boundary cannot be inspected") from exc
@@ -230,10 +231,14 @@ def _ensure_private_writable_directory(path: Path) -> None:
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
     except OSError as exc:
         raise RuntimeStorageError("required storage directory cannot be created") from exc
-    if not path.is_dir():
-        raise RuntimeStorageError("required storage path is not a directory")
     if not existed:
         path.chmod(0o700)
+    _check_private_writable_directory(path)
+
+
+def _check_private_writable_directory(path: Path) -> None:
+    if not path.is_dir():
+        raise RuntimeStorageError("required storage path is not a directory")
     mode = stat.S_IMODE(path.stat().st_mode)
     if mode & 0o077:
         raise RuntimeStorageError("required storage directory permissions must be 0700")

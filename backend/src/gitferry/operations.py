@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import os
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from gitferry.state_store import (
@@ -25,7 +26,12 @@ class ExecutorBusy(RuntimeError):
 
 def acquire_writer_lock(state: StateStore) -> int:
     """Acquire the local writer lock without starting an executor session."""
-    database = state.path.resolve(strict=True)
+    return acquire_database_lock(state.path)
+
+
+def acquire_database_lock(path: Path) -> int:
+    """Use the writer lock without opening or migrating a database."""
+    database = path.resolve(strict=True)
     if database.stat().st_nlink != 1:
         raise ExecutorBusy("GitFerry writer database must not have hard-link aliases")
     path = database.with_name(database.name + ".executor.lock")

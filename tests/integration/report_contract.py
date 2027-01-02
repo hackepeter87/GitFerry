@@ -830,6 +830,31 @@ def _target_stage_recovery_evidence(report: dict[str, Any]) -> bool:
     )
 
 
+def _backup_restore_evidence(report: dict[str, Any]) -> bool:
+    evidence = _value(report, "application_plans.interruptions.backup_restore")
+    if not isinstance(evidence, dict):
+        return False
+    return (
+        evidence.get("status") == "passed"
+        and evidence.get("backup_status") == "backed_up"
+        and evidence.get("restore_status") == "restored"
+        and evidence.get("activation_required") is True
+        and evidence.get("paths_exist") is True
+        and evidence.get("held_before_activation") is True
+        and evidence.get("held_ready_status") is True
+        and evidence.get("held_status_no_remote_writes") is True
+        and evidence.get("state_preserved") is True
+        and type(evidence.get("confirmed_operations")) is int
+        and evidence["confirmed_operations"] > 0
+        and type(evidence.get("outcome_unknown_operations")) is int
+        and evidence["outcome_unknown_operations"] > 0
+        and evidence.get("same_id_replay_confirmed") is True
+        and evidence.get("remote_writes_unchanged") is True
+        and evidence.get("unknown_replay_blocked") is True
+        and evidence.get("corrupt_restore_refused_without_publication") is True
+    )
+
+
 def _metadata_create_recovery_evidence(report: dict[str, Any]) -> bool:
     matrix = _value(report, "application_plans.interruptions.metadata_create_matrix")
     expected = {
@@ -1401,11 +1426,13 @@ def evidence_catalog(report: dict[str, Any], contract_gate: bool) -> list[dict[s
                         "supported_metadata_creates_restart_and_reconcile_without_repeat",
                         "control_repository_unchanged",
                         "credentials_absent_from_state_and_report",
+                        "backup_restore_preserves_real_plan_state_and_replay_has_no_writes",
                     }
                 ),
             )
             and _metadata_create_recovery_evidence(report)
-            and _target_stage_recovery_evidence(report),
+            and _target_stage_recovery_evidence(report)
+            and _backup_restore_evidence(report),
             "tests/integration/application_plan_probe.py",
             "application_plans.assertions",
         ),

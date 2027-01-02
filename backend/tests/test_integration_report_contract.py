@@ -614,6 +614,23 @@ def complete_probe_report() -> dict[str, object]:
                         "release_asset-lost",
                     )
                 },
+                "backup_restore": {
+                    "status": "passed",
+                    "backup_status": "backed_up",
+                    "restore_status": "restored",
+                    "activation_required": True,
+                    "paths_exist": True,
+                    "held_before_activation": True,
+                    "held_ready_status": True,
+                    "held_status_no_remote_writes": True,
+                    "state_preserved": True,
+                    "confirmed_operations": 8,
+                    "outcome_unknown_operations": 2,
+                    "same_id_replay_confirmed": True,
+                    "remote_writes_unchanged": True,
+                    "unknown_replay_blocked": True,
+                    "corrupt_restore_refused_without_publication": True,
+                },
             },
             "assertions": dict.fromkeys(
                 (
@@ -656,6 +673,7 @@ def complete_probe_report() -> dict[str, object]:
                     "parent_mapping_confirmed",
                     "structure_bundle_and_metadata_confirmed",
                     "target_only_context",
+                    "backup_restore_preserves_real_plan_state_and_replay_has_no_writes",
                 ),
                 True,
             ),
@@ -1158,6 +1176,31 @@ def test_application_plan_assertion_is_required(tmp_path: Path, assertion: str) 
     del report["application_plans"]["assertions"][assertion]
     results = prepare_results(tmp_path, report)
     assert not module.probe_contract_is_complete(results)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("backup_status", "failed"),
+        ("restore_status", "blocked"),
+        ("activation_required", False),
+        ("held_ready_status", False),
+        ("held_status_no_remote_writes", False),
+        ("state_preserved", False),
+        ("confirmed_operations", 0),
+        ("outcome_unknown_operations", 0),
+        ("same_id_replay_confirmed", False),
+        ("remote_writes_unchanged", False),
+        ("unknown_replay_blocked", False),
+        ("corrupt_restore_refused_without_publication", False),
+    ],
+)
+def test_backup_restore_contract_requires_real_state_and_no_write_replay(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    report = complete_probe_report()
+    report["application_plans"]["interruptions"]["backup_restore"][field] = value
+    assert not report_contract().probe_contract_is_complete(prepare_results(tmp_path, report))
 
 
 @pytest.mark.parametrize(
