@@ -16,11 +16,6 @@ platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")
 
 run_id="gitferry-it-recovery-$(date +%s)-$$"
 label="gitferry.integration.project=$run_id"
-state_volume="$run_id-state"
-backup_volume="$run_id-backup"
-restored_volume="$run_id-restored"
-reject_volume="$run_id-reject"
-app="${run_id}-app"
 containers=""
 volumes=""
 fixture="$(CDPATH= cd -- "$(dirname "$0")" && pwd)/backup_restore_probe_fixture.py"
@@ -43,7 +38,7 @@ cleanup() {
       cleanup_ok=false
     fi
   done
-  if [ "$cleanup_ok" != true ]; then status=1; fi
+  if [ "$cleanup_ok" != true ] && [ "$status" -eq 0 ]; then status=1; fi
   if [ "$status" -eq 0 ]; then
     printf '{"candidate_image_id":"%s","platform":"%s","outcome":"passed","cleanup_ok":true,"signed_admitted_package_preserved":true,"package_digest_preserved":true,"journal_preserved":true,"readyz_restore_held":true,"incompatible_backup_rejected":true,"corrupt_backup_rejected":true,"external_writes":false}\n' \
       "$image_id" "$platform"
@@ -56,10 +51,15 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' HUP INT TERM
 
-for volume in "$state_volume" "$backup_volume" "$restored_volume" "$reject_volume"; do
-  docker volume create --label "$label" "$volume" >/dev/null
-  volumes="$volumes $volume"
-done
+# Let Docker assign fresh identifiers and only record successful creations.
+state_volume=$(docker volume create --label "$label")
+volumes="$volumes $state_volume"
+backup_volume=$(docker volume create --label "$label")
+volumes="$volumes $backup_volume"
+restored_volume=$(docker volume create --label "$label")
+volumes="$volumes $restored_volume"
+reject_volume=$(docker volume create --label "$label")
+volumes="$volumes $reject_volume"
 
 # Named volume roots begin root-owned. Grant the image's fixed runtime UID access
 # through a root setup container with only CHOWN capability and no network.
@@ -182,11 +182,11 @@ docker run --rm --pull never --network none --read-only --cap-drop ALL \
   --entrypoint python "$image" -c \
   'import pathlib,sys; sys.exit(0 if not pathlib.Path("/restore/runtime").exists() else 1)'
 
-containers="$containers $app"
-docker run -d --pull never --network none --read-only --cap-drop ALL \
-  --security-opt no-new-privileges --label "$label" --name "$app" \
+app=$(docker run -d --pull never --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --label "$label" \
   --mount "type=volume,source=$restored_volume,target=/var/lib/gitferry,volume-subpath=runtime" \
-  "$image" >/dev/null
+  "$image")
+containers="$containers $app"
 ready=false
 attempt=0
 while [ "$attempt" -lt 30 ]; do
