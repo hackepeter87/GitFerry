@@ -223,4 +223,4 @@ only after checking the actual intended host. Keep TLS verification enabled.
 Check the Gitea server separately if it also runs Git on the older NAS.
 
 The simulated compatibility probe also replaces the disposable container's entropy device with
-an empty fixture and requires an explicit Git failure before indexing its synthetic file.
+an unreadable fixture and requires an explicit Git failure before indexing its synthetic file.
